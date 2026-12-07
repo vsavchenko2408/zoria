@@ -79,9 +79,12 @@ void uacpi_kernel_unmap(void*, uacpi_size) {}
 void uacpi_kernel_log(uacpi_log_level level, const uacpi_char* msg) {
     serial_print("[acpi] ");
     serial_print(msg);
-    if (level == UACPI_LOG_ERROR) {           // помилки видно і в терміналі
+    static int shown = 0;                      // у термінал — лише перші помилки, решта тільки в COM1
+    if (level == UACPI_LOG_ERROR && shown < 6) {
+        ++shown;
         console.set_color({255, 140, 120});
         console.print("[acpi] ").print(msg);
+        if (shown == 6) console.print("[acpi] (further ACPI errors are hidden)\n");
         console.set_color({220, 220, 220});
     }
 }

@@ -4,6 +4,10 @@
 #include <uacpi/sleep.h>
 #include <uacpi/utilities.h>
 #include <uacpi/namespace.h>
+#include <uacpi/opregion.h>
+#include <uacpi/resources.h>
+#include "io.hpp"
+#include "timer.hpp"
 #include "scheduler.hpp"
 #include "console.hpp"
 #include "lock.hpp"
@@ -24,6 +28,90 @@ uacpi_namespace_node* g_ac = nullptr;
 Battery g_info{};
 volatile bool g_info_valid = false;
 volatile bool g_power_button = false;
+
+// =====================================================================================
+// Embedded Controller (EC) — мікроконтролер ноутбука, що знає про батарею, зарядку,
+// кнопки. AML-код BIOS читає його регістри через "регіон" EmbeddedControl, а ОС
+// мусить надати драйвер. Протокол — розділ "Embedded Controller Interface" специфікації ACPI:
+//   порт команд/стану (зазвичай 0x66) і порт даних (зазвичай 0x62);
+//   стан: біт 0 OBF — є байт для читання, біт 1 IBF — контролер ще не забрав наш байт;
+//   команда 0x80 — прочитати регістр, 0x81 — записати.
+// =====================================================================================
+uint16_t g_ec_data = 0x62, g_ec_cmd = 0x66;
+uacpi_namespace_node* g_ec = nullptr;
+bool g_ec_ok = false;
+
+constexpr uint8_t EC_OBF = 0x01, EC_IBF = 0x02, EC_READ = 0x80, EC_WRITE = 0x81;
+
+bool ec_wait(uint8_t mask, bool set) {
+    for (int i = 0; i < 100000; ++i) {                   // ~100 мс з урахуванням затримки порту
+        if (((io::inb(g_ec_cmd) & mask) != 0) == set) return true;
+        io::outb(0x80, 0);
+    }
+    return false;
+}
+
+bool ec_read(uint8_t reg, uint8_t& value) {
+    IrqGuard g;                                          // одна транзакція — без втручання інших потоків
+    if (!ec_wait(EC_IBF, false)) return false;
+    io::outb(g_ec_cmd, EC_READ);
+    if (!ec_wait(EC_IBF, false)) return false;
+    io::outb(g_ec_data, reg);
+    if (!ec_wait(EC_OBF, true)) return false;
+    value = io::inb(g_ec_data);
+    return true;
+}
+
+bool ec_write(uint8_t reg, uint8_t value) {
+    IrqGuard g;
+    if (!ec_wait(EC_IBF, false)) return false;
+    io::outb(g_ec_cmd, EC_WRITE);
+    if (!ec_wait(EC_IBF, false)) return false;
+    io::outb(g_ec_data, reg);
+    if (!ec_wait(EC_IBF, false)) return false;
+    io::outb(g_ec_data, value);
+    return ec_wait(EC_IBF, false);
+}
+
+uacpi_status ec_handler(uacpi_region_op op, uacpi_handle op_data) {
+    if (op == UACPI_REGION_OP_ATTACH || op == UACPI_REGION_OP_DETACH) return UACPI_STATUS_OK;
+    if (op != UACPI_REGION_OP_READ && op != UACPI_REGION_OP_WRITE) return UACPI_STATUS_INVALID_ARGUMENT;
+    auto* rw = static_cast<uacpi_region_rw_data*>(op_data);
+    if (op == UACPI_REGION_OP_READ) {
+        rw->value = 0;
+        for (unsigned i = 0; i < rw->byte_width; ++i) {  // багатобайтові поля — побайтно, little-endian
+            uint8_t b;
+            if (!ec_read(uint8_t(rw->offset + i), b)) return UACPI_STATUS_HARDWARE_TIMEOUT;
+            rw->value |= uint64_t(b) << (8 * i);
+        }
+    } else {
+        for (unsigned i = 0; i < rw->byte_width; ++i)
+            if (!ec_write(uint8_t(rw->offset + i), uint8_t(rw->value >> (8 * i)))) return UACPI_STATUS_HARDWARE_TIMEOUT;
+    }
+    return UACPI_STATUS_OK;
+}
+
+// Знайти EC (PNP0C09), взяти його порти з _CRS і встановити обробник.
+void setup_ec() {
+    uacpi_find_devices("PNP0C09", [](void*, uacpi_namespace_node* n, uacpi_u32) {
+        if (!g_ec) g_ec = n;
+        return UACPI_ITERATION_DECISION_CONTINUE;
+    }, nullptr);
+    if (!g_ec) return;
+    int io_index = 0;
+    uacpi_for_each_device_resource(g_ec, "_CRS", [](void* user, uacpi_resource* r) {
+        int& idx = *static_cast<int*>(user);
+        uint16_t port = 0;
+        if (r->type == UACPI_RESOURCE_TYPE_IO) port = r->io.minimum;
+        else if (r->type == UACPI_RESOURCE_TYPE_FIXED_IO) port = r->fixed_io.address;
+        else return UACPI_ITERATION_DECISION_CONTINUE;
+        if (idx == 0) g_ec_data = port; else if (idx == 1) g_ec_cmd = port;  // порядок за специфікацією: дані, потім команди
+        ++idx;
+        return UACPI_ITERATION_DECISION_CONTINUE;
+    }, &io_index);
+    g_ec_ok = uacpi_install_address_space_handler(g_ec, UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER,
+                                                  ec_handler, nullptr) == UACPI_STATUS_OK;
+}
 
 void set_error(const char* what, uacpi_status st) {
     const char* s = uacpi_status_to_string(st);
@@ -108,6 +196,7 @@ void acpi_thread(void*) {
     if (st != UACPI_STATUS_OK) { set_error("init", st); return; }
     st = uacpi_namespace_load();
     if (st != UACPI_STATUS_OK) { set_error("namespace load", st); return; }
+    setup_ec();   // до ініціалізації: методи _INI і _REG уже можуть звертатися до EC
     st = uacpi_namespace_initialize();
     if (st != UACPI_STATUS_OK) { set_error("namespace init", st); return; }
     st = uacpi_finalize_gpe_initialization();
@@ -159,6 +248,12 @@ void poweroff() {
     console.print("Power off failed: ").print(g_status).print(". You can turn the computer off now.\n");
     console.flush();
     for (;;) asm volatile("cli; hlt");
+}
+
+bool ec_info(uint16_t& data_port, uint16_t& cmd_port) {
+    data_port = g_ec_data;
+    cmd_port = g_ec_cmd;
+    return g_ec_ok;
 }
 
 bool reboot() {

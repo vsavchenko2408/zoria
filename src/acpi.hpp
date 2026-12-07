@@ -21,5 +21,6 @@ const char* status();            // "starting", "ready", або опис пом�
 bool battery(Battery& out);      // false — батареї немає або ACPI не готовий
 [[noreturn]] void poweroff();    // повне вимкнення (стан S5)
 bool reboot();
+bool ec_info(uint16_t& data_port, uint16_t& cmd_port);   // чи знайдено Embedded Controller
 
 } // namespace acpi

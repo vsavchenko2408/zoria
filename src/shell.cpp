@@ -585,6 +585,10 @@ bool run_program(const char* line) {
 
 void cmd_battery() {
     if (!acpi::ready()) { console.print("ACPI: ").print(acpi::status()).print('\n'); return; }
+    uint16_t ecd, ecc;
+    const bool ec = acpi::ec_info(ecd, ecc);
+    console.print("Embedded Controller: ").print(ec ? "OK" : "not found").print(" (ports ")
+           .hex(ecd, 2).print('/').hex(ecc, 2).print(")\n");
     acpi::Battery b;
     if (!acpi::battery(b)) {
         console.print("No battery found");
