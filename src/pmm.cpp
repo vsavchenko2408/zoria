@@ -88,6 +88,20 @@ uint64_t alloc_page() {
     return 0; // пам'ять скінчилась
 }
 
+uint64_t alloc_page_below(uint64_t limit) {
+    IrqGuard guard;
+    const uint64_t max_page = limit / kPageSize < g_page_count ? limit / kPageSize : g_page_count;
+    for (uint64_t page = 0x100000 / kPageSize; page < max_page; ++page) {
+        if (g_bitmap[page / 64] == ~0ull) { page |= 63; continue; }
+        if (!test_bit(page)) {
+            set_bit(page);
+            ++g_used;
+            return page * kPageSize;
+        }
+    }
+    return 0;
+}
+
 void free_page(uint64_t phys) {
     IrqGuard guard; // захист від втручання інших потоків
     const uint64_t page = phys / kPageSize;

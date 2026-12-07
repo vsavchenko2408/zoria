@@ -68,6 +68,17 @@ void print_padded(const char* s, unsigned width) {
 
 } // namespace
 
+namespace {
+uint32_t config_address(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t offset) {
+    return (1u << 31) | (uint32_t(bus) << 16) | (uint32_t(dev) << 11) | (uint32_t(fn) << 8) | (offset & 0xFC);
+}
+} // namespace
+
+void write32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t offset, uint32_t value) {
+    io::outl(CONFIG_ADDRESS, config_address(bus, dev, fn, offset));
+    io::outl(CONFIG_DATA, value);
+}
+
 uint32_t read32(uint8_t bus, uint8_t dev, uint8_t fn, uint8_t offset) {
     const uint32_t address = (1u << 31)            // біт "увімкнено"
                            | (uint32_t(bus) << 16)

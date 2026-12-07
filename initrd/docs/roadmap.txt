@@ -1,0 +1,16 @@
+Zoria OS roadmap
+================
+
+done  v0.1  boot with Limine, framebuffer, PCI list
+done  v0.2  GDT/IDT, timer, PS/2 keyboard, shell
+done  v0.3  physical + virtual memory, kernel heap
+done  v0.4  own Intel GM45 driver: native 1280x800
+done  v0.5  mouse, compositor, windows
+done  v0.6  preemptive multitasking
+done  v0.7  files: initrd, AHCI SATA, MBR/GPT, FAT32 (read-only)
+
+next  user mode (ring 3), ELF loader, system calls
+next  Zoria libc -> port C/C++ programs
+next  writable file system on disk
+next  network: Realtek 8168 Ethernet, TCP/IP, TLS
+next  Wi-Fi (Intel 5100), browser, C++ compiler

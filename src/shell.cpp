@@ -16,6 +16,8 @@
 #include "gui.hpp"
 #include "mouse.hpp"
 #include "scheduler.hpp"
+#include "vfs.hpp"
+#include "storage.hpp"
 
 namespace shell {
 
@@ -25,6 +27,7 @@ constexpr unsigned kMaxLine = 120;
 char g_line[kMaxLine + 1];
 unsigned g_len = 0;
 char g_prev[kMaxLine + 1]; // попередня команда (стрілка вгору)
+char g_cwd[vfs::kMaxPath] = "/initrd"; // поточна тека
 
 const Color kPromptColor{255, 170, 60};
 const Color kText{220, 220, 220};
@@ -46,7 +49,7 @@ const char* match(const char* line, const char* cmd) {
 
 void prompt() {
     console.set_color(kPromptColor);
-    console.print("zoria> ");
+    console.print("zoria:").print(g_cwd).print("> ");
     console.set_color(kText);
     console.show_cursor(true);
 }
@@ -63,6 +66,10 @@ void cmd_help() {
            .print("  native    check GM45 native mode (auto at boot)\n")
            .print("  sysmon    show/hide the System monitor window\n")
            .print("  mouse     mouse driver statistics\n")
+           .print("  ls [dir]  list files      cd DIR   change folder\n")
+           .print("  cat FILE  print a file    pwd      current folder\n")
+           .print("  disks     SATA disks, partitions, file systems\n")
+           .print("  crc FILE  CRC32 checksum (same as Linux 'crc32')\n")
            .print("  ps        list threads and their CPU usage\n")
            .print("  demo      open a window with 3 worker threads\n")
            .print("  kill N    stop thread number N\n")
@@ -267,6 +274,82 @@ void cmd_kill(const char* args) {
     else console.print("Cannot stop thread ").dec(id).print(" (not found or system thread).\n");
 }
 
+void print_entry(const vfs::Entry& e, void*) {
+    if (e.is_dir) {
+        console.set_color(kAccent);
+        console.print("  ").print(e.name).print("/\n");
+        console.set_color(kText);
+        return;
+    }
+    console.print("  ").print(e.name);
+    int len = 0;
+    while (e.name[len]) ++len;
+    for (int i = len; i < 32; ++i) console.print(' ');
+    console.dec(e.size).print(" B\n");
+}
+
+void cmd_ls(const char* arg) {
+    char path[vfs::kMaxPath];
+    vfs::resolve(g_cwd, arg, path);
+    if (!vfs::list(path, print_entry, nullptr)) console.print("ls: cannot open ").print(path).print('\n');
+}
+
+void cmd_cd(const char* arg) {
+    char path[vfs::kMaxPath];
+    vfs::resolve(g_cwd, *arg ? arg : "/", path);
+    vfs::Entry e;
+    if (!vfs::stat(path, e) || !e.is_dir) { console.print("cd: no such folder: ").print(path).print('\n'); return; }
+    for (int i = 0; i < vfs::kMaxPath; ++i) g_cwd[i] = path[i];
+}
+
+void cmd_cat(const char* arg) {
+    char path[vfs::kMaxPath];
+    vfs::resolve(g_cwd, arg, path);
+    vfs::Entry e;
+    if (!*arg || !vfs::stat(path, e) || e.is_dir) { console.print("cat: no such file: ").print(path).print('\n'); return; }
+    static char buf[4096];
+    uint64_t offset = 0;
+    bool last_newline = true;
+    for (;;) {
+        const int64_t n = vfs::read(path, offset, buf, sizeof(buf));
+        if (n <= 0) break;
+        for (int64_t i = 0; i < n; ++i) {
+            const char c = buf[i];
+            if (c == '\n' || (c >= ' ' && c <= '~')) console.print(c);
+            else if (c == '\t') console.print("    ");
+            else if (c != '\r') console.print('.');      // не-ASCII (наприклад, кирилиця) — поки крапкою
+            last_newline = c == '\n';
+        }
+        offset += uint64_t(n);
+        if (offset >= 256 * 1024) { console.print("\n[... file truncated at 256 KB ...]"); break; }
+    }
+    if (!last_newline) console.print('\n');
+}
+
+// CRC32 (той самий, що в zip і в команді crc32 у Linux) — щоб перевіряти, що файл прочитано без помилок.
+void cmd_crc(const char* arg) {
+    char path[vfs::kMaxPath];
+    vfs::resolve(g_cwd, arg, path);
+    vfs::Entry e;
+    if (!*arg || !vfs::stat(path, e) || e.is_dir) { console.print("crc: no such file: ").print(path).print('\n'); return; }
+    static uint8_t buf[16384];
+    uint32_t crc = 0xFFFFFFFF;
+    uint64_t offset = 0;
+    const uint64_t start = timer::ticks();
+    for (;;) {
+        const int64_t n = vfs::read(path, offset, buf, sizeof(buf));
+        if (n <= 0) break;
+        for (int64_t i = 0; i < n; ++i) {
+            crc ^= buf[i];
+            for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1)));
+        }
+        offset += uint64_t(n);
+    }
+    crc = ~crc;
+    console.hex(crc, 8).print("  ").dec(offset).print(" bytes in ")
+           .dec((timer::ticks() - start) * 1000 / timer::kHz).print(" ms\n");
+}
+
 void execute(const char* line) {
     if (line[0] == '\0') return;
     const char* args;
@@ -284,6 +367,12 @@ void execute(const char* line) {
     else if (equals(line, "gpu"))     gm45::print_report();
     else if (equals(line, "native"))  cmd_native();
     else if (equals(line, "mouse"))   console.print("Mouse IRQs: ").dec(mouse::irq_count()).print(", packets: ").dec(mouse::packet_count()).print('\n');
+    else if ((args = match(line, "ls")))  cmd_ls(args);
+    else if ((args = match(line, "cd")))  cmd_cd(args);
+    else if ((args = match(line, "cat"))) cmd_cat(args);
+    else if ((args = match(line, "crc"))) cmd_crc(args);
+    else if (equals(line, "pwd"))     console.print(g_cwd).print('\n');
+    else if (equals(line, "disks"))   storage::print_disks();
     else if (equals(line, "ps"))      cmd_ps();
     else if (equals(line, "demo"))    apps::open_thread_demo();
     else if ((args = match(line, "kill"))) cmd_kill(args);

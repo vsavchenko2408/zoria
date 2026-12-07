@@ -1,0 +1,119 @@
+#include "vfs.hpp"
+
+namespace vfs {
+
+namespace {
+
+struct Mount {
+    char name[16];
+    FileSystem* fs;
+};
+constexpr int kMaxMounts = 16;
+Mount g_mounts[kMaxMounts];
+int g_mount_count = 0;
+
+bool same(const char* a, const char* b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+
+// "/initrd/docs/a.txt" -> файлова система "initrd", шлях усередині "docs/a.txt".
+// Для "/" повертає nullptr і rest = "" (корінь — список точок монтування).
+FileSystem* split(const char* path, const char*& rest) {
+    if (*path == '/') ++path;
+    char first[16];
+    int i = 0;
+    while (path[i] && path[i] != '/' && i < 15) { first[i] = path[i]; ++i; }
+    first[i] = '\0';
+    rest = path + i;
+    if (*rest == '/') ++rest;
+    if (i == 0) return nullptr;
+    for (int m = 0; m < g_mount_count; ++m)
+        if (same(g_mounts[m].name, first)) return g_mounts[m].fs;
+    rest = nullptr; // такої точки монтування немає
+    return nullptr;
+}
+
+} // namespace
+
+bool equals_nocase(const char* a, const char* b) {
+    auto lower = [](char c) { return (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c; };
+    while (*a && lower(*a) == lower(*b)) { ++a; ++b; }
+    return lower(*a) == lower(*b);
+}
+
+void mount(const char* name, FileSystem* fs) {
+    if (g_mount_count >= kMaxMounts) return;
+    Mount& m = g_mounts[g_mount_count++];
+    int i = 0;
+    for (; name[i] && i < 15; ++i) m.name[i] = name[i];
+    m.name[i] = '\0';
+    m.fs = fs;
+}
+
+bool stat(const char* path, Entry& out) {
+    const char* rest;
+    FileSystem* fs = split(path, rest);
+    if (!fs) {
+        if (!rest) return false;
+        out = {{'/', 0}, true, 0};
+        return true;
+    }
+    return fs->stat(rest, out);
+}
+
+bool list(const char* path, ListFn fn, void* ctx) {
+    const char* rest;
+    FileSystem* fs = split(path, rest);
+    if (fs) return fs->list(rest, fn, ctx);
+    if (!rest) return false;
+    for (int m = 0; m < g_mount_count; ++m) {   // корінь: показуємо точки монтування
+        Entry e{};
+        for (int i = 0; i < 15 && g_mounts[m].name[i]; ++i) e.name[i] = g_mounts[m].name[i];
+        e.is_dir = true;
+        fn(e, ctx);
+    }
+    return true;
+}
+
+int64_t read(const char* path, uint64_t offset, void* buf, uint64_t len) {
+    const char* rest;
+    FileSystem* fs = split(path, rest);
+    return fs ? fs->read(rest, offset, buf, len) : -1;
+}
+
+void resolve(const char* cwd, const char* input, char out[kMaxPath]) {
+    // Розбиваємо на компоненти і обробляємо "." та "..".
+    char tmp[kMaxPath * 2];
+    int n = 0;
+    if (input[0] != '/') {
+        for (const char* p = cwd; *p && n < kMaxPath; ++p) tmp[n++] = *p;
+        tmp[n++] = '/';
+    }
+    for (const char* p = input; *p && n < kMaxPath * 2 - 1; ++p) tmp[n++] = *p;
+    tmp[n] = '\0';
+
+    const char* parts[32];
+    int lens[32];
+    int count = 0;
+    for (const char* p = tmp; *p;) {
+        while (*p == '/') ++p;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && *p != '/') ++p;
+        const int len = int(p - start);
+        if (len == 1 && start[0] == '.') continue;
+        if (len == 2 && start[0] == '.' && start[1] == '.') { if (count) --count; continue; }
+        if (count < 32) { parts[count] = start; lens[count] = len; ++count; }
+    }
+
+    int o = 0;
+    for (int i = 0; i < count && o < kMaxPath - 2; ++i) {
+        out[o++] = '/';
+        for (int k = 0; k < lens[i] && o < kMaxPath - 1; ++k) out[o++] = parts[i][k];
+    }
+    if (o == 0) out[o++] = '/';
+    out[o] = '\0';
+}
+
+} // namespace vfs

@@ -8,7 +8,7 @@ LD       ?= ld
 LIMINE   ?= limine
 
 CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra \
-            -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+            -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
             -fno-stack-protector -fno-stack-check -fno-PIC -fno-pie \
             -m64 -march=x86-64 -mno-80387 -mno-mmx -mno-sse -mno-sse2 \
             -mno-red-zone -mcmodel=kernel -nostdlib -nostdinc++ \
@@ -38,10 +38,16 @@ $(LIMINE)/limine:
 	git clone --depth 1 --branch v9.x-binary https://github.com/limine-bootloader/limine.git $(LIMINE)
 	$(MAKE) -C $(LIMINE)
 
-zoria.iso: build/kernel limine.conf $(LIMINE)/limine
+# Initrd: усе з теки initrd/ пакується в tar-архів, який Limine завантажить у пам'ять.
+build/initrd.tar: $(shell find initrd -type f 2>/dev/null)
+	@mkdir -p build
+	tar --format=ustar --owner=0 --group=0 -cf $@ -C initrd .
+
+zoria.iso: build/kernel build/initrd.tar limine.conf $(LIMINE)/limine
 	rm -rf build/iso_root
 	mkdir -p build/iso_root/boot/limine build/iso_root/EFI/BOOT
 	cp build/kernel build/iso_root/boot/kernel
+	cp build/initrd.tar build/iso_root/boot/initrd.tar
 	cp limine.conf $(LIMINE)/limine-bios.sys $(LIMINE)/limine-bios-cd.bin \
 	   $(LIMINE)/limine-uefi-cd.bin build/iso_root/boot/limine/
 	cp $(LIMINE)/BOOTX64.EFI build/iso_root/EFI/BOOT/

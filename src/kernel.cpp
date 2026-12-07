@@ -25,6 +25,9 @@
 #include "apps.hpp"
 #include "rtc.hpp"
 #include "scheduler.hpp"
+#include "tarfs.hpp"
+#include "vfs.hpp"
+#include "storage.hpp"
 
 // ---- Запити до завантажувача ------------------------------------------------
 // Limine знаходить ці структури у бінарнику ядра і заповнює поле response.
@@ -48,6 +51,11 @@ volatile limine_hhdm_request hhdm_request = {
 __attribute__((used, section(".limine_requests")))
 volatile limine_kernel_address_request kernel_address_request = {
     .id = LIMINE_KERNEL_ADDRESS_REQUEST, .revision = 0, .response = nullptr};
+
+__attribute__((used, section(".limine_requests")))
+volatile limine_module_request module_request = {
+    .id = LIMINE_MODULE_REQUEST, .revision = 0, .response = nullptr,
+    .internal_module_count = 0, .internal_modules = nullptr};
 
 __attribute__((used, section(".limine_requests_start")))
 volatile LIMINE_REQUESTS_START_MARKER;
@@ -135,13 +143,24 @@ extern "C" [[noreturn]] void kmain() {
         }
     }
 
+    // Файли: initrd з пам'яті та FAT-розділи з дисків SATA.
+    int initrd_files = -1;
+    if (module_request.response && module_request.response->module_count > 0) {
+        limine_file* f = module_request.response->modules[0];
+        auto* tar = new TarFs(static_cast<const uint8_t*>(f->address), f->size);
+        vfs::mount("initrd", tar);
+        initrd_files = tar->file_count();
+    }
+    storage::init();
+
     // Віконна система: з цього моменту консоль живе у вікні "Terminal".
     apps::start_desktop(&screen);
     console.set_color({120, 220, 255});
-    console.print("Zoria OS v0.6 - welcome!\n");
+    console.print("Zoria OS v0.7 - welcome!\n");
     console.set_color({220, 220, 220});
     console.print("Boot: memory, interrupts, keyboard, scheduler OK\n");
     console.print("Mouse: ").print(have_mouse ? "OK - drag windows by the title bar\n" : "not found\n");
+    if (initrd_files >= 0) console.print("Files: /initrd (").dec(initrd_files).print(" entries), type 'disks' for SATA\n");
     console.print("Screen: ").dec(screen.width()).print('x').dec(screen.height())
            .print(native ? " (native, own GM45 driver)\n" : "\n");
     // Багатозадачність: цей код стає потоком "kernel" (робочий стіл),

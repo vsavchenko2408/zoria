@@ -14,6 +14,8 @@ void init(const limine_memmap_response* memmap, uint64_t hhdm_offset);
 
 // Повертає фізичну адресу вільної сторінки або 0, якщо пам'ять скінчилась.
 uint64_t alloc_page();
+// Сторінка з фізичною адресою нижче limit (для старих DMA-контролерів, що бачать лише 4 ГБ).
+uint64_t alloc_page_below(uint64_t limit);
 void free_page(uint64_t phys);
 
 uint64_t total_pages();   // сторінок, якими керує PMM

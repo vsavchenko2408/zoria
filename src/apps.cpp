@@ -161,7 +161,7 @@ void open_thread_demo() {
 
 // ---- Запуск робочого столу ---------------------------------------------------------
 void start_desktop(Framebuffer* screen) {
-    gui::desktop.init(screen, "ZORIA OS  v0.6");
+    gui::desktop.init(screen, "ZORIA OS  v0.7");
     const int64_t sw = int64_t(screen->width()), sh = int64_t(screen->height());
 
     // Термінал ліворуч (57 колонок по 16 пікселів), монітор праворуч угорі.
