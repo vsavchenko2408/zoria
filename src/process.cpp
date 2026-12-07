@@ -1,4 +1,5 @@
 #include "process.hpp"
+#include "userwin.hpp"
 #include "pmm.hpp"
 #include "vmm.hpp"
 #include "lock.hpp"
@@ -60,6 +61,7 @@ void process_main(void* arg) {
 void process_reaped(sched::Thread* t) {
     auto* p = static_cast<Process*>(t->process);
     if (!p) return;
+    userwin::destroy(p);                     // вікно програми зникає разом з нею
     vmm::destroy_address_space(p->space);   // усі сторінки програми — назад у PMM
     p->space = 0;
     p->finished = true;

@@ -24,6 +24,12 @@ int    mkdir(const char* path);
 int    remove(const char* path);
 int    stat_file(const char* path, unsigned long* size, int* is_dir);
 
+/* ---- вікно програми (див. також zgfx.h для малювання) ---- */
+int  win_create(const char* title, int w, int h);
+int  win_present(const uint32_t* pixels, int x, int y, int w, int h);
+int  win_event(struct zevent* ev, int timeout_ms);   /* 1 — є подія, 0 — минув час */
+void win_close(void);
+
 /* ---- рядки і пам'ять ---- */
 size_t strlen(const char* s);
 int    strcmp(const char* a, const char* b);

@@ -85,7 +85,7 @@ void cmd_help() {
            .print("  echo TEXT > FILE (or >> to append)\n")
            .print("  format hd0   ERASE a disk: new GPT + ext2\n")
            .print("  install hd0  install this Zoria on the disk (boots without USB)\n")
-           .print("Programs: type a name from /initrd/bin (hello, guess...).\n")
+           .print("Programs: type a name from /initrd/bin (hello, paint, life...); add & to run in the background.\n")
            .print("Ctrl+C stops a running program.\n")
            .print("  ps        list threads and their CPU usage\n")
            .print("  demo      open a window with 3 worker threads\n")
@@ -591,7 +591,41 @@ bool find_program(const char* name, char out[vfs::kMaxPath]) {
     return vfs::stat(out, e) && !e.is_dir;
 }
 
-bool run_program(const char* line) {
+// Програми, запущені у фоні ("paint &"): термінал лишається вільним.
+constexpr int kMaxBackground = 8;
+proc::Process* g_background[kMaxBackground] = {};
+
+void reap_background() {
+    for (auto*& p : g_background) {
+        if (!p || !p->finished) continue;
+        console.show_cursor(false);
+        console.set_color({255, 190, 80});
+        console.print("\n[").print(p->name);
+        if (p->exit_code < 0) console.print(" was stopped after a crash]\n");
+        else if (p->exit_code) console.print(" exited with code ").dec(uint64_t(p->exit_code)).print("]\n");
+        else console.print(" finished]\n");
+        console.set_color(kText);
+        delete p;
+        p = nullptr;
+        prompt();
+        for (int i = 0; i < int(g_len); ++i) console.print(g_line[i]);   // недонабраний рядок — назад
+    }
+}
+
+bool run_program(const char* full_line) {
+    // "назва аргументи &" — запустити у фоні.
+    char line[kMaxLine + 1];
+    int len = 0;
+    while (full_line[len] && len < int(kMaxLine)) { line[len] = full_line[len]; ++len; }
+    line[len] = '\0';
+    bool background = false;
+    while (len > 0 && line[len - 1] == ' ') line[--len] = '\0';
+    if (len > 0 && line[len - 1] == '&') {
+        background = true;
+        line[--len] = '\0';
+        while (len > 0 && line[len - 1] == ' ') line[--len] = '\0';
+    }
+
     char name[vfs::kMaxPath];
     int n = 0;
     while (line[n] && line[n] != ' ' && n < vfs::kMaxPath - 1) { name[n] = line[n]; ++n; }
@@ -606,6 +640,16 @@ bool run_program(const char* line) {
         console.print(name).print(": ").print(error).print('\n');
         console.set_color(kText);
         return true;
+    }
+    if (background) {
+        for (auto*& slot : g_background) {
+            if (slot) continue;
+            slot = p;
+            console.print("[").print(p->name).print(" started in the background, thread ")
+                   .dec(p->thread->id).print("]\n");
+            return true;
+        }
+        console.print("Too many background programs; this one runs in the foreground.\n");
     }
     keyboard::take_interrupt();           // старі натискання Ctrl+C не рахуються
     console.show_cursor(false);
@@ -921,7 +965,9 @@ void shell_thread(void*) {
     }
     for (;;) {
         int key;
-        while ((key = keyboard::get_char()) >= 0) on_key(key);
+        // Клавіші — терміналу, лише коли у фокусі не вікно програми.
+        while (gui::desktop.keys_for_terminal() && (key = keyboard::get_char()) >= 0) on_key(key);
+        reap_background();
         sched::sleep_ms(10); // немає клавіш — віддаємо процесор іншим
     }
 }

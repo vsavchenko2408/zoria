@@ -190,6 +190,25 @@ void Desktop::toggle(Window* w) {
     invalidate(w->frame());
 }
 
+void Desktop::remove(Window* w) {
+    IrqGuard guard;
+    int i = 0;
+    while (i < count_ && windows_[i] != w) ++i;
+    if (i == count_) return;
+    for (; i + 1 < count_; ++i) windows_[i] = windows_[i + 1];
+    --count_;
+    if (dragging_ == w) dragging_ = nullptr;
+    if (capture_ == w) capture_ = nullptr;
+    if (focused_ == w) {
+        focused_ = nullptr;
+        for (int k = count_ - 1; k >= 0; --k)
+            if (windows_[k]->visible) { set_focus(windows_[k]); break; }
+    }
+    invalidate(w->frame());
+}
+
+Rect Desktop::screen_rect() const { return {0, kTopBarH, int64_t(screen_->width()), int64_t(screen_->height()) - kTopBarH}; }
+
 void Desktop::set_focus(Window* w) {
     if (focused_ == w) return;
     if (focused_) { focused_->draw_decorations(false); invalidate(focused_->frame()); }
@@ -225,15 +244,32 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
             raise(w);
             set_focus(w);
             if (w->closable() && w->close_button().contains(mx_, my_)) {
-                toggle(w);
+                if (!w->on_close()) toggle(w);
             } else if (my_ < w->frame().y + Window::kTitleH) { // за заголовок — тягнемо
                 dragging_ = w;
                 drag_dx_ = mx_ - w->frame().x;
                 drag_dy_ = my_ - w->frame().y;
+            } else if (w->content_rect().contains(mx_, my_)) {
+                capture_ = w;
+                const Rect c = w->content_rect();
+                w->on_content_mouse(Window::MouseDown, mx_ - c.x, my_ - c.y, buttons);
             }
         }
-    } else if (!left_now) {
+    } else if (!left_now && left_before) {
+        if (capture_) {
+            const Rect c = capture_->content_rect();
+            capture_->on_content_mouse(Window::MouseUp, mx_ - c.x, my_ - c.y, buttons);
+        }
+        capture_ = nullptr;
         dragging_ = nullptr;
+    } else if ((dx || dy) && !dragging_) {
+        // Рух: вікну, що "схопило" мишу, або вікну у фокусі, якщо курсор над його вмістом.
+        Window* t = capture_ ? capture_ : focused_;
+        if (t && t->visible) {
+            const Rect c = t->content_rect();
+            if (capture_ || (c.contains(mx_, my_) && window_at(mx_, my_) == t))
+                t->on_content_mouse(Window::MouseMove, mx_ - c.x, my_ - c.y, buttons);
+        }
     }
 
     if (dragging_) {

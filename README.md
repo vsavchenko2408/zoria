@@ -1,4 +1,4 @@
-# Zoria OS v0.11
+# Zoria OS v0.12
 
 Власна операційна система з нуля на C++ (не Linux, не Unix).
 
@@ -38,12 +38,18 @@
   poweroff, кнопка живлення вимикає систему, reboot через ACPI
 - v0.11: встановлення на диск (`install hd0`): FAT32 на розділі ZORIA BOOT, Limine у MBR;
   оновлення з флешки ZORIAUPD без dd, резервна попередня версія в меню
+- v0.11.1: менше навантаження від ACPI (ємність батареї кешується)
+- v0.12: вікна для програм (SYS_WIN_*), події миші й клавіатури, бібліотека zgfx;
+  програми paint (малювалка, зберігає BMP) і life (гра «Життя»); запуск у фоні через &
 
 ## Програми для Zoria
 - `abi/syscalls.h` — номери системних викликів (спільні для ядра і libc)
 - `user/lib/libz.c` — libc: printf, malloc, файли, readline
 - `user/apps/*.c` — програми; кожна потрапляє в /initrd/bin
 - Нова програма: поклади `user/apps/назва.c` і виконай `make`
+- `user/include/zgfx.h` — вікно і малювання: gfx_open, gfx_fill_rect, gfx_line, gfx_text, gfx_show
+- Цикл віконної програми: `win_event(&ev, -1)` чекає подію (миша, клавіша, хрестик)
+- `paint &` — запустити у фоні, термінал лишається вільним
 - Поки без FPU/SSE (float, double): ядро ще не зберігає їхній стан
 
 ## Збірка на Debian
@@ -80,6 +86,7 @@ make run      # запуск у QEMU
 - `src/scheduler.*`, `src/switch.asm` — планувальник і перемикання контексту
 - `src/vfs.*`, `src/tarfs.*`, `src/fatfs.*` — файлові системи
 - `src/ahci.*`, `src/storage.*` — диски SATA і розділи
+- `src/userwin.*` — вікна програм користувача (події, показ буфера)
 - `src/installer.*` — install/update: FAT32 і завантажувач Limine на диску
 - `vendor/limine-bios-hdd.h` — стадії 1–2 Limine (BSD-2-Clause)
 - `initrd/` — файли, що потрапляють в initrd

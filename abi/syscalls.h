@@ -21,6 +21,36 @@
 #define SYS_REMOVE  12   /* (const char* path)                          */
 #define SYS_STAT    13   /* (const char* path, unsigned long out[2])    */
 
+/* Вікна програм (одне вікно на програму). Піксель = 0x00RRGGBB. */
+#define SYS_WIN_CREATE  14  /* (const char* title, int w, int h) -> 0 або помилка  */
+#define SYS_WIN_PRESENT 15  /* (const uint32_t* pixels, x, y, w, h): показати частину
+                               буфера розміром з вікно (рядок = ширина вікна)       */
+#define SYS_WIN_EVENT   16  /* (struct zevent* out, int timeout_ms) -> 1 подія, 0 немає;
+                               timeout -1 — чекати скільки завгодно                  */
+#define SYS_WIN_CLOSE   17  /* ()                                                     */
+
+/* Події вікна */
+#define EV_MOUSE_MOVE 1
+#define EV_MOUSE_DOWN 2
+#define EV_MOUSE_UP   3
+#define EV_KEY        4   /* key: символ ASCII або KEY_UP... */
+#define EV_CLOSE      5   /* натиснули хрестик */
+
+#define KEY_UP    0x100
+#define KEY_DOWN  0x101
+#define KEY_LEFT  0x102
+#define KEY_RIGHT 0x103
+
+struct zevent {
+    int type;
+    int x, y;        /* курсор у координатах вмісту вікна */
+    int buttons;     /* біт 0 — ліва, біт 1 — права */
+    int key;
+};
+
+#define WIN_MAX_W 1000
+#define WIN_MAX_H 680
+
 /* Режими SYS_OPEN */
 #define OPEN_READ    0
 #define OPEN_WRITE   1   /* створити або обрізати до нуля */

@@ -29,6 +29,7 @@ struct Process {
     volatile bool finished;       // програма завершилась і пам'ять звільнено
     sched::Thread* thread;
     OpenFile files[kMaxFds];
+    void* window;                 // вікно програми (userwin), якщо вона його відкрила
 };
 
 // Завантажити ELF і запустити. error — опис помилки, якщо повернуто nullptr.

@@ -1,5 +1,7 @@
 #include "syscall.hpp"
 #include "process.hpp"
+#include "userwin.hpp"
+#include "gui.hpp"
 #include "console.hpp"
 #include "keyboard.hpp"
 #include "scheduler.hpp"
@@ -68,7 +70,10 @@ int64_t sys_read(proc::Process* p, uint64_t fd, uint64_t buf, uint64_t len) {
     if (fd == STDIN) {
         // Чекаємо хоча б одну клавішу, потім віддаємо все, що вже набралось.
         int key;
-        while ((key = keyboard::get_char()) < 0) sched::sleep_ms(10);
+        for (;;) {   // клавіші — терміналу, лише якщо у фокусі не вікно програми
+            if (gui::desktop.keys_for_terminal() && (key = keyboard::get_char()) >= 0) break;
+            sched::sleep_ms(10);
+        }
         uint64_t n = 0;
         do {
             if (key < 0x100) out[n++] = char(key);       // стрілки програмам поки не передаємо
@@ -187,6 +192,10 @@ void dispatch(InterruptFrame* f) {
             r = 0;
             break;
         }
+        case SYS_WIN_CREATE:  r = userwin::create(p, a, b, c); break;
+        case SYS_WIN_PRESENT: r = userwin::present(p, a, b, c, f->r10, f->r8); break;
+        case SYS_WIN_EVENT:   r = userwin::next_event(p, a, int64_t(b)); break;
+        case SYS_WIN_CLOSE:   userwin::destroy(p); r = 0; break;
         default: break;
     }
     asm volatile("cli");

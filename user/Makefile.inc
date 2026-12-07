@@ -5,7 +5,7 @@ USER_CFLAGS  := -std=c11 -O2 -Wall -Wextra -ffreestanding -fno-builtin -nostdlib
 USER_LDFLAGS := -nostdlib -static -z max-page-size=0x1000 -z noexecstack -T user/user.ld
 
 USER_APPS := $(patsubst user/apps/%.c,build/bin/%,$(wildcard user/apps/*.c))
-USER_LIB  := build/user/crt0.o build/user/libz.o
+USER_LIB  := build/user/crt0.o build/user/libz.o build/user/zgfx.o
 
 build/user/crt0.o: user/lib/crt0.asm
 	@mkdir -p build/user
@@ -15,7 +15,11 @@ build/user/libz.o: user/lib/libz.c user/include/zoria.h abi/syscalls.h
 	@mkdir -p build/user
 	$(USER_CC) $(USER_CFLAGS) -c $< -o $@
 
-build/bin/%: user/apps/%.c $(USER_LIB) user/user.ld user/include/zoria.h
+build/user/zgfx.o: user/lib/zgfx.c user/include/zgfx.h user/include/zoria.h user/lib/font8x8.h
+	@mkdir -p build/user
+	$(USER_CC) $(USER_CFLAGS) -c $< -o $@
+
+build/bin/%: user/apps/%.c $(USER_LIB) user/user.ld user/include/zoria.h user/include/zgfx.h
 	@mkdir -p build/bin build/user
 	$(USER_CC) $(USER_CFLAGS) -c $< -o build/user/$*.o
 	ld $(USER_LDFLAGS) $(USER_LIB) build/user/$*.o -o $@

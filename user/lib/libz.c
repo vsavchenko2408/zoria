@@ -8,6 +8,20 @@ static long syscall3(long n, long a, long b, long c) {
     return ret;
 }
 
+static long syscall5(long n, long a, long b, long c, long d, long e) {
+    long ret;
+    register long r10 __asm__("r10") = d;
+    register long r8 __asm__("r8") = e;
+    __asm__ volatile("int $0x80" : "=a"(ret) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8)
+                     : "memory", "rcx", "r11");
+    return ret;
+}
+
+int  win_create(const char* title, int w, int h) { return (int)syscall3(SYS_WIN_CREATE, (long)title, w, h); }
+int  win_present(const uint32_t* px, int x, int y, int w, int h) { return (int)syscall5(SYS_WIN_PRESENT, (long)px, x, y, w, h); }
+int  win_event(struct zevent* ev, int timeout_ms) { return (int)syscall3(SYS_WIN_EVENT, (long)ev, timeout_ms, 0); }
+void win_close(void) { syscall3(SYS_WIN_CLOSE, 0, 0, 0); }
+
 void exit(int code) { syscall3(SYS_EXIT, code, 0, 0); for (;;) {} }
 long write(int fd, const void* buf, size_t len) { return syscall3(SYS_WRITE, fd, (long)buf, (long)len); }
 long read(int fd, void* buf, size_t len) { return syscall3(SYS_READ, fd, (long)buf, (long)len); }

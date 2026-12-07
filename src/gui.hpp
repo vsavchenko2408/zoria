@@ -49,6 +49,14 @@ public:
     virtual bool take_dirty(Rect& r) { (void)r; return false; }
     virtual void on_second() {} // викликається раз на секунду
 
+    // Події для вікон програм (у вікнах ядра нічого не роблять).
+    enum MouseKind { MouseMove, MouseDown, MouseUp };
+    virtual void on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_t buttons) {
+        (void)kind; (void)x; (void)y; (void)buttons;
+    }
+    virtual bool wants_keys() const { return false; }  // клавіатура йде цьому вікну, коли воно у фокусі
+    virtual bool on_close() { return false; }          // true — вікно саме обробило закриття
+
     bool visible = true;
 
 protected:
@@ -71,6 +79,10 @@ public:
     void add(Window* w);
     void raise(Window* w);
     void toggle(Window* w);
+    void remove(Window* w);              // прибрати вікно зі столу (не видаляє об'єкт)
+    Window* focused() const { return focused_; }
+    bool keys_for_terminal() const { return !focused_ || !focused_->wants_keys(); }
+    Rect screen_rect() const;
 
     void on_mouse(int dx, int dy, uint8_t buttons);
     void on_second();          // годинник і вікна, що оновлюються щосекунди
@@ -98,6 +110,7 @@ private:
     int64_t mx_ = 0, my_ = 0;  // курсор
     uint8_t buttons_ = 0;
     Window* dragging_ = nullptr;
+    Window* capture_ = nullptr;          // натиснули у вмісті — рух іде цьому вікну, поки кнопку не відпустять
     int64_t drag_dx_ = 0, drag_dy_ = 0;
 
     bool dirty_ = false;
