@@ -1,7 +1,7 @@
 #include "version.hpp"
 #include "apps.hpp"
 #include "cpufreq.hpp"
-#include "gm45.hpp"
+#include "power.hpp"
 #include "console.hpp"
 #include "rtc.hpp"
 #include "timer.hpp"
@@ -85,7 +85,7 @@ void SysMonWindow::on_second() {
     const uint32_t mhz = cpufreq::current_mhz();
     if (mhz) speed << "CPU " << uint64_t(mhz) << " MHz";
     else speed << "Heap " << heap::stats().mapped_bytes / 1024 << " KB";
-    if (gm45::backlight_available()) speed << "  *" << uint64_t(gm45::backlight_percent()) << "%";
+    if (power::backlight_method() != power::Backlight::None) speed << "  *" << uint64_t(power::brightness()) << "%";
     c.draw_text(16, 136, speed.c_str(), label, 2);
 
     Text cpu;

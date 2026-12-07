@@ -617,15 +617,27 @@ void cmd_cpu(const char* arg) {
 }
 
 void cmd_brightness(const char* arg) {
-    if (!gm45::backlight_available()) { console.print("Backlight control is not available.\n"); return; }
+    if (equals(arg, "info")) {   // діагностика: як цей ноутбук керує підсвіткою
+        uint32_t ctl, ctl2;
+        uint8_t lb;
+        gm45::backlight_registers(ctl, ctl2, lb);
+        console.print("BLC_PWM_CTL ").hex(ctl, 8).print("  CTL2 ").hex(ctl2, 8).print("  LBPC ").hex(lb, 2)
+               .print("\nACPI _BCL levels: ").dec(uint64_t(acpi::backlight_levels()))
+               .print("\nmethod: ").print(power::backlight_method_name()).print('\n');
+        return;
+    }
+    if (power::backlight_method() == power::Backlight::None) {
+        console.print("Backlight control is not available (try 'brightness info').\n");
+        return;
+    }
     if (arg[0]) {
         bool ok = false;
         const unsigned v = unsigned(parse_number(arg, ok));
-        if (!ok || v < 5 || v > 100) { console.print("Usage: brightness 5..100\n"); return; }
-        gm45::set_backlight_percent(v, true);
+        if (!ok || v < 5 || v > 100) { console.print("Usage: brightness 5..100 | info\n"); return; }
+        if (!power::set_brightness(v)) console.print("Could not change the brightness.\n");
     }
-    console.print("Brightness ").dec(gm45::backlight_percent()).print("%");
-    if (power::dimmed()) console.print(" (dimmed: no input for a minute on battery)");
+    console.print("Brightness ").dec(power::brightness()).print("% (").print(power::backlight_method_name()).print(")");
+    if (power::dimmed()) console.print(", dimmed");
     console.print('\n');
 }
 

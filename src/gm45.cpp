@@ -273,6 +273,28 @@ void set_backlight_percent(unsigned percent, bool remember) {
     if (remember) g_bl_user = level;
 }
 
+// Запасний шлях (старий, "legacy"): байт LBPC у конфігураційному просторі PCI відеокарти, 0xF4.
+// Адреса з Linux i915 (PCI_LBPC 0xf4, "legacy/combination backlight modes").
+constexpr uint8_t PCI_LBPC = 0xF4;
+
+uint8_t lbpc() {
+    if (!init_device()) return 0;
+    return uint8_t(pci::read32(g.bus, g.dev, g.fn, PCI_LBPC) & 0xFF);
+}
+
+void set_lbpc(uint8_t v) {
+    if (!init_device()) return;
+    const uint32_t old = pci::read32(g.bus, g.dev, g.fn, PCI_LBPC);
+    pci::write32(g.bus, g.dev, g.fn, PCI_LBPC, (old & ~0xFFu) | v);
+}
+
+void backlight_registers(uint32_t& ctl, uint32_t& ctl2, uint8_t& lb) {
+    if (!init_device()) { ctl = ctl2 = 0; lb = 0; return; }
+    ctl = rd(BLC_PWM_CTL);
+    ctl2 = rd(0x61250);   // BLC_PWM_CTL2
+    lb = lbpc();
+}
+
 void remember_backlight() {   // яскравість могли змінити клавішами Fn (через BIOS) — запам'ятати її
     if (backlight_available()) g_bl_user = rd(BLC_PWM_CTL) & 0xFFFF;
 }

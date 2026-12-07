@@ -28,6 +28,11 @@ struct Stats {
     uint64_t ec_reads, ec_writes, ec_timeouts, events, refreshes, capacity_reads;
     uint32_t last_refresh_ms, last_capacity_ms;
 };
-Stats stats();   // чи знайдено Embedded Controller
+Stats stats();
+
+// Яскравість через ACPI (_BCL/_BCM екрана). 0 рівнів — немає.
+int backlight_levels();
+bool set_backlight_percent(unsigned percent);
+unsigned backlight_percent();   // чи знайдено Embedded Controller
 
 } // namespace acpi

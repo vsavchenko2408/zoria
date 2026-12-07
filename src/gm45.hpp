@@ -27,5 +27,9 @@ unsigned backlight_percent();
 unsigned backlight_user_percent();
 void set_backlight_percent(unsigned percent, bool remember);
 void remember_backlight();
+// Запасний шлях через байт LBPC (PCI 0xF4) і сирі регістри для діагностики.
+uint8_t lbpc();
+void set_lbpc(uint8_t v);
+void backlight_registers(uint32_t& ctl, uint32_t& ctl2, uint8_t& lbpc);
 
 } // namespace gm45

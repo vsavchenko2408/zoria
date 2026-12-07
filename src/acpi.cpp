@@ -262,6 +262,31 @@ void refresh() {
     g_info_valid = ok;
 }
 
+// ---- Яскравість через ACPI: метод _BCM пристрою екрана, рівні — у _BCL ----------------
+uacpi_namespace_node* g_lcd = nullptr;
+uint64_t g_bcl[32];
+int g_bcl_count = 0;
+int g_bcl_current = -1;
+
+void find_backlight() {
+    uacpi_namespace_for_each_child(uacpi_namespace_root(), [](void*, uacpi_namespace_node* n, uacpi_u32) {
+        const uacpi_object_name name = uacpi_namespace_node_name(n);
+        if (g_lcd || name.text[0] != '_' || name.text[1] != 'B' || name.text[2] != 'C' || name.text[3] != 'M')
+            return UACPI_ITERATION_DECISION_CONTINUE;
+        uacpi_namespace_node* dev = uacpi_namespace_node_parent(n);
+        uacpi_object* obj = nullptr;
+        uacpi_object_array a;
+        if (uacpi_eval_simple_package(dev, "_BCL", &obj) == UACPI_STATUS_OK &&
+            uacpi_object_get_package(obj, &a) == UACPI_STATUS_OK && a.count > 2) {
+            // Перші два числа — "від мережі" і "від батареї", далі — усі рівні.
+            for (uacpi_size i = 2; i < a.count && g_bcl_count < 32; ++i) g_bcl[g_bcl_count++] = pkg_int(a, i);
+            g_lcd = dev;
+        }
+        if (obj) uacpi_object_unref(obj);
+        return UACPI_ITERATION_DECISION_CONTINUE;
+    }, nullptr, UACPI_OBJECT_METHOD_BIT, UACPI_MAX_DEPTH_ANY, nullptr);
+}
+
 uacpi_interrupt_ret power_button(uacpi_handle) {
     g_power_button = true;              // вимикаємо не тут (це переривання), а в потоці ACPI
     return UACPI_INTERRUPT_HANDLED;
@@ -291,6 +316,7 @@ void acpi_thread(void*) {
     }, nullptr);
 
     cpufreq::init();   // таблиця частот процесора (_PDC + _PSS)
+    find_backlight();
 
     g_status = "ready";
     g_ready = true;
@@ -345,6 +371,43 @@ void poweroff() {
 }
 
 Stats stats() { return g_stats; }
+
+int backlight_levels() { return g_lcd ? g_bcl_count : 0; }
+
+// Відсоток -> найближчий рівень з _BCL (рівні можуть іти не по порядку).
+bool set_backlight_percent(unsigned percent) {
+    if (!g_ready || !g_lcd || !g_bcl_count) return false;
+    uint64_t lo = g_bcl[0], hi = g_bcl[0];
+    for (int i = 1; i < g_bcl_count; ++i) { if (g_bcl[i] < lo) lo = g_bcl[i]; if (g_bcl[i] > hi) hi = g_bcl[i]; }
+    const uint64_t target = lo + (hi - lo) * percent / 100;
+    int best = 0;
+    for (int i = 1; i < g_bcl_count; ++i) {
+        const uint64_t d = g_bcl[i] > target ? g_bcl[i] - target : target - g_bcl[i];
+        const uint64_t bd = g_bcl[best] > target ? g_bcl[best] - target : target - g_bcl[best];
+        if (d < bd) best = i;
+    }
+    uacpi_object* arg = uacpi_object_create_integer(g_bcl[best]);
+    if (!arg) return false;
+    uacpi_object_array args{&arg, 1};
+    const bool ok = uacpi_eval(g_lcd, "_BCM", &args, nullptr) == UACPI_STATUS_OK;
+    uacpi_object_unref(arg);
+    if (ok) g_bcl_current = best;
+    return ok;
+}
+
+unsigned backlight_percent() {
+    if (!g_lcd || !g_bcl_count) return 0;
+    uint64_t lo = g_bcl[0], hi = g_bcl[0];
+    for (int i = 1; i < g_bcl_count; ++i) { if (g_bcl[i] < lo) lo = g_bcl[i]; if (g_bcl[i] > hi) hi = g_bcl[i]; }
+    uacpi_u64 cur = 0;
+    if (uacpi_eval_simple_integer(g_lcd, "_BQC", &cur) != UACPI_STATUS_OK) {   // _BQC є не скрізь
+        if (g_bcl_current < 0) return 100;
+        cur = g_bcl[g_bcl_current];
+    }
+    if (cur < lo) cur = lo;
+    if (cur > hi) cur = hi;
+    return hi > lo ? unsigned((cur - lo) * 100 / (hi - lo)) : 100;
+}
 
 bool ec_info(uint16_t& data_port, uint16_t& cmd_port) {
     data_port = g_ec_data;
