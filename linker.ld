@@ -21,21 +21,35 @@ SECTIONS
     } :limine_requests
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
-    .text : { *(.text .text.*) } :text
+    .text : {
+        __text_start = .;
+        *(.text .text.*)
+        __text_end = .;
+    } :text
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
-    .rodata : { *(.rodata .rodata.*) } :rodata
+    .rodata : {
+        __rodata_start = .;
+        *(.rodata .rodata.*)
+    } :rodata
 
     .init_array : {
         PROVIDE_HIDDEN(__init_array_start = .);
         KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
         KEEP(*(.init_array))
         PROVIDE_HIDDEN(__init_array_end = .);
+        __rodata_end = .;
     } :rodata
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
-    .data : { *(.data .data.*) } :data
-    .bss  : { *(.bss .bss.*) *(COMMON) } :data
+    .data : {
+        __data_start = .;
+        *(.data .data.*)
+    } :data
+    .bss  : {
+        *(.bss .bss.*) *(COMMON)
+        __kernel_end = .;
+    } :data
 
     /DISCARD/ : { *(.eh_frame*) *(.note .note.*) *(.comment) }
 }

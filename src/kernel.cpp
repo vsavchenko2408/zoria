@@ -15,6 +15,9 @@
 #include "keyboard.hpp"
 #include "shell.hpp"
 #include "sysinfo.hpp"
+#include "pmm.hpp"
+#include "vmm.hpp"
+#include "heap.hpp"
 
 // ---- Запити до завантажувача ------------------------------------------------
 // Limine знаходить ці структури у бінарнику ядра і заповнює поле response.
@@ -30,6 +33,14 @@ volatile limine_framebuffer_request framebuffer_request = {
 __attribute__((used, section(".limine_requests")))
 volatile limine_memmap_request memmap_request = {
     .id = LIMINE_MEMMAP_REQUEST, .revision = 0, .response = nullptr};
+
+__attribute__((used, section(".limine_requests")))
+volatile limine_hhdm_request hhdm_request = {
+    .id = LIMINE_HHDM_REQUEST, .revision = 0, .response = nullptr};
+
+__attribute__((used, section(".limine_requests")))
+volatile limine_kernel_address_request kernel_address_request = {
+    .id = LIMINE_KERNEL_ADDRESS_REQUEST, .revision = 0, .response = nullptr};
 
 __attribute__((used, section(".limine_requests_start")))
 volatile LIMINE_REQUESTS_START_MARKER;
@@ -52,7 +63,7 @@ void draw_title_bar(Framebuffer& fb) {
     constexpr uint64_t kBarH = 48;
     fb.gradient_rect(0, 0, fb.width(), kBarH, {255, 170, 60}, {200, 70, 40});
 
-    const char* title = "ZORIA OS  v0.2.1";
+    const char* title = "ZORIA OS  v0.3";
     uint64_t x = 16;
     for (const char* p = title; *p; ++p, x += 24)
         fb.draw_char(x, 12, *p, {255, 255, 255}, {}, 3, true);
@@ -101,6 +112,17 @@ extern "C" [[noreturn]] void kmain() {
 
     cpu::load_gdt();      ok("GDT: kernel segments loaded");
     cpu::load_idt();      ok("IDT: 32 exception + 16 IRQ handlers");
+
+    if (!hhdm_request.response || !kernel_address_request.response || !memmap_request.response) {
+        console.print("Bootloader did not provide memory info. Halted.\n");
+        io::halt_forever();
+    }
+    pmm::init(memmap_request.response, hhdm_request.response->offset);
+    ok("PMM: physical page bitmap");
+    vmm::init(memmap_request.response, {kernel_address_request.response->physical_base,
+                                        kernel_address_request.response->virtual_base});
+    ok(vmm::nx_supported() ? "VMM: own page tables, NX enabled" : "VMM: own page tables (no NX)");
+    heap::init();         ok("Heap: new/delete work");
     pic::init();          ok("PIC 8259: IRQs remapped to vectors 32-47");
     timer::init();        ok("PIT timer: 100 Hz");
     keyboard::init();     ok("PS/2 keyboard");

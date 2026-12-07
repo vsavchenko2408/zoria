@@ -6,6 +6,9 @@
 #include "sysinfo.hpp"
 #include "timer.hpp"
 #include "io.hpp"
+#include "pmm.hpp"
+#include "vmm.hpp"
+#include "heap.hpp"
 
 namespace shell {
 
@@ -53,7 +56,10 @@ void cmd_help() {
            .print("  time      date and time from the RTC clock\n")
            .print("  uptime    time since boot\n")
            .print("  echo X    print X\n")
+           .print("  mem       physical memory and heap usage\n")
+           .print("  memtest   stress-test new/delete\n")
            .print("  crash     test: divide by zero -> kernel panic\n")
+           .print("  pagefault test: read an unmapped address\n")
            .print("  reboot    restart the computer\n")
            .print("Up arrow repeats the last command.\n");
 }
@@ -88,6 +94,92 @@ void cmd_crash() {
     (void)x;
 }
 
+void print_size(uint64_t bytes) {
+    if (bytes >= 10ull * 1024 * 1024) console.dec(bytes / (1024 * 1024)).print(" MB");
+    else if (bytes >= 10 * 1024)      console.dec(bytes / 1024).print(" KB");
+    else                              console.dec(bytes).print(" B");
+}
+
+void cmd_mem() {
+    const uint64_t total = pmm::total_pages(), used = pmm::used_pages();
+    console.print("Physical: ");
+    print_size(total * pmm::kPageSize);
+    console.print(" total, ");
+    print_size(used * pmm::kPageSize);
+    console.print(" used, ");
+    print_size((total - used) * pmm::kPageSize);
+    console.print(" free  (4 KB pages: ").dec(used).print('/').dec(total).print(")\n");
+
+    const auto h = heap::stats();
+    console.print("Heap:     ");
+    print_size(h.mapped_bytes);
+    console.print(" mapped, ");
+    print_size(h.used_bytes);
+    console.print(" used, ");
+    print_size(h.free_bytes);
+    console.print(" free, ").dec(h.blocks).print(" blocks (").dec(h.free_blocks).print(" free)\n");
+}
+
+// Простий псевдовипадковий генератор (xorshift) — для тесту.
+uint64_t g_rng = 0x9E3779B97F4A7C15ull;
+uint64_t rnd() { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return g_rng; }
+
+// Тестовий клас: перевіряємо, що new викликає конструктор, а delete — деструктор.
+struct Probe {
+    static inline int alive = 0;
+    uint64_t value;
+    explicit Probe(uint64_t v) : value(v) { ++alive; }
+    ~Probe() { --alive; }
+};
+
+void cmd_memtest() {
+    constexpr int kCount = 2000;
+    const uint64_t pages_before = pmm::used_pages();
+    console.print("Allocating ").dec(kCount).print(" blocks of random size...\n");
+
+    auto** blocks = new uint8_t*[kCount];
+    auto* sizes = new uint64_t[kCount];
+    for (int i = 0; i < kCount; ++i) {
+        sizes[i] = 1 + rnd() % 4000;
+        blocks[i] = new uint8_t[sizes[i]];
+        for (uint64_t j = 0; j < sizes[i]; ++j) blocks[i][j] = static_cast<uint8_t>(i + j);
+    }
+    cmd_mem();
+
+    // Звільнити кожен другий, потім перевірити, що решта даних не пошкоджена.
+    for (int i = 0; i < kCount; i += 2) { delete[] blocks[i]; blocks[i] = nullptr; }
+    uint64_t errors = 0;
+    for (int i = 1; i < kCount; i += 2)
+        for (uint64_t j = 0; j < sizes[i]; ++j)
+            if (blocks[i][j] != static_cast<uint8_t>(i + j)) ++errors;
+    for (int i = 1; i < kCount; i += 2) delete[] blocks[i];
+    delete[] sizes;
+    delete[] blocks;
+
+    Probe* p = new Probe(42);
+    const bool ctor_ok = Probe::alive == 1 && p->value == 42;
+    delete p;
+    const bool dtor_ok = Probe::alive == 0;
+
+    console.print("Data errors: ").dec(errors).print(", constructor: ").print(ctor_ok ? "ok" : "FAIL")
+           .print(", destructor: ").print(dtor_ok ? "ok" : "FAIL").print('\n');
+    cmd_mem();
+    const auto h = heap::stats();
+    console.set_color(errors == 0 && ctor_ok && dtor_ok && h.free_blocks == 1 ? Color{90, 220, 120} : Color{255, 90, 90});
+    console.print(errors == 0 && h.free_blocks == 1 ? "PASS: all memory returned, free blocks merged into one\n"
+                                                    : "FAIL\n");
+    console.set_color(kText);
+    (void)pages_before;
+}
+
+void cmd_pagefault() {
+    const uint64_t addr = 0x0000123456789000ull;
+    console.print("Address ").hex(addr, 16).print(" maps to physical ").hex(vmm::translate(addr))
+           .print(" (0 = not mapped). Reading it...\n");
+    volatile uint64_t v = *reinterpret_cast<volatile uint64_t*>(addr);
+    (void)v;
+}
+
 void execute(const char* line) {
     if (line[0] == '\0') return;
     const char* args;
@@ -99,6 +191,9 @@ void execute(const char* line) {
     else if (equals(line, "time"))    cmd_time();
     else if (equals(line, "uptime"))  cmd_uptime();
     else if ((args = match(line, "echo"))) console.print(args).print('\n');
+    else if (equals(line, "mem"))     cmd_mem();
+    else if (equals(line, "memtest")) cmd_memtest();
+    else if (equals(line, "pagefault")) cmd_pagefault();
     else if (equals(line, "crash"))   cmd_crash();
     else if (equals(line, "reboot"))  cmd_reboot();
     else {
