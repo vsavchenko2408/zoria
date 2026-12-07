@@ -4,6 +4,7 @@
 #include "timer.hpp"
 #include "keyboard.hpp"
 #include "mouse.hpp"
+#include "scheduler.hpp"
 #include "io.hpp"
 
 namespace {
@@ -49,7 +50,22 @@ const char* const kExceptionNames[32] = {
     "VMM communication", "Security", "Reserved",
 };
 
+// Виняток у звичайному (не критичному) потоці: вбиваємо тільки цей потік,
+// решта системи працює далі.
+[[noreturn]] void kill_faulting_thread(const InterruptFrame* f) {
+    sched::Thread* t = sched::current();
+    console.set_color({255, 120, 90});
+    console.print("\n[!] Thread '").print(t->name).print("' crashed: ").print(kExceptionNames[f->vector]);
+    if (f->vector == 14) console.print(" at ").hex(cpu::read_cr2(), 16);
+    console.print("\n    RIP=").hex(f->rip, 16).print(". The thread was stopped, the system keeps running.\n");
+    console.set_color({220, 220, 220});
+    if (t->on_crash) t->on_crash();
+    sched::exit();
+}
+
 [[noreturn]] void panic(const InterruptFrame* f) {
+    if (sched::running() && !sched::current()->critical) kill_faulting_thread(f);
+
     console.set_color({255, 90, 90});
     console.print("\n\n*** KERNEL PANIC: ").print(kExceptionNames[f->vector])
            .print(" (exception ").dec(f->vector).print(") ***\n");
@@ -57,6 +73,7 @@ const char* const kExceptionNames[32] = {
     console.print("RIP=").hex(f->rip, 16).print("  error=").hex(f->error_code).print('\n');
     if (f->vector == 14) console.print("CR2 (bad address)=").hex(cpu::read_cr2(), 16).print('\n');
     console.print("RSP=").hex(f->rsp, 16).print("  RAX=").hex(f->rax, 16).print('\n');
+    if (sched::running()) console.print("Thread: ").print(sched::current()->name).print('\n');
     console.print("System halted. Restart the computer.\n");
     console.flush(); // показати повідомлення, навіть якщо працює віконна система
     io::halt_forever();
@@ -73,8 +90,15 @@ extern "C" void interrupt_dispatch(InterruptFrame* frame) {
     const uint8_t irq = static_cast<uint8_t>(v - pic::kIrqBase);
     if (pic::is_spurious(irq)) return;
 
+    if (irq == 0) {
+        // EOI надсилаємо ДО перемикання: інакше PIC не дасть наступного тику,
+        // поки цей потік не отримає процесор знову.
+        pic::end_of_interrupt(irq);
+        timer::on_tick();
+        sched::on_tick();   // тут може статися перемикання на інший потік
+        return;
+    }
     switch (irq) {
-        case 0: timer::on_tick(); break;
         case 1: keyboard::on_irq(); break;
         case 12: mouse::on_irq(); break;
         default: break;

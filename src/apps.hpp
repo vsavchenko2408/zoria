@@ -20,7 +20,16 @@ public:
     bool take_dirty(gui::Rect& r) override;
 };
 
+// Демонстрація багатозадачності: три смуги, кожну рухає свій потік.
+class ThreadDemoWindow : public gui::Window {
+public:
+    ThreadDemoWindow(int64_t x, int64_t y);
+    void draw_bar(int index, uint64_t value, uint64_t max);
+    bool take_dirty(gui::Rect& r) override;
+};
+
 void start_desktop(Framebuffer* screen);  // створити робочий стіл і вікна
+void open_thread_demo();
 SysMonWindow* sysmon();
 
 } // namespace apps

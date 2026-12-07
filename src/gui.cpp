@@ -1,3 +1,4 @@
+#include "lock.hpp"
 #include "gui.hpp"
 #include "rtc.hpp"
 
@@ -133,6 +134,7 @@ void Desktop::draw_clock() {
 }
 
 void Desktop::add(Window* w) {
+    IrqGuard guard; // захист від втручання інших потоків
     if (count_ >= kMaxWindows) return;
     windows_[count_++] = w;
     set_focus(w);
@@ -149,6 +151,7 @@ void Desktop::raise(Window* w) {
 }
 
 void Desktop::toggle(Window* w) {
+    IrqGuard guard; // захист від втручання інших потоків
     w->visible = !w->visible;
     if (w->visible) { raise(w); set_focus(w); }
     else if (focused_ == w) set_focus(nullptr);
@@ -174,6 +177,7 @@ void Desktop::invalidate(const Rect& r) {
 }
 
 void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
+    IrqGuard guard; // захист від втручання інших потоків
     const Rect old_cursor{mx_, my_, kCursorW, kCursorH};
     mx_ = max64(0, min64(int64_t(screen_->width()) - 1, mx_ + dx));
     my_ = max64(0, min64(int64_t(screen_->height()) - 1, my_ + dy));
@@ -211,11 +215,13 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
 }
 
 void Desktop::on_second() {
+    IrqGuard guard; // захист від втручання інших потоків
     draw_clock();
     for (int i = 0; i < count_; ++i) windows_[i]->on_second();
 }
 
 void Desktop::update() {
+    IrqGuard guard; // захист від втручання інших потоків
     // Зібрати зміни всередині вікон.
     for (int i = 0; i < count_; ++i) {
         Window* w = windows_[i];

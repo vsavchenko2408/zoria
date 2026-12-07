@@ -5,5 +5,6 @@ namespace shell {
 
 void start();            // привітання і перше запрошення
 void on_key(int key);    // обробити одну натиснуту клавішу
+void spawn_thread();     // запустити оболонку як окремий потік (перезапускається після падіння)
 
 } // namespace shell

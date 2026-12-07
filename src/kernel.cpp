@@ -24,6 +24,7 @@
 #include "gui.hpp"
 #include "apps.hpp"
 #include "rtc.hpp"
+#include "scheduler.hpp"
 
 // ---- Запити до завантажувача ------------------------------------------------
 // Limine знаходить ці структури у бінарнику ядра і заповнює поле response.
@@ -137,28 +138,33 @@ extern "C" [[noreturn]] void kmain() {
     // Віконна система: з цього моменту консоль живе у вікні "Terminal".
     apps::start_desktop(&screen);
     console.set_color({120, 220, 255});
-    console.print("Zoria OS v0.5.1 - welcome!\n");
+    console.print("Zoria OS v0.6 - welcome!\n");
     console.set_color({220, 220, 220});
-    console.print("Boot: memory, interrupts, keyboard OK\n");
+    console.print("Boot: memory, interrupts, keyboard, scheduler OK\n");
     console.print("Mouse: ").print(have_mouse ? "OK - drag windows by the title bar\n" : "not found\n");
     console.print("Screen: ").dec(screen.width()).print('x').dec(screen.height())
            .print(native ? " (native, own GM45 driver)\n" : "\n");
+    // Багатозадачність: цей код стає потоком "kernel" (робочий стіл),
+    // оболонка отримує власний потік.
+    sched::init();
     shell::start();
+    shell::spawn_thread();
     gui::desktop.update();
 
     // Головний цикл: спимо (hlt), доки переривання не принесе натискання клавіші.
     uint64_t last_second = timer::ticks() / timer::kHz;
     for (;;) {
-        int key;
-        while ((key = keyboard::get_char()) >= 0) shell::on_key(key);
-
         mouse::Event e;
         while (mouse::get_event(e)) gui::desktop.on_mouse(e.dx, e.dy, e.buttons);
 
         const uint64_t second = timer::ticks() / timer::kHz;
-        if (second != last_second) { last_second = second; gui::desktop.on_second(); }
+        if (second != last_second) {
+            last_second = second;
+            gui::desktop.on_second();
+            sched::reap_dead();
+        }
 
         gui::desktop.update();   // перемалювати лише те, що змінилось
-        asm volatile("hlt");     // спати до наступного переривання
+        sched::sleep_ms(10);     // віддати процесор іншим потокам до наступного кадру
     }
 }

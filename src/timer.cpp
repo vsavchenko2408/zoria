@@ -1,5 +1,6 @@
 #include "timer.hpp"
 #include "io.hpp"
+#include "scheduler.hpp"
 
 namespace timer {
 
@@ -20,6 +21,7 @@ void on_tick() { g_ticks = g_ticks + 1; }
 uint64_t ticks() { return g_ticks; }
 
 void sleep_ms(uint64_t ms) {
+    if (sched::running()) { sched::sleep_ms(ms); return; }
     const uint64_t end = g_ticks + (ms * kHz + 999) / 1000;
     while (g_ticks < end) asm volatile("hlt");
 }

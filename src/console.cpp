@@ -1,3 +1,4 @@
+#include "lock.hpp"
 #include "console.hpp"
 #include "serial.hpp"
 
@@ -23,6 +24,7 @@ void Console::mark(uint64_t x, uint64_t y, uint64_t w, uint64_t h) {
 }
 
 bool Console::take_dirty(uint64_t& x, uint64_t& y, uint64_t& w, uint64_t& h) {
+    IrqGuard guard; // захист від втручання інших потоків
     if (!dirty_) return false;
     x = dx0_; y = dy0_; w = dx1_ - dx0_; h = dy1_ - dy0_;
     dirty_ = false;
@@ -69,6 +71,7 @@ void Console::newline() {
 }
 
 Console& Console::print(char c) {
+    IrqGuard guard; // захист від втручання інших потоків
     if (c == '\n') { newline(); return *this; }
     serial::put(c);
     if (!fb_) return *this;
@@ -80,6 +83,7 @@ Console& Console::print(char c) {
 }
 
 void Console::backspace() {
+    IrqGuard guard; // захист від втручання інших потоків
     if (col_ == 0) return;
     --col_;
     cells_[row_][col_] = {' ', fg_};
@@ -88,6 +92,7 @@ void Console::backspace() {
 }
 
 void Console::show_cursor(bool visible) {
+    IrqGuard guard; // захист від втручання інших потоків
     if (!fb_ || col_ >= cols_) return;
     const uint64_t x = col_ * 8 * scale_;
     const uint64_t y = top_ + row_ * line_height() + 8 * scale_;

@@ -1,3 +1,4 @@
+#include "lock.hpp"
 #include "pmm.hpp"
 #include "limine.h"
 
@@ -68,6 +69,7 @@ void init(const limine_memmap_response* memmap, uint64_t hhdm_offset) {
 }
 
 uint64_t alloc_page() {
+    IrqGuard guard; // захист від втручання інших потоків
     const uint64_t words = (g_page_count + 63) / 64;
     for (uint64_t n = 0; n < words; ++n) {
         const uint64_t w = (g_next_hint + n) % words;
@@ -87,6 +89,7 @@ uint64_t alloc_page() {
 }
 
 void free_page(uint64_t phys) {
+    IrqGuard guard; // захист від втручання інших потоків
     const uint64_t page = phys / kPageSize;
     if (page >= g_page_count || !test_bit(page)) return; // захист від подвійного звільнення
     clear_bit(page);

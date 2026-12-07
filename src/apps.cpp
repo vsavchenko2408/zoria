@@ -4,6 +4,8 @@
 #include "timer.hpp"
 #include "pmm.hpp"
 #include "heap.hpp"
+#include "scheduler.hpp"
+#include "lock.hpp"
 
 namespace apps {
 
@@ -30,6 +32,7 @@ private:
 
 TerminalWindow* g_terminal = nullptr;
 SysMonWindow* g_sysmon = nullptr;
+ThreadDemoWindow* g_demo = nullptr;
 
 } // namespace
 
@@ -45,7 +48,7 @@ bool TerminalWindow::take_dirty(gui::Rect& r) {
 }
 
 // ---- Системний монітор ------------------------------------------------------------
-SysMonWindow::SysMonWindow(int64_t x, int64_t y) : Window("System monitor", x, y, 300, 176, true) {
+SysMonWindow::SysMonWindow(int64_t x, int64_t y) : Window("System monitor", x, y, 300, 206, true) {
     on_second();
 }
 
@@ -79,6 +82,10 @@ void SysMonWindow::on_second() {
     heap << "Heap " << heap::stats().mapped_bytes / 1024 << " KB";
     c.draw_text(16, 136, heap.c_str(), label, 2);
 
+    Text cpu;
+    cpu << "CPU " << 100 - sched::idle_percent() << "%  Thr " << uint64_t(sched::count());
+    c.draw_text(16, 166, cpu.c_str(), {255, 190, 80}, 2);
+
     mark_dirty({0, 0, int64_t(c.width()), int64_t(c.height())});
 }
 
@@ -89,9 +96,72 @@ bool SysMonWindow::take_dirty(gui::Rect& r) {
     return true;
 }
 
+// ---- Демонстрація потоків --------------------------------------------------------
+namespace {
+
+constexpr uint64_t kBarMax = 1000;
+constexpr const char* kWorkerNames[3] = {"worker-fast", "worker-slow", "spinner"};
+constexpr Color kBarColors[3] = {{90, 220, 120}, {80, 160, 255}, {255, 150, 60}};
+
+void demo_worker(void* arg) {
+    const int index = int(reinterpret_cast<uint64_t>(arg));
+    uint64_t value = 0;
+    while (g_demo && g_demo->visible) {
+        value = (value + 1) % (kBarMax + 1);
+        if (index == 2) {
+            // "spinner" НІКОЛИ не віддає процесор сам: рахує без зупинки.
+            // Система все одно не зависає — таймер примусово перемикає потоки.
+            for (int i = 0; i < 200000; ++i) asm volatile("" ::: "memory"); // "порожня" робота
+        } else {
+            sched::sleep_ms(index == 0 ? 10 : 60);
+        }
+        g_demo->draw_bar(index, value, kBarMax);
+    }
+}
+
+} // namespace
+
+ThreadDemoWindow::ThreadDemoWindow(int64_t x, int64_t y) : Window("Threads demo", x, y, 420, 170, true) {
+    Framebuffer& c = content();
+    c.fill({22, 24, 38});
+    for (int i = 0; i < 3; ++i) c.draw_text(16, 18 + i * 50, kWorkerNames[i], {200, 205, 225}, 1);
+}
+
+void ThreadDemoWindow::draw_bar(int index, uint64_t value, uint64_t max) {
+    IrqGuard guard;
+    Framebuffer& c = content();
+    const int64_t y = 32 + index * 50, w = 388;
+    const int64_t filled = w * int64_t(value) / int64_t(max);
+    c.fill_rect(16, y, filled, 14, kBarColors[index]);
+    c.fill_rect(16 + filled, y, w - filled, 14, {50, 54, 76});
+    mark_dirty({16, y, w, 14});
+}
+
+bool ThreadDemoWindow::take_dirty(gui::Rect& r) {
+    if (!dirty_) return false;
+    dirty_ = false;
+    r = dirty_rect_;
+    return true;
+}
+
+void open_thread_demo() {
+    if (!g_demo) {
+        g_demo = new ThreadDemoWindow(300, 420);
+        gui::desktop.add(g_demo);
+    } else if (!g_demo->visible) {
+        gui::desktop.toggle(g_demo);
+    } else {
+        console.print("Demo is already running (close its window to stop the workers).\n");
+        return;
+    }
+    for (int i = 0; i < 3; ++i)
+        sched::spawn(kWorkerNames[i], demo_worker, reinterpret_cast<void*>(uint64_t(i)));
+    console.print("Started 3 worker threads. Try 'ps', 'kill N', or close the window.\n");
+}
+
 // ---- Запуск робочого столу ---------------------------------------------------------
 void start_desktop(Framebuffer* screen) {
-    gui::desktop.init(screen, "ZORIA OS  v0.5.1");
+    gui::desktop.init(screen, "ZORIA OS  v0.6");
     const int64_t sw = int64_t(screen->width()), sh = int64_t(screen->height());
 
     // Термінал ліворуч (57 колонок по 16 пікселів), монітор праворуч угорі.

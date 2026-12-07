@@ -1,3 +1,4 @@
+#include "lock.hpp"
 #include "heap.hpp"
 #include "pmm.hpp"
 #include "vmm.hpp"
@@ -89,6 +90,7 @@ void merge_with_next(Block* b) {
 void init() { grow(64 * 1024); }
 
 void* alloc(size_t size) {
+    IrqGuard guard; // захист від втручання інших потоків
     if (size == 0) size = 1;
     size = align_up(size, kAlign);
 
@@ -107,6 +109,7 @@ void* alloc(size_t size) {
 }
 
 void free(void* ptr) {
+    IrqGuard guard; // захист від втручання інших потоків
     if (!ptr) return;
     Block* b = static_cast<Block*>(ptr) - 1;
     if (b->magic != kMagic) corrupted("free() of a bad pointer", ptr);
@@ -117,6 +120,7 @@ void free(void* ptr) {
 }
 
 Stats stats() {
+    IrqGuard guard; // захист від втручання інших потоків
     Stats s{g_end - kHeapBase, 0, 0, 0, 0};
     for (Block* b = g_first; b; b = b->next) {
         ++s.blocks;

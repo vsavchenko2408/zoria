@@ -1,3 +1,4 @@
+#include "lock.hpp"
 #include "vmm.hpp"
 #include "pmm.hpp"
 #include "limine.h"
@@ -86,6 +87,7 @@ uint64_t align_up(uint64_t v, uint64_t a)   { return (v + a - 1) & ~(a - 1); }
 } // namespace
 
 bool map_page(uint64_t virt, uint64_t phys, uint64_t flags) {
+    IrqGuard guard; // захист від втручання інших потоків
     uint64_t* pdpt = next_level(g_pml4, idx(virt, 3), true);
     if (!pdpt) return false;
     uint64_t* pd = next_level(pdpt, idx(virt, 2), true);
@@ -99,6 +101,7 @@ bool map_page(uint64_t virt, uint64_t phys, uint64_t flags) {
 }
 
 void unmap_page(uint64_t virt) {
+    IrqGuard guard; // захист від втручання інших потоків
     uint64_t* pdpt = next_level(g_pml4, idx(virt, 3), false);
     uint64_t* pd = pdpt ? next_level(pdpt, idx(virt, 2), false) : nullptr;
     if (!pd || (pd[idx(virt, 1)] & Huge)) return;

@@ -6,6 +6,7 @@
 #include "sysinfo.hpp"
 #include "timer.hpp"
 #include "io.hpp"
+#include "lock.hpp"
 #include "pmm.hpp"
 #include "vmm.hpp"
 #include "heap.hpp"
@@ -14,6 +15,7 @@
 #include "apps.hpp"
 #include "gui.hpp"
 #include "mouse.hpp"
+#include "scheduler.hpp"
 
 namespace shell {
 
@@ -61,6 +63,9 @@ void cmd_help() {
            .print("  native    check GM45 native mode (auto at boot)\n")
            .print("  sysmon    show/hide the System monitor window\n")
            .print("  mouse     mouse driver statistics\n")
+           .print("  ps        list threads and their CPU usage\n")
+           .print("  demo      open a window with 3 worker threads\n")
+           .print("  kill N    stop thread number N\n")
            .print("  pci       list PCI devices\n")
            .print("  time      local date and time (Denmark) and UTC\n")
            .print("  uptime    time since boot\n")
@@ -104,7 +109,7 @@ void cmd_uptime() {
 }
 
 void cmd_crash() {
-    console.print("Dividing by zero...\n");
+    console.print("Dividing by zero in thread '").print(sched::current()->name).print("'...\n");
     volatile int zero = 0;
     volatile int x = 42 / zero;
     (void)x;
@@ -202,6 +207,66 @@ void cmd_native() {
     gm45::switch_to_native(m); // якщо вже рідний — просто повідомить про це
 }
 
+const char* state_name(sched::State st) {
+    switch (st) {
+        case sched::State::Ready:    return "ready   ";
+        case sched::State::Running:  return "RUNNING ";
+        case sched::State::Sleeping: return "sleeping";
+        case sched::State::Dead:     return "dead    ";
+    }
+    return "?";
+}
+
+void cmd_ps() {
+    console.set_color(kAccent);
+    console.print(" ID  NAME          STATE     CPU   TIME\n");
+    console.set_color(kText);
+    // Копіюємо дані під захистом, а друкуємо вже без нього.
+    struct Row { uint32_t id; char name[24]; sched::State st; uint64_t pct, used; bool crit; };
+    Row rows[64];
+    int n = 0;
+    {
+        IrqGuard g;
+        for (int i = 0; i < sched::count() && n < 64; ++i) {
+            const sched::Thread* t = sched::at(i);
+            rows[n] = {t->id, {}, t->state, t->ticks_last_window * 100 / timer::kHz, t->ticks_used, t->critical};
+            for (int k = 0; k < 24; ++k) rows[n].name[k] = t->name[k];
+            ++n;
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        const Row& r = rows[i];
+        if (r.id < 10) console.print(' ');
+        console.print(' ').dec(r.id).print("  ").print(r.name);
+        for (int k = 0; r.name[k] || k < 14; ++k) if (!r.name[k]) console.print(' ');
+        console.print(state_name(r.st)).print("  ");
+        if (r.pct < 10) console.print(' ');
+        if (r.pct < 100) console.print(' ');
+        console.dec(r.pct).print("%  ").dec(r.used / timer::kHz).print('.').dec(r.used % timer::kHz, 2).print("s");
+        if (r.crit) console.print(" *");
+        console.print('\n');
+    }
+    console.print("* = system thread (cannot be killed)\n");
+}
+
+uint64_t parse_number(const char* s, bool& ok) {
+    uint64_t v = 0;
+    ok = *s != '\0';
+    for (; *s; ++s) {
+        if (*s < '0' || *s > '9') { ok = false; return 0; }
+        v = v * 10 + uint64_t(*s - '0');
+    }
+    return v;
+}
+
+void cmd_kill(const char* args) {
+    bool ok;
+    const uint64_t id = parse_number(args, ok);
+    if (!ok) { console.print("Usage: kill N   (see 'ps')\n"); return; }
+    if (sched::kill(static_cast<uint32_t>(id))) console.print("Thread ").dec(id).print(" stopped.\n");
+    else console.print("Cannot stop thread ").dec(id).print(" (not found or system thread).\n");
+}
+
 void execute(const char* line) {
     if (line[0] == '\0') return;
     const char* args;
@@ -219,6 +284,9 @@ void execute(const char* line) {
     else if (equals(line, "gpu"))     gm45::print_report();
     else if (equals(line, "native"))  cmd_native();
     else if (equals(line, "mouse"))   console.print("Mouse IRQs: ").dec(mouse::irq_count()).print(", packets: ").dec(mouse::packet_count()).print('\n');
+    else if (equals(line, "ps"))      cmd_ps();
+    else if (equals(line, "demo"))    apps::open_thread_demo();
+    else if ((args = match(line, "kill"))) cmd_kill(args);
     else if (equals(line, "sysmon"))  gui::desktop.toggle(apps::sysmon());
     else if (equals(line, "mem"))     cmd_mem();
     else if (equals(line, "memtest")) cmd_memtest();
@@ -275,6 +343,30 @@ void on_key(int key) {
         console.print(c);
     }
     console.show_cursor(true);
+}
+
+namespace {
+
+void shell_thread(void*) {
+    for (;;) {
+        int key;
+        while ((key = keyboard::get_char()) >= 0) on_key(key);
+        sched::sleep_ms(10); // немає клавіш — віддаємо процесор іншим
+    }
+}
+
+void respawn_after_crash() {
+    g_len = 0;
+    console.print("Restarting the shell...\n");
+    spawn_thread();
+    prompt();
+}
+
+} // namespace
+
+void spawn_thread() {
+    sched::Thread* t = sched::spawn("shell", shell_thread);
+    if (t) t->on_crash = respawn_after_crash;
 }
 
 } // namespace shell
