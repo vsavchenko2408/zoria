@@ -17,13 +17,18 @@ CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra \
 LDFLAGS  := -nostdlib -static -z max-page-size=0x1000 -z noexecstack -T linker.ld
 
 SRCS := $(wildcard src/*.cpp)
-OBJS := $(SRCS:src/%.cpp=build/%.o)
+ASMS := $(wildcard src/*.asm)
+OBJS := $(SRCS:src/%.cpp=build/%.o) $(ASMS:src/%.asm=build/%.asm.o)
 
 all: zoria.iso
 
 build/%.o: src/%.cpp $(wildcard src/*.hpp)
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+build/%.asm.o: src/%.asm
+	@mkdir -p build
+	nasm -f elf64 $< -o $@
 
 build/kernel: $(OBJS) linker.ld
 	$(LD) $(LDFLAGS) $(OBJS) -o $@

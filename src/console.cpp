@@ -8,20 +8,44 @@ void Console::init(Framebuffer* fb, uint64_t top_px, unsigned scale) {
     top_ = top_px;
     scale_ = scale;
     cols_ = fb->width() / (8 * scale);
-    rows_ = (fb->height() - top_px) / (8 * scale + 2 * scale); // +2*scale — проміжок між рядками
+    rows_ = (fb->height() - top_px) / line_height();
+    if (cols_ > kMaxCols) cols_ = kMaxCols;
+    if (rows_ > kMaxRows) rows_ = kMaxRows;
+    clear();
+}
+
+void Console::clear() {
+    for (uint64_t r = 0; r < rows_; ++r)
+        for (uint64_t c = 0; c < cols_; ++c) cells_[r][c] = {' ', fg_};
     col_ = row_ = 0;
+    if (fb_) fb_->fill_rect(0, top_, fb_->width(), fb_->height() - top_, bg_);
+}
+
+void Console::draw_cell(uint64_t col, uint64_t row) {
+    const Cell& cell = cells_[row][col];
+    fb_->draw_char(col * 8 * scale_, top_ + row * line_height() + scale_,
+                   cell.ch, cell.fg, bg_, scale_);
+}
+
+void Console::redraw_all() {
     fb_->fill_rect(0, top_, fb_->width(), fb_->height() - top_, bg_);
+    for (uint64_t r = 0; r < rows_; ++r)
+        for (uint64_t c = 0; c < cols_; ++c)
+            if (cells_[r][c].ch != ' ') draw_cell(c, r);
 }
 
 void Console::newline() {
     serial::put('\r');
     serial::put('\n');
     col_ = 0;
-    if (++row_ >= rows_) {
-        const uint64_t line_h = 8 * scale_ + 2 * scale_;
-        fb_->scroll_up(top_, rows_ * line_h, line_h, bg_);
-        row_ = rows_ - 1;
-    }
+    if (++row_ < rows_) return;
+
+    // Прокрутка: зсуваємо сітку на рядок вгору і перемальовуємо.
+    for (uint64_t r = 1; r < rows_; ++r)
+        for (uint64_t c = 0; c < cols_; ++c) cells_[r - 1][c] = cells_[r][c];
+    for (uint64_t c = 0; c < cols_; ++c) cells_[rows_ - 1][c] = {' ', fg_};
+    row_ = rows_ - 1;
+    if (fb_) redraw_all();
 }
 
 Console& Console::print(char c) {
@@ -29,10 +53,25 @@ Console& Console::print(char c) {
     serial::put(c);
     if (!fb_) return *this;
     if (col_ >= cols_) newline();
-    const uint64_t line_h = 8 * scale_ + 2 * scale_;
-    fb_->draw_char(col_ * 8 * scale_, top_ + row_ * line_h + scale_, c, fg_, bg_, scale_);
+    cells_[row_][col_] = {c, fg_};
+    draw_cell(col_, row_);
     ++col_;
     return *this;
+}
+
+void Console::backspace() {
+    if (col_ == 0) return;
+    --col_;
+    cells_[row_][col_] = {' ', fg_};
+    if (fb_) draw_cell(col_, row_);
+    serial::put('\b'); serial::put(' '); serial::put('\b');
+}
+
+void Console::show_cursor(bool visible) {
+    if (!fb_ || col_ >= cols_) return;
+    const uint64_t x = col_ * 8 * scale_;
+    const uint64_t y = top_ + row_ * line_height() + 8 * scale_;
+    fb_->fill_rect(x, y, 8 * scale_, scale_ * 2, visible ? Color{255, 190, 80} : bg_);
 }
 
 Console& Console::print(const char* s) {
@@ -40,10 +79,11 @@ Console& Console::print(const char* s) {
     return *this;
 }
 
-Console& Console::dec(uint64_t value) {
+Console& Console::dec(uint64_t value, unsigned min_digits) {
     char buf[21];
-    int i = 0;
+    unsigned i = 0;
     do { buf[i++] = char('0' + value % 10); value /= 10; } while (value);
+    while (i < min_digits && i < sizeof(buf)) buf[i++] = '0';
     while (i) print(buf[--i]);
     return *this;
 }

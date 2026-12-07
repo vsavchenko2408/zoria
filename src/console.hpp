@@ -1,23 +1,37 @@
 // Текстова консоль поверх framebuffer. Друкує одночасно на екран і в COM1.
+// Тримає копію всього тексту в пам'яті (сітка клітинок), щоб прокрутка лише
+// ПИСАЛА у відеопам'ять: читати з неї на справжньому залізі дуже повільно.
 #pragma once
 #include "framebuffer.hpp"
 
 class Console {
 public:
-    // Консоль займає область екрана починаючи з top_px.
     void init(Framebuffer* fb, uint64_t top_px, unsigned scale);
 
     void set_color(Color fg) { fg_ = fg; }
+    void clear();
+    void backspace();
+    void show_cursor(bool visible);
 
     Console& print(const char* s);
     Console& print(char c);
-    Console& dec(uint64_t value);
+    Console& dec(uint64_t value, unsigned min_digits = 0);
     Console& hex(uint64_t value, unsigned digits = 0); // digits=0 — без ведучих нулів
 
 private:
+    struct Cell {
+        char ch;
+        Color fg;
+    };
+    static constexpr uint64_t kMaxCols = 240, kMaxRows = 100;
+
     void newline();
+    void draw_cell(uint64_t col, uint64_t row);
+    void redraw_all();
+    uint64_t line_height() const { return 10 * scale_; } // 8 пікселів літера + 2 проміжок
 
     Framebuffer* fb_ = nullptr;
+    Cell cells_[kMaxRows][kMaxCols]{};
     uint64_t top_ = 0, cols_ = 0, rows_ = 0;
     uint64_t col_ = 0, row_ = 0;
     unsigned scale_ = 1;

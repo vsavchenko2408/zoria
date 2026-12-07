@@ -12,7 +12,7 @@
 
 ## Збірка на Debian
 ```
-sudo apt install build-essential xorriso qemu-system-x86 git
+sudo apt install build-essential nasm xorriso qemu-system-x86 git
 make          # перший раз сам завантажить Limine з GitHub
 make run      # запуск у QEMU
 ```

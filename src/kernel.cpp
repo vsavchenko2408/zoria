@@ -9,6 +9,12 @@
 #include "framebuffer.hpp"
 #include "console.hpp"
 #include "pci.hpp"
+#include "cpu.hpp"
+#include "pic.hpp"
+#include "timer.hpp"
+#include "keyboard.hpp"
+#include "shell.hpp"
+#include "sysinfo.hpp"
 
 // ---- Запити до завантажувача ------------------------------------------------
 // Limine знаходить ці структури у бінарнику ядра і заповнює поле response.
@@ -33,25 +39,6 @@ volatile LIMINE_REQUESTS_END_MARKER;
 
 // ---- Допоміжне ----------------------------------------------------------------
 
-// Назва процесора прямо з інструкції CPUID (листи 0x80000002..4).
-void cpu_brand(char out[49]) {
-    auto* words = reinterpret_cast<uint32_t*>(out);
-    for (uint32_t leaf = 0; leaf < 3; ++leaf) {
-        uint32_t a, b, c, d;
-        asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000002 + leaf));
-        words[leaf * 4 + 0] = a;
-        words[leaf * 4 + 1] = b;
-        words[leaf * 4 + 2] = c;
-        words[leaf * 4 + 3] = d;
-    }
-    out[48] = '\0';
-}
-
-const char* skip_spaces(const char* s) {
-    while (*s == ' ') ++s;
-    return s;
-}
-
 uint64_t usable_memory_bytes() {
     auto* resp = memmap_request.response;
     if (!resp) return 0;
@@ -65,7 +52,7 @@ void draw_title_bar(Framebuffer& fb) {
     constexpr uint64_t kBarH = 48;
     fb.gradient_rect(0, 0, fb.width(), kBarH, {255, 170, 60}, {200, 70, 40});
 
-    const char* title = "ZORIA OS  v0.1";
+    const char* title = "ZORIA OS  v0.2";
     uint64_t x = 16;
     for (const char* p = title; *p; ++p, x += 24)
         fb.draw_char(x, 12, *p, {255, 255, 255}, {}, 3, true);
@@ -101,23 +88,36 @@ extern "C" [[noreturn]] void kmain() {
 
     draw_title_bar(fb);
     console.init(&fb, 48, fb.width() >= 1024 ? 2 : 1);
+    sysinfo::set_memory(usable_memory_bytes());
+    sysinfo::set_screen(lfb->width, lfb->height, lfb->bpp);
 
-    console.set_color({120, 220, 255});
-    console.print("Hello from my own kernel! Not Linux, not Unix.\n\n");
-    console.set_color({220, 220, 220});
+    auto ok = [](const char* what) {
+        console.set_color({90, 220, 120});
+        console.print("[ OK ] ");
+        console.set_color({220, 220, 220});
+        console.print(what).print('\n');
+    };
 
-    char brand[49];
-    cpu_brand(brand);
-    console.print("CPU:     ").print(skip_spaces(brand)).print('\n');
-    console.print("RAM:     ").dec(usable_memory_bytes() / (1024 * 1024)).print(" MB usable\n");
-    console.print("Screen:  ").dec(lfb->width).print('x').dec(lfb->height)
-           .print(", ").dec(lfb->bpp).print(" bits per pixel\n\n");
+    cpu::load_gdt();      ok("GDT: kernel segments loaded");
+    cpu::load_idt();      ok("IDT: 32 exception + 16 IRQ handlers");
+    pic::init();          ok("PIC 8259: IRQs remapped to vectors 32-47");
+    timer::init();        ok("PIT timer: 100 Hz");
+    keyboard::init();     ok("PS/2 keyboard");
 
-    console.set_color({120, 220, 255});
-    console.print("PCI devices (bus:dev.fn  vendor:device  name  class):\n");
-    console.set_color({220, 220, 220});
-    const unsigned n = pci::print_all_devices();
-    console.print("\nTotal: ").dec(n).print(" PCI devices. Kernel halted.\n");
+    pic::unmask(0);       // таймер
+    pic::unmask(1);       // клавіатура
+    cpu::enable_interrupts();
+    ok("Interrupts enabled");
+    console.print("\n");
 
-    io::halt_forever();
+    sysinfo::print();
+    console.print("\n");
+    shell::start();
+
+    // Головний цикл: спимо (hlt), доки переривання не принесе натискання клавіші.
+    for (;;) {
+        int key;
+        while ((key = keyboard::get_char()) >= 0) shell::on_key(key);
+        asm volatile("hlt");
+    }
 }
