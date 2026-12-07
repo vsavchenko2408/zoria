@@ -652,6 +652,11 @@ void cmd_battery() {
     console.print('\n');
     if (b.minutes_left) console.print("  about ").dec(b.minutes_left / 60).print("h ").dec(b.minutes_left % 60, 2).print("m left\n");
     if (b.critical) console.print("  CRITICAL: plug in the charger!\n");
+    const acpi::Stats st = acpi::stats();
+    console.print("ACPI work: EC reads ").dec(st.ec_reads).print(", writes ").dec(st.ec_writes)
+           .print(", timeouts ").dec(st.ec_timeouts).print(", events ").dec(st.events).print('\n')
+           .print("  battery updates ").dec(st.refreshes).print(" (last ").dec(st.last_refresh_ms)
+           .print(" ms), capacity reads ").dec(st.capacity_reads).print(" (last ").dec(st.last_capacity_ms).print(" ms)\n");
 }
 
 void execute(const char* line) {

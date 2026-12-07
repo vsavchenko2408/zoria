@@ -21,6 +21,13 @@ const char* status();            // "starting", "ready", або опис пом�
 bool battery(Battery& out);      // false — батареї немає або ACPI не готовий
 [[noreturn]] void poweroff();    // повне вимкнення (стан S5)
 bool reboot();
-bool ec_info(uint16_t& data_port, uint16_t& cmd_port);   // чи знайдено Embedded Controller
+bool ec_info(uint16_t& data_port, uint16_t& cmd_port);
+
+// Лічильники роботи ACPI: скільки звертань до EC, подій, оновлень і скільки вони тривали.
+struct Stats {
+    uint64_t ec_reads, ec_writes, ec_timeouts, events, refreshes, capacity_reads;
+    uint32_t last_refresh_ms, last_capacity_ms;
+};
+Stats stats();   // чи знайдено Embedded Controller
 
 } // namespace acpi

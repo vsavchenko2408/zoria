@@ -45,17 +45,20 @@ constexpr uint8_t EC_OBF = 0x01, EC_IBF = 0x02, EC_SCI_EVT = 0x20;
 constexpr uint8_t EC_READ = 0x80, EC_WRITE = 0x81, EC_QUERY = 0x84;
 volatile bool g_ec_event = false;   // EC сигналізував подію (через GPE)
 volatile bool g_refresh_now = false;
+Stats g_stats{};                    // лічильники для команди "battery" (діагностика навантаження)
 
 bool ec_wait(uint8_t mask, bool set) {
     for (int i = 0; i < 100000; ++i) {                   // ~100 мс з урахуванням затримки порту
         if (((io::inb(g_ec_cmd) & mask) != 0) == set) return true;
         io::outb(0x80, 0);
     }
+    ++g_stats.ec_timeouts;
     return false;
 }
 
 bool ec_read(uint8_t reg, uint8_t& value) {
     IrqGuard g;                                          // одна транзакція — без втручання інших потоків
+    ++g_stats.ec_reads;
     if (!ec_wait(EC_IBF, false)) return false;
     io::outb(g_ec_cmd, EC_READ);
     if (!ec_wait(EC_IBF, false)) return false;
@@ -67,6 +70,7 @@ bool ec_read(uint8_t reg, uint8_t& value) {
 
 bool ec_write(uint8_t reg, uint8_t value) {
     IrqGuard g;
+    ++g_stats.ec_writes;
     if (!ec_wait(EC_IBF, false)) return false;
     io::outb(g_ec_cmd, EC_WRITE);
     if (!ec_wait(EC_IBF, false)) return false;
@@ -94,6 +98,7 @@ void process_ec_events() {
         if (!q) break;
         constexpr char hex[] = "0123456789ABCDEF";
         const char method[5] = {'_', 'Q', hex[q >> 4], hex[q & 0xF], '\0'};
+        ++g_stats.events;
         uacpi_eval(g_ec, method, nullptr, nullptr);   // якщо такого методу немає — нічого страшного
         g_refresh_now = true;
     }
@@ -170,13 +175,17 @@ uint64_t pkg_int(uacpi_object_array& a, uacpi_size i) {
 }
 
 // Прочитати стан батареї: _BST (поточний стан) + _BIF або _BIX (ємність).
-bool read_battery(uacpi_namespace_node* node, Battery& b) {
-    uacpi_u64 sta = 0x1F;
-    if (uacpi_eval_simple_integer(node, "_STA", &sta) == UACPI_STATUS_OK && !(sta & 0x10)) return false; // біт 4: батарея вставлена
+// Ємність (_BIX/_BIF) майже не змінюється, а на Lenovo її читання дуже повільне (багато звертань до EC),
+// тож читаємо її рідко: на старті, раз на 2 хвилини і коли батарею вставили/вийняли.
+uint64_t g_cap_unit = 0, g_cap_full = 0;
+uint64_t g_cap_tick = 0;
+bool g_cap_valid = false;
 
+bool read_capacity(uacpi_namespace_node* node, uint64_t& unit, uint64_t& full) {
     uacpi_object* obj = nullptr;
     uacpi_object_array a;
-    uint64_t unit = 0, full = 0;
+    const uint64_t t0 = timer::ticks();
+    ++g_stats.capacity_reads;
     if (uacpi_eval_simple_package(node, "_BIX", &obj) == UACPI_STATUS_OK && uacpi_object_get_package(obj, &a) == UACPI_STATUS_OK) {
         unit = pkg_int(a, 1); full = pkg_int(a, 3);           // у _BIX на початку ще поле "revision"
         if (!full || full == 0xFFFFFFFF) full = pkg_int(a, 2);
@@ -190,6 +199,25 @@ bool read_battery(uacpi_namespace_node* node, Battery& b) {
         if (!full || full == 0xFFFFFFFF) full = pkg_int(a, 1); // design capacity
     }
     uacpi_object_unref(obj);
+    g_stats.last_capacity_ms = uint32_t((timer::ticks() - t0) * 1000 / timer::kHz);
+    return true;
+}
+
+bool read_battery(uacpi_namespace_node* node, Battery& b) {
+    uacpi_u64 sta = 0x1F;
+    if (uacpi_eval_simple_integer(node, "_STA", &sta) == UACPI_STATUS_OK && !(sta & 0x10)) {  // біт 4: батарея вставлена
+        g_cap_valid = false;
+        return false;
+    }
+    if (!g_cap_valid || timer::ticks() - g_cap_tick > 120 * timer::kHz) {
+        if (!read_capacity(node, g_cap_unit, g_cap_full)) return false;
+        g_cap_valid = true;
+        g_cap_tick = timer::ticks();
+    }
+    const uint64_t unit = g_cap_unit, full = g_cap_full;
+
+    uacpi_object* obj = nullptr;
+    uacpi_object_array a;
 
     if (uacpi_eval_simple_package(node, "_BST", &obj) != UACPI_STATUS_OK || uacpi_object_get_package(obj, &a) != UACPI_STATUS_OK) {
         if (obj) uacpi_object_unref(obj);
@@ -213,6 +241,8 @@ bool read_battery(uacpi_namespace_node* node, Battery& b) {
 }
 
 void refresh() {
+    const uint64_t t0 = timer::ticks();
+    ++g_stats.refreshes;
     Battery b{};
     bool ok = false;
     for (int i = 0; i < g_battery_count && !ok; ++i) ok = read_battery(g_batteries[i], b);
@@ -221,6 +251,7 @@ void refresh() {
 #endif
     uacpi_u64 psr = 0;
     if (g_ac && uacpi_eval_simple_integer(g_ac, "_PSR", &psr) == UACPI_STATUS_OK) b.on_ac = psr != 0;
+    g_stats.last_refresh_ms = uint32_t((timer::ticks() - t0) * 1000 / timer::kHz);
     IrqGuard g;
     g_info = b;
     g_info_valid = ok;
@@ -256,13 +287,21 @@ void acpi_thread(void*) {
 
     g_status = "ready";
     g_ready = true;
+    uint64_t last_refresh = 0;
     for (unsigned tick = 0;; ++tick) {
         // Події EC: за сигналом GPE, а також перевіряємо біт SCI_EVT на випадок, якщо GPE не спрацював.
         if (g_ec_ok && (g_ec_event || (io::inb(g_ec_cmd) & EC_SCI_EVT))) {
             g_ec_event = false;
             process_ec_events();
         }
-        if (tick % 50 == 0 || g_refresh_now) { g_refresh_now = false; refresh(); }   // раз на 5 с або одразу після події
+        // Раз на 5 с або після події, але не частіше ніж раз на секунду:
+        // деякі EC шлють події дуже часто, а читання батареї не безкоштовне.
+        const uint64_t now = timer::ticks();
+        if (tick % 50 == 0 || (g_refresh_now && now - last_refresh >= timer::kHz)) {
+            g_refresh_now = false;
+            last_refresh = now;
+            refresh();
+        }
         if (g_power_button) {
             console.print("\nPower button pressed - shutting down...\n");
             console.flush();
@@ -295,6 +334,8 @@ void poweroff() {
     console.flush();
     for (;;) asm volatile("cli; hlt");
 }
+
+Stats stats() { return g_stats; }
 
 bool ec_info(uint16_t& data_port, uint16_t& cmd_port) {
     data_port = g_ec_data;
