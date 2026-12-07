@@ -25,7 +25,7 @@ volatile LIMINE_BASE_REVISION(3);
 
 __attribute__((used, section(".limine_requests")))
 volatile limine_framebuffer_request framebuffer_request = {
-    .id = LIMINE_FRAMEBUFFER_REQUEST, .revision = 0, .response = nullptr};
+    .id = LIMINE_FRAMEBUFFER_REQUEST, .revision = 1, .response = nullptr}; // rev 1: ще й список режимів
 
 __attribute__((used, section(".limine_requests")))
 volatile limine_memmap_request memmap_request = {
@@ -52,7 +52,7 @@ void draw_title_bar(Framebuffer& fb) {
     constexpr uint64_t kBarH = 48;
     fb.gradient_rect(0, 0, fb.width(), kBarH, {255, 170, 60}, {200, 70, 40});
 
-    const char* title = "ZORIA OS  v0.2";
+    const char* title = "ZORIA OS  v0.2.1";
     uint64_t x = 16;
     for (const char* p = title; *p; ++p, x += 24)
         fb.draw_char(x, 12, *p, {255, 255, 255}, {}, 3, true);
@@ -90,6 +90,7 @@ extern "C" [[noreturn]] void kmain() {
     console.init(&fb, 48, fb.width() >= 1024 ? 2 : 1);
     sysinfo::set_memory(usable_memory_bytes());
     sysinfo::set_screen(lfb->width, lfb->height, lfb->bpp);
+    sysinfo::set_video_modes(lfb->mode_count, lfb->modes);
 
     auto ok = [](const char* what) {
         console.set_color({90, 220, 120});

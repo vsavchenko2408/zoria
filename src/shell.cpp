@@ -48,6 +48,7 @@ void cmd_help() {
     console.print("  help      this list\n")
            .print("  clear     clear the screen\n")
            .print("  info      CPU, memory, screen\n")
+           .print("  modes     video modes the video BIOS supports\n")
            .print("  pci       list PCI devices\n")
            .print("  time      date and time from the RTC clock\n")
            .print("  uptime    time since boot\n")
@@ -93,6 +94,7 @@ void execute(const char* line) {
     if (equals(line, "help"))         cmd_help();
     else if (equals(line, "clear"))   console.clear();
     else if (equals(line, "info"))    sysinfo::print();
+    else if (equals(line, "modes"))   sysinfo::print_video_modes();
     else if (equals(line, "pci"))     console.print("\nTotal: ").dec(pci::print_all_devices()).print('\n');
     else if (equals(line, "time"))    cmd_time();
     else if (equals(line, "uptime"))  cmd_uptime();
