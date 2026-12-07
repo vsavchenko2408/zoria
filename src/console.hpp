@@ -13,6 +13,12 @@ public:
     void backspace();
     void show_cursor(bool visible);
 
+    // Яку частину своєї поверхні консоль змінила з минулого разу (для композитора).
+    bool take_dirty(uint64_t& x, uint64_t& y, uint64_t& w, uint64_t& h);
+    // Викликається, коли треба негайно показати текст (наприклад, при kernel panic).
+    void (*flush_hook)() = nullptr;
+    void flush() { if (flush_hook) flush_hook(); }
+
     Console& print(const char* s);
     Console& print(char c);
     Console& dec(uint64_t value, unsigned min_digits = 0);
@@ -26,6 +32,7 @@ private:
     static constexpr uint64_t kMaxCols = 240, kMaxRows = 100;
 
     void newline();
+    void mark(uint64_t x, uint64_t y, uint64_t w, uint64_t h);
     void draw_cell(uint64_t col, uint64_t row);
     void redraw_all();
     uint64_t line_height() const { return 10 * scale_; } // 8 пікселів літера + 2 проміжок
@@ -37,6 +44,8 @@ private:
     unsigned scale_ = 1;
     Color fg_{220, 220, 220};
     Color bg_{16, 18, 28};
+    bool dirty_ = false;
+    uint64_t dx0_ = 0, dy0_ = 0, dx1_ = 0, dy1_ = 0;
 };
 
 extern Console console;

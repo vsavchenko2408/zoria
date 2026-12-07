@@ -31,6 +31,7 @@ uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 [[noreturn]] void corrupted(const char* what, const void* p) {
     console.set_color({255, 90, 90});
     console.print("\n*** HEAP ERROR: ").print(what).print(" at ").hex(reinterpret_cast<uint64_t>(p), 16).print(" ***\n");
+    console.flush(); // показати повідомлення, навіть якщо працює віконна система
     io::halt_forever();
 }
 
@@ -81,6 +82,7 @@ void merge_with_next(Block* b) {
 [[noreturn]] void out_of_memory(size_t size) {
     console.set_color({255, 90, 90});
     console.print("\n*** OUT OF MEMORY: new(").dec(size).print(") failed ***\n");
+    console.flush(); // показати повідомлення, навіть якщо працює віконна система
     io::halt_forever();
 }
 

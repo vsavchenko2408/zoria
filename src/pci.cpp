@@ -18,9 +18,9 @@ const char* vendor_name(uint16_t id) {
         case 0x14E4: return "Broadcom";
         case 0x168C: return "Atheros";
         case 0x1180: return "Ricoh";
-        case 0x104C: return "Texas Instr.";
+        case 0x104C: return "TI";
         case 0x1234: return "QEMU";
-        case 0x1B36: return "Red Hat/QEMU";
+        case 0x1B36: return "RedHat";
         default:     return "?";
     }
 }
@@ -99,9 +99,9 @@ unsigned print_all_devices() {
 
                 console.hex(bus, 2).print(':').hex(dev, 2).print('.').dec(fn).print("  ")
                        .hex(vendor, 4).print(':').hex(device, 4).print("  ");
-                print_padded(vendor_name(vendor), 14);
+                print_padded(vendor_name(vendor), 9);
                 console.print(class_name(cls, sub, prog_if))
-                       .print("  [").hex(cls, 2).print('/').hex(sub, 2).print('/').hex(prog_if, 2).print("]\n");
+                       .print(" [").hex(cls, 2).print('/').hex(sub, 2).print('/').hex(prog_if, 2).print("]\n");
                 ++count;
 
                 // Якщо пристрій не багатофункційний — інші функції не перевіряємо.

@@ -3,6 +3,7 @@
 #include "pic.hpp"
 #include "timer.hpp"
 #include "keyboard.hpp"
+#include "mouse.hpp"
 #include "io.hpp"
 
 namespace {
@@ -57,6 +58,7 @@ const char* const kExceptionNames[32] = {
     if (f->vector == 14) console.print("CR2 (bad address)=").hex(cpu::read_cr2(), 16).print('\n');
     console.print("RSP=").hex(f->rsp, 16).print("  RAX=").hex(f->rax, 16).print('\n');
     console.print("System halted. Restart the computer.\n");
+    console.flush(); // показати повідомлення, навіть якщо працює віконна система
     io::halt_forever();
 }
 
@@ -74,6 +76,7 @@ extern "C" void interrupt_dispatch(InterruptFrame* frame) {
     switch (irq) {
         case 0: timer::on_tick(); break;
         case 1: keyboard::on_irq(); break;
+        case 12: mouse::on_irq(); break;
         default: break;
     }
     pic::end_of_interrupt(irq);

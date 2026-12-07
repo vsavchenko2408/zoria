@@ -14,21 +14,41 @@ void Console::init(Framebuffer* fb, uint64_t top_px, unsigned scale) {
     clear();
 }
 
+void Console::mark(uint64_t x, uint64_t y, uint64_t w, uint64_t h) {
+    if (!dirty_) { dx0_ = x; dy0_ = y; dx1_ = x + w; dy1_ = y + h; dirty_ = true; return; }
+    if (x < dx0_) dx0_ = x;
+    if (y < dy0_) dy0_ = y;
+    if (x + w > dx1_) dx1_ = x + w;
+    if (y + h > dy1_) dy1_ = y + h;
+}
+
+bool Console::take_dirty(uint64_t& x, uint64_t& y, uint64_t& w, uint64_t& h) {
+    if (!dirty_) return false;
+    x = dx0_; y = dy0_; w = dx1_ - dx0_; h = dy1_ - dy0_;
+    dirty_ = false;
+    return true;
+}
+
 void Console::clear() {
     for (uint64_t r = 0; r < rows_; ++r)
         for (uint64_t c = 0; c < cols_; ++c) cells_[r][c] = {' ', fg_};
     col_ = row_ = 0;
-    if (fb_) fb_->fill_rect(0, top_, fb_->width(), fb_->height() - top_, bg_);
+    if (fb_) {
+        fb_->fill_rect(0, top_, fb_->width(), fb_->height() - top_, bg_);
+        mark(0, top_, fb_->width(), fb_->height() - top_);
+    }
 }
 
 void Console::draw_cell(uint64_t col, uint64_t row) {
     const Cell& cell = cells_[row][col];
     fb_->draw_char(col * 8 * scale_, top_ + row * line_height() + scale_,
                    cell.ch, cell.fg, bg_, scale_);
+    mark(col * 8 * scale_, top_ + row * line_height(), 8 * scale_, line_height());
 }
 
 void Console::redraw_all() {
     fb_->fill_rect(0, top_, fb_->width(), fb_->height() - top_, bg_);
+    mark(0, top_, fb_->width(), fb_->height() - top_);
     for (uint64_t r = 0; r < rows_; ++r)
         for (uint64_t c = 0; c < cols_; ++c)
             if (cells_[r][c].ch != ' ') draw_cell(c, r);
@@ -72,6 +92,7 @@ void Console::show_cursor(bool visible) {
     const uint64_t x = col_ * 8 * scale_;
     const uint64_t y = top_ + row_ * line_height() + 8 * scale_;
     fb_->fill_rect(x, y, 8 * scale_, scale_ * 2, visible ? Color{255, 190, 80} : bg_);
+    mark(x, y, 8 * scale_, scale_ * 2);
 }
 
 Console& Console::print(const char* s) {

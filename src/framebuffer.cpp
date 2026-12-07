@@ -4,11 +4,20 @@
 extern "C" void* memmove(void*, const void*, size_t);
 
 void Framebuffer::fill_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h, Color c) {
+    if (x >= width_ || y >= height_) return;
+    if (x + w > width_) w = width_ - x;
+    if (y + h > height_) h = height_ - y;
     const uint32_t v = pack(c);
-    for (uint64_t row = y; row < y + h && row < height_; ++row) {
-        uint32_t* line = pixels_ + row * pitch_;
-        for (uint64_t col = x; col < x + w && col < width_; ++col) line[col] = v;
+    for (uint64_t row = y; row < y + h; ++row) {
+        uint32_t* dst = pixels_ + row * pitch_ + x;
+        uint64_t n = w;
+        // rep stosl — процесор сам записує n 32-бітних значень, швидше за цикл.
+        asm volatile("rep stosl" : "+D"(dst), "+c"(n) : "a"(v) : "memory");
     }
+}
+
+void Framebuffer::draw_text(uint64_t x, uint64_t y, const char* s, Color fg, unsigned scale) {
+    for (; *s; ++s, x += 8 * scale) draw_char(x, y, *s, fg, {}, scale, true);
 }
 
 void Framebuffer::gradient_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h,

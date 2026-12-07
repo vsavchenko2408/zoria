@@ -19,6 +19,11 @@
 #include "vmm.hpp"
 #include "heap.hpp"
 #include "screen.hpp"
+#include "mouse.hpp"
+#include "gm45.hpp"
+#include "gui.hpp"
+#include "apps.hpp"
+#include "rtc.hpp"
 
 // ---- Запити до завантажувача ------------------------------------------------
 // Limine знаходить ці структури у бінарнику ядра і заповнює поле response.
@@ -109,21 +114,51 @@ extern "C" [[noreturn]] void kmain() {
     pic::init();          ok("PIC 8259: IRQs remapped to vectors 32-47");
     timer::init();        ok("PIT timer: 100 Hz");
     keyboard::init();     ok("PS/2 keyboard");
+    const bool have_mouse = mouse::init();
+    if (have_mouse) ok("PS/2 mouse / touchpad");
 
     pic::unmask(0);       // таймер
     pic::unmask(1);       // клавіатура
+    pic::unmask(12);      // миша
     cpu::enable_interrupts();
     ok("Interrupts enabled");
-    console.print("\n");
 
-    sysinfo::print();
-    console.print("\n");
+    // Рідна роздільна здатність через власний драйвер GM45 (якщо це SL500).
+    bool native = false;
+    if (gm45::detect()) {
+        gm45::Mode m;
+        if (gm45::switch_to_native(m)) {
+            screen = Framebuffer(m.address, m.width, m.height, m.pitch);
+            sysinfo::set_screen(m.width, m.height, 32);
+            native = true;
+        }
+    }
+
+    // Віконна система: з цього моменту консоль живе у вікні "Terminal".
+    apps::start_desktop(&screen);
+    console.set_color({120, 220, 255});
+    console.print("Zoria OS v0.5 - welcome!\n");
+    console.set_color({220, 220, 220});
+    console.print("Boot: memory, interrupts, keyboard OK\n");
+    console.print("Mouse: ").print(have_mouse ? "OK - drag windows by the title bar\n" : "not found\n");
+    console.print("Screen: ").dec(screen.width()).print('x').dec(screen.height())
+           .print(native ? " (native, own GM45 driver)\n" : "\n");
     shell::start();
+    gui::desktop.update();
 
     // Головний цикл: спимо (hlt), доки переривання не принесе натискання клавіші.
+    uint64_t last_second = timer::ticks() / timer::kHz;
     for (;;) {
         int key;
         while ((key = keyboard::get_char()) >= 0) shell::on_key(key);
-        asm volatile("hlt");
+
+        mouse::Event e;
+        while (mouse::get_event(e)) gui::desktop.on_mouse(e.dx, e.dy, e.buttons);
+
+        const uint64_t second = timer::ticks() / timer::kHz;
+        if (second != last_second) { last_second = second; gui::desktop.on_second(); }
+
+        gui::desktop.update();   // перемалювати лише те, що змінилось
+        asm volatile("hlt");     // спати до наступного переривання
     }
 }

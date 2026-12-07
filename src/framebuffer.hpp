@@ -17,6 +17,20 @@ public:
 
     uint64_t width()  const { return width_; }
     uint64_t height() const { return height_; }
+    uint64_t pitch_pixels() const { return pitch_; }
+    uint32_t* row(uint64_t y) const { return pixels_ + y * pitch_; }
+
+    // "Вікно" у частину цього буфера: той самий піксельний масив, інший початок.
+    Framebuffer view(uint64_t x, uint64_t y, uint64_t w, uint64_t h) const {
+        Framebuffer f;
+        f.pixels_ = pixels_ + y * pitch_ + x;
+        f.width_ = w; f.height_ = h; f.pitch_ = pitch_;
+        return f;
+    }
+
+    static uint32_t pack(Color c) {
+        return (uint32_t(c.r) << 16) | (uint32_t(c.g) << 8) | uint32_t(c.b);
+    }
 
     void put_pixel(uint64_t x, uint64_t y, Color c) {
         if (x < width_ && y < height_) pixels_[y * pitch_ + x] = pack(c);
@@ -36,10 +50,10 @@ public:
     // Зсунути смугу [top, top+height) вгору на dy пікселів (для прокрутки консолі).
     void scroll_up(uint64_t top, uint64_t height, uint64_t dy, Color fill_color);
 
+    // Текст рядком (шрифт 8x8 x scale), прозорий фон.
+    void draw_text(uint64_t x, uint64_t y, const char* s, Color fg, unsigned scale);
+
 private:
-    static uint32_t pack(Color c) {
-        return (uint32_t(c.r) << 16) | (uint32_t(c.g) << 8) | uint32_t(c.b);
-    }
 
     uint32_t* pixels_ = nullptr;
     uint64_t width_ = 0, height_ = 0, pitch_ = 0; // pitch_ — у пікселях

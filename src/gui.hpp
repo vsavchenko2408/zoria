@@ -1,0 +1,109 @@
+// Віконна система Zoria: композитор (збирає кадр з вікон) і менеджер вікон
+// (фокус, перетягування мишею, закриття).
+//
+// Як це працює:
+//  * кожне вікно малює себе у СВІЙ буфер у пам'яті (рамка + вміст);
+//  * композитор тримає задній буфер (back buffer) розміром з екран;
+//  * коли щось змінилось, позначаємо "брудний" прямокутник, і тільки його
+//    перескладаємо: фон -> вікна знизу вгору -> курсор -> копія на екран.
+#pragma once
+#include <stdint.h>
+#include "framebuffer.hpp"
+
+namespace gui {
+
+struct Rect {
+    int64_t x = 0, y = 0, w = 0, h = 0;
+
+    bool empty() const { return w <= 0 || h <= 0; }
+    bool contains(int64_t px, int64_t py) const { return px >= x && py >= y && px < x + w && py < y + h; }
+    Rect intersect(const Rect& o) const;
+    Rect unite(const Rect& o) const;
+};
+
+class Window {
+public:
+    static constexpr int64_t kTitleH = 28;
+    static constexpr int64_t kBorder = 2;
+
+    Window(const char* title, int64_t x, int64_t y, int64_t content_w, int64_t content_h, bool closable);
+    virtual ~Window();
+
+    Window(const Window&) = delete;
+    Window& operator=(const Window&) = delete;
+
+    Rect frame() const { return {x_, y_, w_, h_}; }
+    Rect content_rect() const { return {x_ + kBorder, y_ + kTitleH, w_ - 2 * kBorder, h_ - kTitleH - kBorder}; }
+    Rect close_button() const { return {x_ + w_ - kBorder - 26, y_ + 4, 22, 20}; }
+    const char* title() const { return title_; }
+    bool closable() const { return closable_; }
+
+    // Поверхня для малювання вмісту (без рамки).
+    Framebuffer& content() { return content_; }
+    const Framebuffer& buffer() const { return buffer_; }
+
+    void move_to(int64_t x, int64_t y) { x_ = x; y_ = y; }
+    void draw_decorations(bool focused);
+
+    // Що змінилось усередині (у координатах вмісту). Перевизначають нащадки.
+    virtual bool take_dirty(Rect& r) { (void)r; return false; }
+    virtual void on_second() {} // викликається раз на секунду
+
+    bool visible = true;
+
+protected:
+    void mark_dirty(Rect r);
+    bool dirty_ = false;
+    Rect dirty_rect_;
+
+private:
+    const char* title_;
+    int64_t x_, y_, w_, h_;
+    bool closable_;
+    uint32_t* pixels_ = nullptr;
+    Framebuffer buffer_;   // уся площа вікна
+    Framebuffer content_;  // вигляд на область вмісту
+};
+
+class Desktop {
+public:
+    void init(Framebuffer* screen, const char* title);
+    void add(Window* w);
+    void raise(Window* w);
+    void toggle(Window* w);
+
+    void on_mouse(int dx, int dy, uint8_t buttons);
+    void on_second();          // годинник і вікна, що оновлюються щосекунди
+    void update();             // зібрати зміни вікон і перемалювати брудне
+    void flush_all();          // перемалювати весь екран негайно
+
+private:
+    static constexpr int kMaxWindows = 16;
+    static constexpr int64_t kTopBarH = 32;
+
+    void invalidate(const Rect& r);
+    void compose(const Rect& r);
+    void draw_background();
+    void draw_clock();
+    Window* window_at(int64_t x, int64_t y);
+    void set_focus(Window* w);
+
+    Framebuffer* screen_ = nullptr;
+    Framebuffer back_;         // задній буфер
+    Framebuffer wallpaper_;    // фон + верхня панель
+    Window* windows_[kMaxWindows] = {};  // знизу вгору
+    int count_ = 0;
+    Window* focused_ = nullptr;
+
+    int64_t mx_ = 0, my_ = 0;  // курсор
+    uint8_t buttons_ = 0;
+    Window* dragging_ = nullptr;
+    int64_t drag_dx_ = 0, drag_dy_ = 0;
+
+    bool dirty_ = false;
+    Rect dirty_rect_;
+};
+
+extern Desktop desktop;
+
+} // namespace gui

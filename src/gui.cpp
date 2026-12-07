@@ -1,0 +1,276 @@
+#include "gui.hpp"
+#include "rtc.hpp"
+
+namespace gui {
+
+Desktop desktop;
+
+namespace {
+
+int64_t max64(int64_t a, int64_t b) { return a > b ? a : b; }
+int64_t min64(int64_t a, int64_t b) { return a < b ? a : b; }
+
+// Курсор-стрілка: '#' — чорний контур, '.' — біла заливка.
+constexpr int kCursorW = 12, kCursorH = 19;
+constexpr const char* kCursor[kCursorH] = {
+    "#           ",
+    "##          ",
+    "#.#         ",
+    "#..#        ",
+    "#...#       ",
+    "#....#      ",
+    "#.....#     ",
+    "#......#    ",
+    "#.......#   ",
+    "#........#  ",
+    "#.........# ",
+    "#......#####",
+    "#...#..#    ",
+    "#..# #..#   ",
+    "#.#  #..#   ",
+    "##    #..#  ",
+    "#     #..#  ",
+    "       #..# ",
+    "       ###  ",
+};
+
+// Скопіювати n пікселів (rep movsl — апаратне копіювання рядка).
+void copy_pixels(uint32_t* dst, const uint32_t* src, uint64_t n) {
+    asm volatile("rep movsl" : "+D"(dst), "+S"(src), "+c"(n) : : "memory");
+}
+
+Framebuffer make_buffer(uint64_t w, uint64_t h) {
+    auto* p = new uint32_t[w * h];
+    return Framebuffer(p, w, h, w * 4);
+}
+
+void two_digits(char* out, unsigned v) { out[0] = char('0' + v / 10 % 10); out[1] = char('0' + v % 10); }
+
+} // namespace
+
+// ---- Rect ------------------------------------------------------------------------
+Rect Rect::intersect(const Rect& o) const {
+    const int64_t x0 = max64(x, o.x), y0 = max64(y, o.y);
+    const int64_t x1 = min64(x + w, o.x + o.w), y1 = min64(y + h, o.y + o.h);
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+Rect Rect::unite(const Rect& o) const {
+    if (empty()) return o;
+    if (o.empty()) return *this;
+    const int64_t x0 = min64(x, o.x), y0 = min64(y, o.y);
+    const int64_t x1 = max64(x + w, o.x + o.w), y1 = max64(y + h, o.y + o.h);
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+// ---- Window ----------------------------------------------------------------------
+Window::Window(const char* title, int64_t x, int64_t y, int64_t cw, int64_t ch, bool closable)
+    : title_(title), x_(x), y_(y), w_(cw + 2 * kBorder), h_(ch + kTitleH + kBorder), closable_(closable) {
+    pixels_ = new uint32_t[w_ * h_];
+    buffer_ = Framebuffer(pixels_, w_, h_, w_ * 4);
+    content_ = buffer_.view(kBorder, kTitleH, cw, ch);
+    content_.fill({16, 18, 28});
+    draw_decorations(false);
+}
+
+Window::~Window() { delete[] pixels_; }
+
+void Window::draw_decorations(bool focused) {
+    const Color border = focused ? Color{255, 150, 60} : Color{90, 95, 115};
+    buffer_.fill_rect(0, 0, w_, kBorder, border);
+    buffer_.fill_rect(0, h_ - kBorder, w_, kBorder, border);
+    buffer_.fill_rect(0, 0, kBorder, h_, border);
+    buffer_.fill_rect(w_ - kBorder, 0, kBorder, h_, border);
+
+    if (focused) buffer_.gradient_rect(kBorder, kBorder, w_ - 2 * kBorder, kTitleH - kBorder, {255, 170, 60}, {210, 80, 40});
+    else         buffer_.gradient_rect(kBorder, kBorder, w_ - 2 * kBorder, kTitleH - kBorder, {80, 84, 104}, {60, 63, 80});
+    buffer_.draw_text(12, 10, title_, {255, 255, 255}, 1);
+    buffer_.draw_text(13, 10, title_, {255, 255, 255}, 1); // "жирний" шрифт: друк зі зсувом на 1 піксель
+
+    if (closable_) {
+        const Rect c = close_button();
+        const int64_t cx = c.x - x_, cy = c.y - y_;
+        buffer_.fill_rect(cx, cy, c.w, c.h, focused ? Color{200, 50, 40} : Color{100, 70, 75});
+        buffer_.draw_text(cx + 7, cy + 6, "x", {255, 255, 255}, 1);
+        buffer_.draw_text(cx + 8, cy + 6, "x", {255, 255, 255}, 1);
+    }
+}
+
+void Window::mark_dirty(Rect r) {
+    dirty_rect_ = dirty_ ? dirty_rect_.unite(r) : r;
+    dirty_ = true;
+}
+
+// ---- Desktop ---------------------------------------------------------------------
+void Desktop::init(Framebuffer* screen, const char* title) {
+    screen_ = screen;
+    back_ = make_buffer(screen->width(), screen->height());
+    wallpaper_ = make_buffer(screen->width(), screen->height());
+    draw_background();
+    wallpaper_.draw_text(16, 8, title, {255, 255, 255}, 2);
+    draw_clock();
+    mx_ = int64_t(screen->width()) / 2;
+    my_ = int64_t(screen->height()) / 2;
+    flush_all();
+}
+
+void Desktop::draw_background() {
+    const int64_t w = wallpaper_.width(), h = wallpaper_.height();
+    wallpaper_.gradient_rect(0, kTopBarH, w, h - kTopBarH, {28, 32, 64}, {88, 40, 90});
+    wallpaper_.gradient_rect(0, 0, w, kTopBarH, {255, 160, 60}, {200, 70, 40});
+}
+
+void Desktop::draw_clock() {
+    const auto t = rtc::now();
+    char text[9] = "00:00:00";
+    two_digits(text, t.hour);
+    two_digits(text + 3, t.minute);
+    two_digits(text + 6, t.second);
+    const int64_t x = int64_t(wallpaper_.width()) - 8 * 2 * 8 - 16;
+    wallpaper_.gradient_rect(x - 4, 0, 8 * 2 * 8 + 8, kTopBarH, {255, 160, 60}, {200, 70, 40});
+    wallpaper_.draw_text(x, 8, text, {255, 255, 255}, 2);
+    invalidate({x - 4, 0, 8 * 2 * 8 + 8, kTopBarH});
+}
+
+void Desktop::add(Window* w) {
+    if (count_ >= kMaxWindows) return;
+    windows_[count_++] = w;
+    set_focus(w);
+    invalidate(w->frame());
+}
+
+void Desktop::raise(Window* w) {
+    int i = 0;
+    while (i < count_ && windows_[i] != w) ++i;
+    if (i == count_) return;
+    for (; i + 1 < count_; ++i) windows_[i] = windows_[i + 1];
+    windows_[count_ - 1] = w;
+    invalidate(w->frame());
+}
+
+void Desktop::toggle(Window* w) {
+    w->visible = !w->visible;
+    if (w->visible) { raise(w); set_focus(w); }
+    else if (focused_ == w) set_focus(nullptr);
+    invalidate(w->frame());
+}
+
+void Desktop::set_focus(Window* w) {
+    if (focused_ == w) return;
+    if (focused_) { focused_->draw_decorations(false); invalidate(focused_->frame()); }
+    focused_ = w;
+    if (w) { w->draw_decorations(true); invalidate(w->frame()); }
+}
+
+Window* Desktop::window_at(int64_t x, int64_t y) {
+    for (int i = count_ - 1; i >= 0; --i)
+        if (windows_[i]->visible && windows_[i]->frame().contains(x, y)) return windows_[i];
+    return nullptr;
+}
+
+void Desktop::invalidate(const Rect& r) {
+    dirty_rect_ = dirty_ ? dirty_rect_.unite(r) : r;
+    dirty_ = true;
+}
+
+void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
+    const Rect old_cursor{mx_, my_, kCursorW, kCursorH};
+    mx_ = max64(0, min64(int64_t(screen_->width()) - 1, mx_ + dx));
+    my_ = max64(0, min64(int64_t(screen_->height()) - 1, my_ + dy));
+    invalidate(old_cursor);
+    invalidate({mx_, my_, kCursorW, kCursorH});
+
+    const bool left_now = buttons & 1, left_before = buttons_ & 1;
+    buttons_ = buttons;
+
+    if (left_now && !left_before) {                       // натиснули ліву кнопку
+        Window* w = window_at(mx_, my_);
+        if (w) {
+            raise(w);
+            set_focus(w);
+            if (w->closable() && w->close_button().contains(mx_, my_)) {
+                toggle(w);
+            } else if (my_ < w->frame().y + Window::kTitleH) { // за заголовок — тягнемо
+                dragging_ = w;
+                drag_dx_ = mx_ - w->frame().x;
+                drag_dy_ = my_ - w->frame().y;
+            }
+        }
+    } else if (!left_now) {
+        dragging_ = nullptr;
+    }
+
+    if (dragging_) {
+        const Rect before = dragging_->frame();
+        int64_t nx = mx_ - drag_dx_, ny = my_ - drag_dy_;
+        ny = max64(kTopBarH, ny);                        // заголовок не ховаємо під панель
+        dragging_->move_to(nx, ny);
+        invalidate(before);
+        invalidate(dragging_->frame());
+    }
+}
+
+void Desktop::on_second() {
+    draw_clock();
+    for (int i = 0; i < count_; ++i) windows_[i]->on_second();
+}
+
+void Desktop::update() {
+    // Зібрати зміни всередині вікон.
+    for (int i = 0; i < count_; ++i) {
+        Window* w = windows_[i];
+        Rect r;
+        if (w->visible && w->take_dirty(r)) {
+            const Rect c = w->content_rect();
+            invalidate({c.x + r.x, c.y + r.y, r.w, r.h});
+        }
+    }
+    if (!dirty_) return;
+    dirty_ = false;
+    compose(dirty_rect_);
+}
+
+void Desktop::flush_all() {
+    for (int i = 0; i < count_; ++i) { Rect r; windows_[i]->take_dirty(r); }
+    dirty_ = false;
+    compose({0, 0, int64_t(screen_->width()), int64_t(screen_->height())});
+}
+
+void Desktop::compose(const Rect& area) {
+    const Rect r = area.intersect({0, 0, int64_t(screen_->width()), int64_t(screen_->height())});
+    if (r.empty()) return;
+
+    // 1. Фон.
+    for (int64_t y = r.y; y < r.y + r.h; ++y)
+        copy_pixels(back_.row(y) + r.x, wallpaper_.row(y) + r.x, r.w);
+
+    // 2. Вікна знизу вгору (кожне — лише та частина, що потрапляє в r).
+    for (int i = 0; i < count_; ++i) {
+        const Window* w = windows_[i];
+        if (!w->visible) continue;
+        const Rect f = w->frame();
+        const Rect part = f.intersect(r);
+        if (part.empty()) continue;
+        for (int64_t y = part.y; y < part.y + part.h; ++y)
+            copy_pixels(back_.row(y) + part.x, w->buffer().row(y - f.y) + (part.x - f.x), part.w);
+    }
+
+    // 3. Курсор поверх усього.
+    for (int cy = 0; cy < kCursorH; ++cy) {
+        const int64_t y = my_ + cy;
+        if (y < r.y || y >= r.y + r.h) continue;
+        for (int cx = 0; cx < kCursorW; ++cx) {
+            const int64_t x = mx_ + cx;
+            if (x < r.x || x >= r.x + r.w) continue;
+            const char p = kCursor[cy][cx];
+            if (p == '#') back_.row(y)[x] = 0x000000;
+            else if (p == '.') back_.row(y)[x] = 0xFFFFFF;
+        }
+    }
+
+    // 4. Готовий прямокутник — на екран.
+    for (int64_t y = r.y; y < r.y + r.h; ++y)
+        copy_pixels(screen_->row(y) + r.x, back_.row(y) + r.x, r.w);
+}
+
+} // namespace gui

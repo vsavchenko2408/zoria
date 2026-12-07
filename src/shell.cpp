@@ -11,6 +11,9 @@
 #include "heap.hpp"
 #include "gm45.hpp"
 #include "screen.hpp"
+#include "apps.hpp"
+#include "gui.hpp"
+#include "mouse.hpp"
 
 namespace shell {
 
@@ -55,7 +58,9 @@ void cmd_help() {
            .print("  info      CPU, memory, screen\n")
            .print("  modes     video modes the video BIOS supports\n")
            .print("  gpu       Intel GM45 video controller state\n")
-           .print("  native    switch GM45 to the panel's native resolution\n")
+           .print("  native    check GM45 native mode (auto at boot)\n")
+           .print("  sysmon    show/hide the System monitor window\n")
+           .print("  mouse     mouse driver statistics\n")
            .print("  pci       list PCI devices\n")
            .print("  time      date and time from the RTC clock\n")
            .print("  uptime    time since boot\n")
@@ -185,13 +190,9 @@ void cmd_pagefault() {
 }
 
 void cmd_native() {
-    console.print("Switching to native resolution...\n");
+    // З v0.5 рідний режим вмикається автоматично під час завантаження.
     gm45::Mode m;
-    if (!gm45::switch_to_native(m)) return;
-    screen_reset(m.address, m.width, m.height, m.pitch);
-    console.set_color({90, 220, 120});
-    console.print("Native mode: ").dec(m.width).print('x').dec(m.height).print(" (own GM45 driver, no BIOS)\n");
-    console.set_color(kText);
+    gm45::switch_to_native(m); // якщо вже рідний — просто повідомить про це
 }
 
 void execute(const char* line) {
@@ -201,12 +202,17 @@ void execute(const char* line) {
     else if (equals(line, "clear"))   console.clear();
     else if (equals(line, "info"))    sysinfo::print();
     else if (equals(line, "modes"))   sysinfo::print_video_modes();
-    else if (equals(line, "pci"))     console.print("\nTotal: ").dec(pci::print_all_devices()).print('\n');
+    else if (equals(line, "pci")) {
+        const unsigned n = pci::print_all_devices(); // спершу список, потім підсумок
+        console.print("Total: ").dec(n).print(" devices\n");
+    }
     else if (equals(line, "time"))    cmd_time();
     else if (equals(line, "uptime"))  cmd_uptime();
     else if ((args = match(line, "echo"))) console.print(args).print('\n');
     else if (equals(line, "gpu"))     gm45::print_report();
     else if (equals(line, "native"))  cmd_native();
+    else if (equals(line, "mouse"))   console.print("Mouse IRQs: ").dec(mouse::irq_count()).print(", packets: ").dec(mouse::packet_count()).print('\n');
+    else if (equals(line, "sysmon"))  gui::desktop.toggle(apps::sysmon());
     else if (equals(line, "mem"))     cmd_mem();
     else if (equals(line, "memtest")) cmd_memtest();
     else if (equals(line, "pagefault")) cmd_pagefault();
