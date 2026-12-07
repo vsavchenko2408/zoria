@@ -9,6 +9,8 @@
 #include "pmm.hpp"
 #include "vmm.hpp"
 #include "heap.hpp"
+#include "gm45.hpp"
+#include "screen.hpp"
 
 namespace shell {
 
@@ -52,6 +54,8 @@ void cmd_help() {
            .print("  clear     clear the screen\n")
            .print("  info      CPU, memory, screen\n")
            .print("  modes     video modes the video BIOS supports\n")
+           .print("  gpu       Intel GM45 video controller state\n")
+           .print("  native    switch GM45 to the panel's native resolution\n")
            .print("  pci       list PCI devices\n")
            .print("  time      date and time from the RTC clock\n")
            .print("  uptime    time since boot\n")
@@ -180,6 +184,16 @@ void cmd_pagefault() {
     (void)v;
 }
 
+void cmd_native() {
+    console.print("Switching to native resolution...\n");
+    gm45::Mode m;
+    if (!gm45::switch_to_native(m)) return;
+    screen_reset(m.address, m.width, m.height, m.pitch);
+    console.set_color({90, 220, 120});
+    console.print("Native mode: ").dec(m.width).print('x').dec(m.height).print(" (own GM45 driver, no BIOS)\n");
+    console.set_color(kText);
+}
+
 void execute(const char* line) {
     if (line[0] == '\0') return;
     const char* args;
@@ -191,6 +205,8 @@ void execute(const char* line) {
     else if (equals(line, "time"))    cmd_time();
     else if (equals(line, "uptime"))  cmd_uptime();
     else if ((args = match(line, "echo"))) console.print(args).print('\n');
+    else if (equals(line, "gpu"))     gm45::print_report();
+    else if (equals(line, "native"))  cmd_native();
     else if (equals(line, "mem"))     cmd_mem();
     else if (equals(line, "memtest")) cmd_memtest();
     else if (equals(line, "pagefault")) cmd_pagefault();

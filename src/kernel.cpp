@@ -18,6 +18,7 @@
 #include "pmm.hpp"
 #include "vmm.hpp"
 #include "heap.hpp"
+#include "screen.hpp"
 
 // ---- Запити до завантажувача ------------------------------------------------
 // Limine знаходить ці структури у бінарнику ядра і заповнює поле response.
@@ -59,21 +60,6 @@ uint64_t usable_memory_bytes() {
     return total;
 }
 
-void draw_title_bar(Framebuffer& fb) {
-    constexpr uint64_t kBarH = 48;
-    fb.gradient_rect(0, 0, fb.width(), kBarH, {255, 170, 60}, {200, 70, 40});
-
-    const char* title = "ZORIA OS  v0.3";
-    uint64_t x = 16;
-    for (const char* p = title; *p; ++p, x += 24)
-        fb.draw_char(x, 12, *p, {255, 255, 255}, {}, 3, true);
-
-    // Кольорові квадрати праворуч — перевірка, що кольори не переплутані (R, G, B).
-    const Color swatches[] = {{230, 40, 40}, {40, 200, 70}, {50, 110, 240}};
-    for (int i = 0; i < 3; ++i)
-        fb.fill_rect(fb.width() - 3 * 40 + i * 40 - 8, 10, 28, 28, swatches[i]);
-}
-
 // Глобальні конструктори C++ (якщо колись з'являться) — викликаємо вручну.
 extern "C" void (*__init_array_start[])();
 extern "C" void (*__init_array_end[])();
@@ -95,10 +81,7 @@ extern "C" [[noreturn]] void kmain() {
     if (!fb_resp || fb_resp->framebuffer_count < 1) io::halt_forever();
 
     limine_framebuffer* lfb = fb_resp->framebuffers[0];
-    static Framebuffer fb(lfb->address, lfb->width, lfb->height, lfb->pitch);
-
-    draw_title_bar(fb);
-    console.init(&fb, 48, fb.width() >= 1024 ? 2 : 1);
+    screen_reset(lfb->address, lfb->width, lfb->height, lfb->pitch);
     sysinfo::set_memory(usable_memory_bytes());
     sysinfo::set_screen(lfb->width, lfb->height, lfb->bpp);
     sysinfo::set_video_modes(lfb->mode_count, lfb->modes);
