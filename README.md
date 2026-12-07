@@ -1,4 +1,4 @@
-# Zoria OS v0.8
+# Zoria OS v0.9
 
 Власна операційна система з нуля на C++ (не Linux, не Unix).
 Ціль — ThinkPad SL500 (Core 2 Duo P9600, 4 ГБ, Intel GMA X4500, BIOS).
@@ -25,6 +25,16 @@
 - v0.8: запис на диск (AHCI write/flush, 64 КБ за команду), розмітка GPT,
   власна ext2: format, читання і запис, теки, видалення; перевірено e2fsck.
   Команди format/mkdir/touch/rm/cp/df, echo > та >>
+- v0.9: режим користувача (кільце 3), TSS, окремий адресний простір для кожної
+  програми, завантажувач ELF64, системні виклики int 0x80 (abi/syscalls.h),
+  мініатюрна libc (user/), програми на C у /initrd/bin, Ctrl+C
+
+## Програми для Zoria
+- `abi/syscalls.h` — номери системних викликів (спільні для ядра і libc)
+- `user/lib/libz.c` — libc: printf, malloc, файли, readline
+- `user/apps/*.c` — програми; кожна потрапляє в /initrd/bin
+- Нова програма: поклади `user/apps/назва.c` і виконай `make`
+- Поки без FPU/SSE (float, double): ядро ще не зберігає їхній стан
 
 ## Збірка на Debian
 ```
@@ -52,6 +62,7 @@ make run      # запуск у QEMU
 - `src/ahci.*`, `src/storage.*` — диски SATA і розділи
 - `initrd/` — файли, що потрапляють в initrd
 - `src/ext2fs.*` — ext2 (форматування, читання, запис)
+- `src/process.*`, `src/syscall.*`, `src/user_entry.asm` — програми і системні виклики
 - `src/lib.cpp` — memcpy/memset (стандартної бібліотеки в ядрі немає)
 - `linker.ld` — де в пам'яті лежить ядро
 

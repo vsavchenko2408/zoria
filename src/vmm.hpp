@@ -31,5 +31,12 @@ void unmap_page(uint64_t virt);
 uint64_t translate(uint64_t virt);   // віртуальна -> фізична (0, якщо не відображено)
 
 bool nx_supported();
+uint64_t kernel_cr3();
+
+// Адресні простори програм (значення — фізична адреса їхньої PML4, тобто CR3).
+uint64_t create_address_space();
+bool map_user(uint64_t space, uint64_t virt, uint64_t phys, uint64_t flags);
+uint64_t translate_in(uint64_t space, uint64_t virt);
+void destroy_address_space(uint64_t space);
 
 } // namespace vmm

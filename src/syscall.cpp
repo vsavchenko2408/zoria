@@ -1,0 +1,196 @@
+#include "syscall.hpp"
+#include "process.hpp"
+#include "console.hpp"
+#include "keyboard.hpp"
+#include "scheduler.hpp"
+#include "timer.hpp"
+#include "rtc.hpp"
+#include "vfs.hpp"
+#include "pmm.hpp"
+#include "vmm.hpp"
+#include "../abi/syscalls.h"
+
+extern "C" void* memset(void*, int, size_t);
+
+namespace syscall {
+
+namespace {
+
+constexpr int64_t E_FAIL = -1, E_BADPTR = -2, E_BADFD = -3, E_NOENT = -4, E_NOSPACE = -5;
+constexpr uint64_t kUserLimit = 0x0000800000000000ull;
+
+// Вказівник з програми мусить лежати в її половині адресного простору.
+bool user_range(uint64_t ptr, uint64_t len) {
+    return ptr != 0 && ptr < kUserLimit && len <= kUserLimit - ptr;
+}
+
+// Скопіювати рядок шляху з програми і перетворити на абсолютний.
+bool user_path(proc::Process* p, uint64_t ptr, char out[vfs::kMaxPath]) {
+    if (!user_range(ptr, 1)) return false;
+    char tmp[vfs::kMaxPath];
+    const char* s = reinterpret_cast<const char*>(ptr);
+    int i = 0;
+    for (; i < vfs::kMaxPath - 1; ++i) {
+        if (!user_range(ptr + uint64_t(i), 1)) return false;
+        tmp[i] = s[i];
+        if (!tmp[i]) break;
+    }
+    tmp[i] = '\0';
+    vfs::resolve(p->cwd, tmp, out);
+    return true;
+}
+
+int64_t sys_write(proc::Process* p, uint64_t fd, uint64_t buf, uint64_t len) {
+    if (!user_range(buf, len)) return E_BADPTR;
+    const char* data = reinterpret_cast<const char*>(buf);
+    if (fd == STDOUT || fd == STDERR) {
+        if (fd == STDERR) console.set_color({255, 140, 120});
+        for (uint64_t i = 0; i < len; ++i) {
+            const char c = data[i];
+            if (c == '\b') console.backspace();
+            else console.print((c == '\n' || (c >= ' ' && c <= '~')) ? c : (c == '\t' ? ' ' : '?'));
+        }
+        if (fd == STDERR) console.set_color({220, 220, 220});
+        return int64_t(len);
+    }
+    if (fd >= uint64_t(proc::kMaxFds) || !p->files[fd].used) return E_BADFD;
+    proc::OpenFile& f = p->files[fd];
+    if (!f.writable) return E_BADFD;
+    const int64_t n = vfs::write(f.path, f.offset, data, len);
+    if (n < 0) return E_NOSPACE;
+    f.offset += uint64_t(n);
+    return n;
+}
+
+int64_t sys_read(proc::Process* p, uint64_t fd, uint64_t buf, uint64_t len) {
+    if (!user_range(buf, len)) return E_BADPTR;
+    char* out = reinterpret_cast<char*>(buf);
+    if (fd == STDIN) {
+        // Чекаємо хоча б одну клавішу, потім віддаємо все, що вже набралось.
+        int key;
+        while ((key = keyboard::get_char()) < 0) sched::sleep_ms(10);
+        uint64_t n = 0;
+        do {
+            if (key < 0x100) out[n++] = char(key);       // стрілки програмам поки не передаємо
+        } while (n < len && (key = keyboard::get_char()) >= 0);
+        return int64_t(n);
+    }
+    if (fd >= uint64_t(proc::kMaxFds) || !p->files[fd].used) return E_BADFD;
+    proc::OpenFile& f = p->files[fd];
+    const int64_t n = vfs::read(f.path, f.offset, out, len);
+    if (n < 0) return E_FAIL;
+    f.offset += uint64_t(n);
+    return n;
+}
+
+int64_t sys_open(proc::Process* p, uint64_t path_ptr, uint64_t mode) {
+    char path[vfs::kMaxPath];
+    if (!user_path(p, path_ptr, path)) return E_BADPTR;
+    int fd = 3;                                       // 0, 1, 2 — стандартні потоки
+    while (fd < proc::kMaxFds && p->files[fd].used) ++fd;
+    if (fd == proc::kMaxFds) return E_FAIL;
+
+    vfs::Entry e;
+    uint64_t offset = 0;
+    if (mode == OPEN_READ) {
+        if (!vfs::stat(path, e) || e.is_dir) return E_NOENT;
+    } else {
+        if (!vfs::writable(path) || !vfs::create(path)) return E_FAIL;
+        if (mode == OPEN_WRITE) vfs::truncate(path);
+        else if (vfs::stat(path, e)) offset = e.size;  // OPEN_APPEND
+    }
+    proc::OpenFile& f = p->files[fd];
+    f.used = true;
+    f.writable = mode != OPEN_READ;
+    f.offset = offset;
+    for (int i = 0; i < vfs::kMaxPath; ++i) f.path[i] = path[i];
+    return fd;
+}
+
+int64_t sys_sbrk(proc::Process* p, int64_t inc) {
+    const uint64_t old = p->brk;
+    if (inc < 0) return E_FAIL;                        // зменшення поки не підтримуємо
+    const uint64_t want = p->brk + uint64_t(inc);
+    if (want > proc::kUserStackTop - proc::kUserStackSize - 0x100000) return E_FAIL;  // не наїхати на стек
+    for (uint64_t v = (p->brk + 0xFFF) & ~0xFFFull; v < want; v += 0x1000) {
+        const uint64_t phys = pmm::alloc_page();
+        if (!phys) return E_FAIL;
+        memset(pmm::phys_to_virt<void>(phys), 0, 0x1000);
+        if (!vmm::map_user(p->space, v, phys, vmm::Writable | vmm::NoExecute)) return E_FAIL;
+    }
+    p->brk = want;
+    return int64_t(old);
+}
+
+struct ListCtx { char* out; uint64_t cap, used; };
+
+int64_t sys_listdir(proc::Process* p, uint64_t path_ptr, uint64_t buf, uint64_t len) {
+    char path[vfs::kMaxPath];
+    if (!user_path(p, path_ptr, path)) return E_BADPTR;
+    if (!user_range(buf, len)) return E_BADPTR;
+    ListCtx ctx{reinterpret_cast<char*>(buf), len, 0};
+    const bool ok = vfs::list(path, [](const vfs::Entry& e, void* c) {
+        auto* x = static_cast<ListCtx*>(c);
+        for (int i = 0; e.name[i] && x->used + 2 < x->cap; ++i) x->out[x->used++] = e.name[i];
+        if (e.is_dir && x->used + 2 < x->cap) x->out[x->used++] = '/';
+        if (x->used + 1 < x->cap) x->out[x->used++] = '\n';
+    }, &ctx);
+    if (!ok) return E_NOENT;
+    if (ctx.used < len) ctx.out[ctx.used] = '\0';
+    return int64_t(ctx.used);
+}
+
+} // namespace
+
+void dispatch(InterruptFrame* f) {
+    proc::Process* p = proc::current();
+    if (!p) { f->rax = uint64_t(E_FAIL); return; }
+    asm volatile("sti");   // системний виклик може бути довгим — таймер має працювати
+
+    const uint64_t a = f->rdi, b = f->rsi, c = f->rdx;
+    int64_t r = E_FAIL;
+    switch (f->rax) {
+        case SYS_EXIT:
+            p->exit_code = int(a);
+            sched::exit();
+        case SYS_WRITE:  r = sys_write(p, a, b, c); break;
+        case SYS_READ:   r = sys_read(p, a, b, c); break;
+        case SYS_OPEN:   r = sys_open(p, a, b); break;
+        case SYS_CLOSE:
+            if (a >= 3 && a < uint64_t(proc::kMaxFds) && p->files[a].used) { p->files[a].used = false; r = 0; }
+            else r = E_BADFD;
+            break;
+        case SYS_SBRK:   r = sys_sbrk(p, int64_t(a)); break;
+        case SYS_TIME:   r = rtc::unix_time(); break;
+        case SYS_SLEEP:  sched::sleep_ms(a); r = 0; break;
+        case SYS_UPTIME: r = int64_t(timer::ticks() * 1000 / timer::kHz); break;
+        case SYS_GETPID: r = sched::current()->id; break;
+        case SYS_LISTDIR: r = sys_listdir(p, a, b, c); break;
+        case SYS_MKDIR: {
+            char path[vfs::kMaxPath];
+            r = user_path(p, a, path) ? (vfs::mkdir(path) ? 0 : E_FAIL) : E_BADPTR;
+            break;
+        }
+        case SYS_REMOVE: {
+            char path[vfs::kMaxPath];
+            r = user_path(p, a, path) ? (vfs::remove(path) ? 0 : E_FAIL) : E_BADPTR;
+            break;
+        }
+        case SYS_STAT: {
+            char path[vfs::kMaxPath];
+            vfs::Entry e;
+            if (!user_path(p, a, path) || !user_range(b, 16)) { r = E_BADPTR; break; }
+            if (!vfs::stat(path, e)) { r = E_NOENT; break; }
+            auto* out = reinterpret_cast<uint64_t*>(b);
+            out[0] = e.size;
+            out[1] = e.is_dir ? 1 : 0;
+            r = 0;
+            break;
+        }
+        default: break;
+    }
+    asm volatile("cli");
+    f->rax = uint64_t(r);
+}
+
+} // namespace syscall

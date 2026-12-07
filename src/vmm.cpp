@@ -33,13 +33,16 @@ uint64_t* new_table() {
 }
 
 // Отримати (або створити) таблицю наступного рівня.
-uint64_t* next_level(uint64_t* table, unsigned index, bool create) {
-    if (table[index] & Present) return table_at(table[index]);
+uint64_t* next_level(uint64_t* table, unsigned index, bool create, bool user = false) {
+    if (table[index] & Present) {
+        if (user) table[index] |= User;   // шлях до сторінки програми має бути відкритий для кільця 3
+        return table_at(table[index]);
+    }
     if (!create) return nullptr;
     uint64_t* t = new_table();
     if (!t) return nullptr;
     // Проміжні рівні — максимально дозвільні; справжні права задає останній рівень.
-    table[index] = (reinterpret_cast<uint64_t>(t) - pmm::hhdm_offset()) | Present | Writable;
+    table[index] = (reinterpret_cast<uint64_t>(t) - pmm::hhdm_offset()) | Present | Writable | (user ? uint64_t(User) : 0);
     return t;
 }
 
@@ -86,18 +89,23 @@ uint64_t align_up(uint64_t v, uint64_t a)   { return (v + a - 1) & ~(a - 1); }
 
 } // namespace
 
-bool map_page(uint64_t virt, uint64_t phys, uint64_t flags) {
-    IrqGuard guard; // захист від втручання інших потоків
-    uint64_t* pdpt = next_level(g_pml4, idx(virt, 3), true);
+bool map_in(uint64_t* root, uint64_t virt, uint64_t phys, uint64_t flags) {
+    const bool user = flags & User;
+    uint64_t* pdpt = next_level(root, idx(virt, 3), true, user);
     if (!pdpt) return false;
-    uint64_t* pd = next_level(pdpt, idx(virt, 2), true);
+    uint64_t* pd = next_level(pdpt, idx(virt, 2), true, user);
     if (!pd) return false;
     if (pd[idx(virt, 1)] & Huge) return false; // тут уже велика сторінка 2 МБ
-    uint64_t* pt = next_level(pd, idx(virt, 1), true);
+    uint64_t* pt = next_level(pd, idx(virt, 1), true, user);
     if (!pt) return false;
     pt[idx(virt, 0)] = (phys & kAddrMask) | mask_flags(flags) | Present;
     asm volatile("invlpg (%0)" : : "r"(virt) : "memory"); // скинути кеш перекладу (TLB)
     return true;
+}
+
+bool map_page(uint64_t virt, uint64_t phys, uint64_t flags) {
+    IrqGuard guard; // захист від втручання інших потоків
+    return map_in(g_pml4, virt, phys, flags);
 }
 
 void unmap_page(uint64_t virt) {
@@ -126,6 +134,56 @@ uint64_t translate(uint64_t virt) {
 }
 
 bool nx_supported() { return g_nx; }
+uint64_t kernel_cr3() { return g_pml4_phys; }
+
+// ---- Адресні простори програм ----------------------------------------------------
+// Нижня половина (PML4 0..255) — своя в кожної програми, верхня (256..511) — ядро,
+// спільне для всіх: ті самі таблиці, тому зміни в ядрі видно всім одразу.
+uint64_t create_address_space() {
+    IrqGuard guard;
+    uint64_t* root = new_table();
+    if (!root) return 0;
+    for (int i = 256; i < 512; ++i) root[i] = g_pml4[i];
+    return reinterpret_cast<uint64_t>(root) - pmm::hhdm_offset();
+}
+
+bool map_user(uint64_t space, uint64_t virt, uint64_t phys, uint64_t flags) {
+    IrqGuard guard;
+    if (virt >= 0x0000800000000000ull) return false;   // програмі — лише нижня половина
+    return map_in(pmm::phys_to_virt<uint64_t>(space), virt, phys, flags | User);
+}
+
+uint64_t translate_in(uint64_t space, uint64_t virt) {
+    uint64_t* root = pmm::phys_to_virt<uint64_t>(space);
+    uint64_t* pdpt = next_level(root, idx(virt, 3), false);
+    uint64_t* pd = pdpt ? next_level(pdpt, idx(virt, 2), false) : nullptr;
+    uint64_t* pt = pd && !(pd[idx(virt, 1)] & Huge) ? next_level(pd, idx(virt, 1), false) : nullptr;
+    if (!pt || !(pt[idx(virt, 0)] & Present)) return 0;
+    return (pt[idx(virt, 0)] & kAddrMask) + (virt & 0xFFF);
+}
+
+void destroy_address_space(uint64_t space) {
+    IrqGuard guard;
+    uint64_t* root = pmm::phys_to_virt<uint64_t>(space);
+    for (int i = 0; i < 256; ++i) {                 // лише половина програми!
+        if (!(root[i] & Present)) continue;
+        uint64_t* pdpt = table_at(root[i]);
+        for (int j = 0; j < 512; ++j) {
+            if (!(pdpt[j] & Present)) continue;
+            uint64_t* pd = table_at(pdpt[j]);
+            for (int k = 0; k < 512; ++k) {
+                if (!(pd[k] & Present)) continue;
+                uint64_t* pt = table_at(pd[k]);
+                for (int l = 0; l < 512; ++l)
+                    if (pt[l] & Present) pmm::free_page(pt[l] & kAddrMask);   // сторінки даних
+                pmm::free_page(pd[k] & kAddrMask);
+            }
+            pmm::free_page(pdpt[j] & kAddrMask);
+        }
+        pmm::free_page(root[i] & kAddrMask);
+    }
+    pmm::free_page(space);
+}
 
 void init(const limine_memmap_response* memmap, KernelLocation kernel) {
     enable_nx();
@@ -158,7 +216,12 @@ void init(const limine_memmap_response* memmap, KernelLocation kernel) {
     map_range(start(__rodata_start), end(__rodata_end), phys_of(__rodata_start), NoExecute);    // константи: лише читати
     map_range(start(__data_start), end(__kernel_end), phys_of(__data_start), Writable | NoExecute); // дані: читати+писати
 
-    // 3. Перемкнутися на нові таблиці.
+    // 3. Створити заздалегідь усі таблиці верхньої половини (ядра). Тоді копії PML4
+    //    у програмах завжди бачать ту саму верхню половину, навіть коли ядро
+    //    пізніше відображає нову пам'ять (купа, драйвери).
+    for (int i = 256; i < 512; ++i) next_level(g_pml4, unsigned(i), true);
+
+    // 4. Перемкнутися на нові таблиці.
     asm volatile("mov %0, %%cr3" : : "r"(g_pml4_phys) : "memory");
 }
 

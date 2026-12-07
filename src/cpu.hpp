@@ -14,6 +14,9 @@ namespace cpu {
 
 void load_gdt();
 void load_idt();
+void set_kernel_stack(uint64_t top);   // TSS.rsp0: куди перейти зі стеку програми при перериванні
+
+constexpr uint16_t kUserCode = 0x23, kUserData = 0x1B; // селектори кільця 3
 
 inline void enable_interrupts()  { asm volatile("sti"); }
 inline void disable_interrupts() { asm volatile("cli"); }

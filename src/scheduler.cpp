@@ -1,6 +1,8 @@
 #include "scheduler.hpp"
 #include "timer.hpp"
 #include "lock.hpp"
+#include "cpu.hpp"
+#include "vmm.hpp"
 
 extern "C" void switch_context(uint64_t* save_rsp, uint64_t new_rsp);
 extern "C" void thread_trampoline();
@@ -33,6 +35,7 @@ void reap() {
     for (int r = 0; r < g_count; ++r) {
         Thread* t = g_threads[r];
         if (t->state == State::Dead && t != g_current) {
+            if (t->on_reap) t->on_reap(t);   // наприклад, звільнити пам'ять програми
             delete[] t->stack;
             delete t;
         } else {
@@ -61,6 +64,15 @@ void schedule() {
 
     if (next == g_current) return;
     Thread* prev = g_current;
+
+    // Стек ядра для переривань з програми і адресний простір нового потоку.
+    cpu::set_kernel_stack(next->kstack_top);
+    static uint64_t loaded_cr3 = 0;
+    const uint64_t want = next->cr3 ? next->cr3 : vmm::kernel_cr3();
+    if (want != loaded_cr3) {
+        asm volatile("mov %0, %%cr3" : : "r"(want) : "memory");
+        loaded_cr3 = want;
+    }
     if (prev->state == State::Running) prev->state = State::Ready;
     next->state = State::Running;
     g_current = next;
@@ -91,7 +103,7 @@ void init() {
     g_running = true;
 }
 
-Thread* spawn(const char* name, EntryFn fn, void* arg, bool critical) {
+Thread* spawn(const char* name, EntryFn fn, void* arg, bool critical, uint64_t cr3) {
     IrqGuard guard;
     if (g_count >= kMaxThreads) return nullptr;
 
@@ -99,7 +111,9 @@ Thread* spawn(const char* name, EntryFn fn, void* arg, bool critical) {
     t->id = g_next_id++;
     copy_name(t->name, name);
     t->critical = critical;
+    t->cr3 = cr3;
     t->stack = new uint8_t[kStackSize];
+    t->kstack_top = (reinterpret_cast<uint64_t>(t->stack + kStackSize)) & ~0xFull;
 
     // Готуємо стек так, ніби потік уже колись зупинився в switch_context:
     // далі лежать регістри, прапорці та адреса "повернення" — thread_trampoline.

@@ -21,10 +21,14 @@ struct Thread {
     uint64_t ticks_used;    // скільки тиків процесора спожив
     uint64_t ticks_window, ticks_last_window; // для відсотків завантаження
     void (*on_crash)();     // що робити, якщо потік упав (наприклад, перезапустити)
+    uint64_t cr3;           // адресний простір програми (0 — простір ядра)
+    uint64_t kstack_top;    // верх стеку ядра цього потоку (для TSS.rsp0)
+    void* process;          // для потоків-програм: їхній Process
+    void (*on_reap)(Thread*); // викликається, коли потік остаточно прибирають
 };
 
 void init();                                       // поточний код стає потоком "kernel"
-Thread* spawn(const char* name, EntryFn fn, void* arg = nullptr, bool critical = false);
+Thread* spawn(const char* name, EntryFn fn, void* arg = nullptr, bool critical = false, uint64_t cr3 = 0);
 Thread* current();
 bool running();                                    // чи вже працює планувальник
 

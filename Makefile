@@ -16,6 +16,9 @@ CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra \
 
 LDFLAGS  := -nostdlib -static -z max-page-size=0x1000 -z noexecstack -T linker.ld
 
+.DEFAULT_GOAL := all
+include user/Makefile.inc
+
 SRCS := $(wildcard src/*.cpp)
 ASMS := $(wildcard src/*.asm)
 OBJS := $(SRCS:src/%.cpp=build/%.o) $(ASMS:src/%.asm=build/%.asm.o)
@@ -39,9 +42,12 @@ $(LIMINE)/limine:
 	$(MAKE) -C $(LIMINE)
 
 # Initrd: усе з теки initrd/ пакується в tar-архів, який Limine завантажить у пам'ять.
-build/initrd.tar: $(shell find initrd -type f 2>/dev/null)
-	@mkdir -p build
-	tar --format=ustar --owner=0 --group=0 -cf $@ -C initrd .
+build/initrd.tar: $(shell find initrd -type f 2>/dev/null) $(USER_APPS)
+	rm -rf build/initrd_root
+	mkdir -p build/initrd_root/bin
+	cp -r initrd/. build/initrd_root/
+	cp $(USER_APPS) build/initrd_root/bin/
+	tar --format=ustar --owner=0 --group=0 -cf $@ -C build/initrd_root .
 
 zoria.iso: build/kernel build/initrd.tar limine.conf $(LIMINE)/limine
 	rm -rf build/iso_root

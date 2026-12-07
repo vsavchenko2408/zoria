@@ -5,6 +5,7 @@
 #include "keyboard.hpp"
 #include "mouse.hpp"
 #include "scheduler.hpp"
+#include "syscall.hpp"
 #include "io.hpp"
 
 namespace {
@@ -16,9 +17,26 @@ namespace {
 // завантаження сегмента. Якщо таблиця в пам'яті лише для читання — page fault.
 uint64_t gdt[] = {
     0x0000000000000000, // 0x00: нульовий дескриптор (обов'язковий)
-    0x00AF9B000000FFFF, // 0x08: код ядра, 64-біт
+    0x00AF9B000000FFFF, // 0x08: код ядра, 64-біт, кільце 0
     0x00CF93000000FFFF, // 0x10: дані ядра
+    0x00CFF3000000FFFF, // 0x18: дані користувача, кільце 3 (селектор 0x1B)
+    0x00AFFB000000FFFF, // 0x20: код користувача, 64-біт, кільце 3 (селектор 0x23)
+    0, 0,               // 0x28: TSS (16 байтів, заповнюємо під час старту)
 };
+
+// TSS у 64-бітному режимі потрібен для одного: коли програма (кільце 3) отримує
+// переривання, процесор бере звідси rsp0 — стек ядра, на який треба перейти.
+struct [[gnu::packed]] Tss {
+    uint32_t reserved0;
+    uint64_t rsp0, rsp1, rsp2;
+    uint64_t reserved1;
+    uint64_t ist[7];
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iomap_base;
+};
+static_assert(sizeof(Tss) == 104);
+Tss tss;
 
 struct [[gnu::packed]] TablePointer {
     uint16_t limit;
@@ -39,6 +57,7 @@ struct [[gnu::packed]] IdtEntry {
 IdtEntry idt[256];
 
 extern "C" uint64_t isr_stub_table[48];
+extern "C" void isr_syscall();
 
 const char* const kExceptionNames[32] = {
     "Division by zero", "Debug", "NMI", "Breakpoint", "Overflow", "Bound range",
@@ -55,7 +74,7 @@ const char* const kExceptionNames[32] = {
 [[noreturn]] void kill_faulting_thread(const InterruptFrame* f) {
     sched::Thread* t = sched::current();
     console.set_color({255, 120, 90});
-    console.print("\n[!] Thread '").print(t->name).print("' crashed: ").print(kExceptionNames[f->vector]);
+    console.print("\n[!] ").print((f->cs & 3) ? "Program '" : "Thread '").print(t->name).print("' crashed: ").print(kExceptionNames[f->vector]);
     if (f->vector == 14) console.print(" at ").hex(cpu::read_cr2(), 16);
     console.print("\n    RIP=").hex(f->rip, 16).print(". The thread was stopped, the system keeps running.\n");
     console.set_color({220, 220, 220});
@@ -85,7 +104,11 @@ const char* const kExceptionNames[32] = {
 extern "C" void interrupt_dispatch(InterruptFrame* frame) {
     const uint64_t v = frame->vector;
 
-    if (v < 32) panic(frame); // виняток процесора — помилка в ядрі
+    if (v < 32) panic(frame); // виняток процесора — помилка в ядрі або в програмі
+    if (v == 0x80) {          // системний виклик з програми
+        syscall::dispatch(frame);
+        return;
+    }
 
     const uint8_t irq = static_cast<uint8_t>(v - pic::kIrqBase);
     if (pic::is_spurious(irq)) return;
@@ -109,6 +132,14 @@ extern "C" void interrupt_dispatch(InterruptFrame* frame) {
 namespace cpu {
 
 void load_gdt() {
+    // Дескриптор TSS: база й межа розкидані по двох 8-байтових словах.
+    const uint64_t base = reinterpret_cast<uint64_t>(&tss);
+    const uint64_t limit = sizeof(Tss) - 1;
+    tss.iomap_base = sizeof(Tss);
+    gdt[5] = (limit & 0xFFFF) | ((base & 0xFFFFFF) << 16) | (0x89ull << 40)   // 0x89: присутній, 64-бітний TSS
+           | (((limit >> 16) & 0xF) << 48) | (((base >> 24) & 0xFF) << 56);
+    gdt[6] = base >> 32;
+
     static const TablePointer gdtr{sizeof(gdt) - 1, reinterpret_cast<uint64_t>(gdt)};
     asm volatile(
         "lgdt %0\n"
@@ -125,7 +156,10 @@ void load_gdt() {
         "mov %%ax, %%fs\n"
         "mov %%ax, %%gs\n"
         : : "m"(gdtr) : "rax", "memory");
+    asm volatile("ltr %w0" : : "r"(uint16_t(0x28)));   // завантажити TSS
 }
+
+void set_kernel_stack(uint64_t top) { tss.rsp0 = top; }
 
 void load_idt() {
     for (int i = 0; i < 48; ++i) {
@@ -140,6 +174,10 @@ void load_idt() {
             .reserved = 0,
         };
     }
+    // int 0x80 — системні виклики. DPL=3 (0xEE): викликати можна з кільця 3.
+    const uint64_t sc = reinterpret_cast<uint64_t>(isr_syscall);
+    idt[0x80] = {static_cast<uint16_t>(sc), 0x08, 0, 0xEE, static_cast<uint16_t>(sc >> 16),
+                 static_cast<uint32_t>(sc >> 32), 0};
     static const TablePointer idtr{sizeof(idt) - 1, reinterpret_cast<uint64_t>(idt)};
     asm volatile("lidt %0" : : "m"(idtr) : "memory");
 }

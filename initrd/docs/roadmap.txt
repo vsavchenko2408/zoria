@@ -9,8 +9,10 @@ done  v0.5  mouse, compositor, windows
 done  v0.6  preemptive multitasking
 done  v0.7  files: initrd, AHCI SATA, MBR/GPT, FAT32 (read-only)
 done  v0.8  disk writing, GPT partitioning, own ext2 (read/write)
+done  v0.9  user mode, ELF loader, system calls, mini libc, C programs
 
-next  user mode (ring 3), ELF loader, system calls
+next  ACPI (uACPI): battery, power off
+next  FPU/SSE state, Cyrillic font
 next  Zoria libc -> port C/C++ programs
 next  network: Realtek 8168 Ethernet, TCP/IP, TLS
 next  Wi-Fi (Intel 5100), browser, C++ compiler

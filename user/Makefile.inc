@@ -1,0 +1,21 @@
+# Збірка програм для Zoria (підключається з головного Makefile).
+USER_CC      ?= gcc
+USER_CFLAGS  := -std=c11 -O2 -Wall -Wextra -ffreestanding -fno-builtin -nostdlib \
+                -fno-stack-protector -fno-pic -fno-pie -m64 -mno-sse -mno-sse2 -mno-mmx -mno-80387
+USER_LDFLAGS := -nostdlib -static -z max-page-size=0x1000 -z noexecstack -T user/user.ld
+
+USER_APPS := $(patsubst user/apps/%.c,build/bin/%,$(wildcard user/apps/*.c))
+USER_LIB  := build/user/crt0.o build/user/libz.o
+
+build/user/crt0.o: user/lib/crt0.asm
+	@mkdir -p build/user
+	nasm -f elf64 $< -o $@
+
+build/user/libz.o: user/lib/libz.c user/include/zoria.h abi/syscalls.h
+	@mkdir -p build/user
+	$(USER_CC) $(USER_CFLAGS) -c $< -o $@
+
+build/bin/%: user/apps/%.c $(USER_LIB) user/user.ld user/include/zoria.h
+	@mkdir -p build/bin build/user
+	$(USER_CC) $(USER_CFLAGS) -c $< -o build/user/$*.o
+	ld $(USER_LDFLAGS) $(USER_LIB) build/user/$*.o -o $@

@@ -18,6 +18,7 @@
 #include "scheduler.hpp"
 #include "vfs.hpp"
 #include "storage.hpp"
+#include "process.hpp"
 
 namespace shell {
 
@@ -79,6 +80,8 @@ void cmd_help() {
            .print("  mkdir D  touch F  rm P  cp SRC DST  df\n")
            .print("  echo TEXT > FILE (or >> to append)\n")
            .print("  format hd0   ERASE a disk: new GPT + ext2\n")
+           .print("Programs: type a name from /initrd/bin (hello, guess...).\n")
+           .print("Ctrl+C stops a running program.\n")
            .print("  ps        list threads and their CPU usage\n")
            .print("  demo      open a window with 3 worker threads\n")
            .print("  kill N    stop thread number N\n")
@@ -520,6 +523,62 @@ void finish_format(const char* answer) {
     if (!vfs::stat(g_cwd, e)) { const char* home = "/initrd"; for (int i = 0; i < 8; ++i) g_cwd[i] = home[i]; }
 }
 
+// ---- Запуск програм ------------------------------------------------------------
+// Шукаємо: шлях як є (якщо є '/'), потім поточна тека, потім /initrd/bin.
+bool find_program(const char* name, char out[vfs::kMaxPath]) {
+    vfs::Entry e;
+    bool has_slash = false;
+    for (const char* p = name; *p; ++p) if (*p == '/') has_slash = true;
+    vfs::resolve(g_cwd, name, out);
+    if (vfs::stat(out, e) && !e.is_dir) return true;
+    if (has_slash) return false;
+    char bin[vfs::kMaxPath] = "/initrd/bin/";
+    int n = 12;
+    for (int i = 0; name[i] && n < vfs::kMaxPath - 1; ++i) bin[n++] = name[i];
+    bin[n] = '\0';
+    vfs::resolve("/", bin, out);
+    return vfs::stat(out, e) && !e.is_dir;
+}
+
+bool run_program(const char* line) {
+    char name[vfs::kMaxPath];
+    int n = 0;
+    while (line[n] && line[n] != ' ' && n < vfs::kMaxPath - 1) { name[n] = line[n]; ++n; }
+    name[n] = '\0';
+    char path[vfs::kMaxPath];
+    if (!find_program(name, path)) return false;
+
+    const char* error = nullptr;
+    proc::Process* p = proc::spawn(path, line, g_cwd, error);
+    if (!p) {
+        console.set_color({255, 90, 90});
+        console.print(name).print(": ").print(error).print('\n');
+        console.set_color(kText);
+        return true;
+    }
+    keyboard::take_interrupt();           // старі натискання Ctrl+C не рахуються
+    console.show_cursor(false);
+    bool interrupted = false;
+    while (!p->finished) {                // поки програма працює, клавіатура — її
+        if (keyboard::take_interrupt() && !interrupted) {
+            interrupted = true;
+            sched::kill(p->thread->id);
+            p->exit_code = 130;
+        }
+        sched::reap_dead();               // звільнить пам'ять програми, щойно вона завершиться
+        sched::sleep_ms(20);
+    }
+    if (interrupted) console.print("^C\n");
+    if (p->exit_code != 0) {
+        console.set_color({255, 190, 80});
+        if (p->exit_code < 0) console.print("[").print(p->name).print(" was stopped after a crash]\n");
+        else console.print("[").print(p->name).print(" exited with code ").dec(uint64_t(p->exit_code)).print("]\n");
+        console.set_color(kText);
+    }
+    delete p;
+    return true;
+}
+
 void execute(const char* line) {
     if (line[0] == '\0') return;
     const char* args;
@@ -558,9 +617,10 @@ void execute(const char* line) {
     else if (equals(line, "pagefault")) cmd_pagefault();
     else if (equals(line, "crash"))   cmd_crash();
     else if (equals(line, "reboot"))  cmd_reboot();
+    else if (run_program(line)) {}
     else {
         console.set_color({255, 120, 120});
-        console.print("Unknown command: ").print(line).print("  (type 'help')\n");
+        console.print("Unknown command: ").print(line).print("  (type 'help', programs: ls /initrd/bin)\n");
         console.set_color(kText);
     }
 }

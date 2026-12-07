@@ -30,6 +30,13 @@ isr%1:
   %assign i i+1
 %endrep
 
+; int 0x80 — системний виклик (вектор 128).
+global isr_syscall
+isr_syscall:
+    push qword 0
+    push qword 0x80
+    jmp isr_common
+
 isr_common:
     push rax
     push rbx

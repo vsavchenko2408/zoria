@@ -32,6 +32,7 @@ volatile int g_buf[kBufSize];
 volatile unsigned g_head = 0, g_tail = 0;
 
 bool g_shift = false, g_caps = false, g_ctrl = false, g_extended = false;
+volatile bool g_interrupt = false;
 
 void push(int c) {
     const unsigned next = (g_head + 1) % kBufSize;
@@ -80,7 +81,14 @@ void on_irq() {
     if (!c) return;
     if (g_caps && is_letter(kNormal[code])) c = g_shift ? kNormal[code] : kShift[code];
     if (g_ctrl && is_letter(kNormal[code])) c = static_cast<char>(kNormal[code] - 'a' + 1); // Ctrl+A = 1 ...
+    if (c == 3) { g_interrupt = true; return; }   // Ctrl+C — сигнал "зупинити програму", не символ
     push(c);
+}
+
+bool take_interrupt() {
+    const bool v = g_interrupt;
+    g_interrupt = false;
+    return v;
 }
 
 int get_char() {
