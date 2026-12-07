@@ -655,6 +655,16 @@ bool run_program(const char* full_line) {
     console.show_cursor(false);
     bool interrupted = false;
     while (!p->finished) {                // поки програма працює, клавіатура — її
+        // Програма відкрила вікно — далі вона живе у своєму вікні, а термінал звільняємо.
+        if (p->window) {
+            for (auto*& slot : g_background) {
+                if (slot) continue;
+                slot = p;
+                console.print("[").print(p->name).print(" runs in its window, thread ")
+                       .dec(p->thread->id).print("]\n");
+                return true;
+            }
+        }
         if (keyboard::take_interrupt() && !interrupted) {
             interrupted = true;
             sched::kill(p->thread->id);
