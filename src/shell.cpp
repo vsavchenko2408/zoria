@@ -701,6 +701,13 @@ void complete() {
         typed = g_line + word;
         g_match_prefix = typed;
         for (const char* c : kCommands) add_match(c, false);
+        // Програми: з /initrd/bin і з поточної теки (як "./назва" у Linux, але без "./").
+        auto add_unique = [](const vfs::Entry& e, void*) {
+            for (int m = 0; m < g_match_count; ++m) if (equals(g_matches[m].name, e.name)) return;
+            add_match(e.name, e.is_dir);
+        };
+        vfs::list("/initrd/bin", add_unique, nullptr);
+        if (typed[0]) vfs::list(g_cwd, add_unique, nullptr);   // файли теки — лише коли щось набрано
     } else {
         // Шлях: тека — до останнього '/', ім'я — після.
         const char* token = g_line + word;
