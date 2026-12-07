@@ -163,7 +163,7 @@ extern "C" [[noreturn]] void kmain() {
     // Віконна система: з цього моменту консоль живе у вікні "Terminal".
     apps::start_desktop(&screen);
     console.set_color({120, 220, 255});
-    console.print("Zoria OS v0.10.1 - welcome!\n");
+    console.print("Zoria OS v0.10.2 - welcome!\n");
     console.set_color({220, 220, 220});
     console.print("Boot: memory, interrupts, keyboard, scheduler OK\n");
     console.print("Mouse: ").print(have_mouse ? "OK - drag windows by the title bar\n" : "not found\n");

@@ -41,7 +41,10 @@ uint16_t g_ec_data = 0x62, g_ec_cmd = 0x66;
 uacpi_namespace_node* g_ec = nullptr;
 bool g_ec_ok = false;
 
-constexpr uint8_t EC_OBF = 0x01, EC_IBF = 0x02, EC_READ = 0x80, EC_WRITE = 0x81;
+constexpr uint8_t EC_OBF = 0x01, EC_IBF = 0x02, EC_SCI_EVT = 0x20;
+constexpr uint8_t EC_READ = 0x80, EC_WRITE = 0x81, EC_QUERY = 0x84;
+volatile bool g_ec_event = false;   // EC сигналізував подію (через GPE)
+volatile bool g_refresh_now = false;
 
 bool ec_wait(uint8_t mask, bool set) {
     for (int i = 0; i < 100000; ++i) {                   // ~100 мс з урахуванням затримки порту
@@ -71,6 +74,34 @@ bool ec_write(uint8_t reg, uint8_t value) {
     if (!ec_wait(EC_IBF, false)) return false;
     io::outb(g_ec_data, value);
     return ec_wait(EC_IBF, false);
+}
+
+// Запитати в EC номер події (команда 0x84). 0 — подій немає.
+uint8_t ec_query() {
+    IrqGuard g;
+    if (!(io::inb(g_ec_cmd) & EC_SCI_EVT)) return 0;
+    if (!ec_wait(EC_IBF, false)) return 0;
+    io::outb(g_ec_cmd, EC_QUERY);
+    if (!ec_wait(EC_OBF, true)) return 0;
+    return io::inb(g_ec_data);
+}
+
+// Обробити всі події EC: для події 0x1A викликати метод BIOS "_Q1A" тощо.
+// Саме ці методи оновлюють у BIOS "адаптер вставлено", "заряджається" і т.д.
+void process_ec_events() {
+    for (int guard = 0; guard < 16; ++guard) {
+        const uint8_t q = ec_query();
+        if (!q) break;
+        constexpr char hex[] = "0123456789ABCDEF";
+        const char method[5] = {'_', 'Q', hex[q >> 4], hex[q & 0xF], '\0'};
+        uacpi_eval(g_ec, method, nullptr, nullptr);   // якщо такого методу немає — нічого страшного
+        g_refresh_now = true;
+    }
+}
+
+uacpi_interrupt_ret ec_gpe(uacpi_handle, uacpi_namespace_node*, uacpi_u16) {
+    g_ec_event = true;      // у перериванні лише ставимо прапорець; обробка — у потоці ACPI
+    return UACPI_INTERRUPT_HANDLED | UACPI_GPE_REENABLE;
 }
 
 uacpi_status ec_handler(uacpi_region_op op, uacpi_handle op_data) {
@@ -111,6 +142,15 @@ void setup_ec() {
     }, &io_index);
     g_ec_ok = uacpi_install_address_space_handler(g_ec, UACPI_ADDRESS_SPACE_EMBEDDED_CONTROLLER,
                                                   ec_handler, nullptr) == UACPI_STATUS_OK;
+}
+
+// Події EC приходять через GPE, номер якого вказано в об'єкті _GPE пристрою EC.
+void setup_ec_events() {
+    if (!g_ec_ok) return;
+    uacpi_u64 gpe = 0;
+    if (uacpi_eval_simple_integer(g_ec, "_GPE", &gpe) != UACPI_STATUS_OK) return;
+    if (uacpi_install_gpe_handler(nullptr, uacpi_u16(gpe), UACPI_GPE_TRIGGERING_EDGE, ec_gpe, nullptr) == UACPI_STATUS_OK)
+        uacpi_enable_gpe(nullptr, uacpi_u16(gpe));
 }
 
 void set_error(const char* what, uacpi_status st) {
@@ -199,6 +239,7 @@ void acpi_thread(void*) {
     setup_ec();   // до ініціалізації: методи _INI і _REG уже можуть звертатися до EC
     st = uacpi_namespace_initialize();
     if (st != UACPI_STATUS_OK) { set_error("namespace init", st); return; }
+    setup_ec_events();
     st = uacpi_finalize_gpe_initialization();
     if (st != UACPI_STATUS_OK) { set_error("GPE init", st); return; }
     uacpi_install_fixed_event_handler(UACPI_FIXED_EVENT_POWER_BUTTON, power_button, nullptr);
@@ -216,7 +257,12 @@ void acpi_thread(void*) {
     g_status = "ready";
     g_ready = true;
     for (unsigned tick = 0;; ++tick) {
-        if (tick % 50 == 0) refresh();     // раз на 5 секунд
+        // Події EC: за сигналом GPE, а також перевіряємо біт SCI_EVT на випадок, якщо GPE не спрацював.
+        if (g_ec_ok && (g_ec_event || (io::inb(g_ec_cmd) & EC_SCI_EVT))) {
+            g_ec_event = false;
+            process_ec_events();
+        }
+        if (tick % 50 == 0 || g_refresh_now) { g_refresh_now = false; refresh(); }   // раз на 5 с або одразу після події
         if (g_power_button) {
             console.print("\nPower button pressed - shutting down...\n");
             console.flush();
