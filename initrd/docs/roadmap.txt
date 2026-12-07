@@ -11,12 +11,12 @@ done  v0.7  files: initrd, AHCI SATA, MBR/GPT, FAT32 (read-only)
 done  v0.8  disk writing, GPT partitioning, own ext2 (read/write)
 done  v0.9  user mode, ELF loader, system calls, mini libc, C programs
 done  v0.10 ACPI (uACPI): battery, power off, power button
+done  v0.11 install to SSD, update from a USB stick
+done  v0.12 windows for programs, paint
+done  v0.13 power saving: CPU speed (SpeedStep), backlight, dimming
 
-next  v0.11 Ukrainian: Cyrillic font, Ukrainian commands and messages
-next  v0.12 object shell: commands pass tables, not text
-next  v0.13 sandbox: programs see only what they are given
-next  graphics first: window API for programs, file manager
-next  FPU/SSE state
-next  Zoria libc -> port C/C++ programs
-next  network: Realtek 8168 Ethernet, TCP/IP, TLS
-next  Wi-Fi (Intel 5100), browser, C++ compiler
+next  file manager
+next  object shell: commands pass tables, not text
+next  sandbox: programs see only what they are given
+next  FPU/SSE state, port C/C++ programs
+next  network: Wi-Fi (Intel 5100), browser, C++ compiler

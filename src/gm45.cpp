@@ -240,4 +240,46 @@ bool switch_to_native(Mode& out) {
     return true;
 }
 
+// ---- Підсвітка матриці ----------------------------------------------------------------
+// Регістри з Linux i915 (intel_backlight.c, intel_backlight_regs.h), для gen4 (GM45):
+// BLC_PWM_CTL 0x61254: біти 31:16 — довжина циклу ШІМ (максимум), 15:0 — скільки з них світить.
+// Полярність і режим "combination" налаштовує BIOS у BLC_PWM_CTL2, ми їх не чіпаємо.
+namespace {
+constexpr uint32_t BLC_PWM_CTL = 0x61254;
+uint32_t g_bl_max = 0;
+uint32_t g_bl_user = 0;   // яскравість, яку вибрав користувач (сирий рівень)
+}
+
+bool backlight_available() {
+    if (!init_device()) return false;
+    if (!g_bl_max) {
+        g_bl_max = rd(BLC_PWM_CTL) >> 16;
+        g_bl_user = rd(BLC_PWM_CTL) & 0xFFFF;
+    }
+    return g_bl_max != 0;
+}
+
+unsigned backlight_percent() {
+    if (!backlight_available()) return 0;
+    return unsigned((rd(BLC_PWM_CTL) & 0xFFFF) * 100ull / g_bl_max);
+}
+
+void set_backlight_percent(unsigned percent, bool remember) {
+    if (!backlight_available()) return;
+    if (percent > 100) percent = 100;
+    if (percent < 5) percent = 5;                 // зовсім темний екран легко сплутати з вимкненим
+    const uint32_t level = uint32_t(uint64_t(g_bl_max) * percent / 100);
+    wr(BLC_PWM_CTL, (rd(BLC_PWM_CTL) & 0xFFFF0000u) | level);
+    if (remember) g_bl_user = level;
+}
+
+void remember_backlight() {   // яскравість могли змінити клавішами Fn (через BIOS) — запам'ятати її
+    if (backlight_available()) g_bl_user = rd(BLC_PWM_CTL) & 0xFFFF;
+}
+
+unsigned backlight_user_percent() {
+    if (!backlight_available()) return 0;
+    return unsigned(g_bl_user * 100ull / g_bl_max);
+}
+
 } // namespace gm45

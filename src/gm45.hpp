@@ -19,6 +19,13 @@ struct Mode {
 
 bool detect();               // чи є в системі GM45
 void print_report();         // команда gpu: стан відеоконтролера
-bool switch_to_native(Mode& out); // команда native
+bool switch_to_native(Mode& out); // перемкнути на рідну роздільність матриці
+
+// Підсвітка матриці у відсотках (5..100). remember=false — тимчасово (затемнення при простої).
+bool backlight_available();
+unsigned backlight_percent();
+unsigned backlight_user_percent();
+void set_backlight_percent(unsigned percent, bool remember);
+void remember_backlight();
 
 } // namespace gm45

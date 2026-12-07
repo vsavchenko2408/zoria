@@ -1,5 +1,6 @@
 #include "keyboard.hpp"
 #include "io.hpp"
+#include "power.hpp"
 
 namespace keyboard {
 
@@ -52,6 +53,7 @@ void init() {
 
 void on_irq() {
     const uint8_t sc = io::inb(DATA);
+    power::note_input();
 
     if (sc == 0xE0) { g_extended = true; return; } // префікс розширеної клавіші
 

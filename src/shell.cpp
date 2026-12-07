@@ -21,6 +21,8 @@
 #include "process.hpp"
 #include "acpi.hpp"
 #include "installer.hpp"
+#include "cpufreq.hpp"
+#include "power.hpp"
 #include "version.hpp"
 
 namespace shell {
@@ -65,43 +67,19 @@ void prompt() {
     console.show_cursor(true);
 }
 
-void cmd_help() {
+void cmd_help() {   // терміналу 57 колонок — кожен рядок коротший
     console.set_color(kAccent);
     console.print("Commands:\n");
     console.set_color(kText);
-    console.print("  help      this list\n")
-           .print("  clear     clear the screen\n")
-           .print("  info      CPU, memory, screen\n")
-           .print("  modes     video modes the video BIOS supports\n")
-           .print("  gpu       Intel GM45 video controller state\n")
-           .print("  native    check GM45 native mode (auto at boot)\n")
-           .print("  sysmon    show/hide the System monitor window\n")
-           .print("  mouse     mouse driver statistics\n")
-           .print("  ls [dir]  list files      cd DIR   change folder\n")
-           .print("  cat FILE  print a file    pwd      current folder\n")
-           .print("  disks     SATA disks, partitions, file systems\n")
-           .print("  crc FILE  CRC32 checksum (same as Linux 'crc32')\n")
-           .print("  mkdir D  touch F  rm P  cp SRC DST  df\n")
-           .print("  echo TEXT > FILE (or >> to append)\n")
-           .print("  format hd0   ERASE a disk: new GPT + ext2\n")
-           .print("  install hd0  install this Zoria on the disk (boots without USB)\n")
-           .print("Programs: type a name from /initrd/bin (hello, paint, life...); add & to run in the background.\n")
-           .print("Ctrl+C stops a running program.\n")
-           .print("  ps        list threads and their CPU usage\n")
-           .print("  demo      open a window with 3 worker threads\n")
-           .print("  kill N    stop thread number N\n")
-           .print("  pci       list PCI devices\n")
-           .print("  time      local date and time (Denmark) and UTC\n")
-           .print("  uptime    time since boot\n")
-           .print("  echo X    print X\n")
-           .print("  mem       physical memory and heap usage\n")
-           .print("  memtest   stress-test new/delete\n")
-           .print("  crash     test: divide by zero -> kernel panic\n")
-           .print("  pagefault test: read an unmapped address\n")
-           .print("  reboot    restart the computer\n")
-           .print("  poweroff  turn the computer off (ACPI)\n")
-           .print("  battery   battery charge and AC adapter\n")
-           .print("Up/Down: command history.  Tab: complete commands and file names.\n");
+    console.print("  files   ls cd cat pwd mkdir touch rm cp df echo\n")
+           .print("  system  info mem ps kill pci disks time uptime\n")
+           .print("  power   battery  cpu [auto|fast|slow]  brightness N\n")
+           .print("  screen  clear  sysmon\n")
+           .print("  disk    format hd0 (ERASES it)  install hd0\n")
+           .print("  off     reboot  poweroff\n")
+           .print("echo TEXT > FILE writes a file, >> appends.\n")
+           .print("Programs: paint, notes, sysinfo. Ctrl+C stops one.\n")
+           .print("Up/Down: history.  Tab: completes names.\n");
 }
 
 void print_datetime(const rtc::DateTime& t) {
@@ -135,13 +113,6 @@ void cmd_uptime() {
     io::halt_forever();
 }
 
-void cmd_crash() {
-    console.print("Dividing by zero in thread '").print(sched::current()->name).print("'...\n");
-    volatile int zero = 0;
-    volatile int x = 42 / zero;
-    (void)x;
-}
-
 void print_size(uint64_t bytes) {
     if (bytes >= 10ull * 1024 * 1024) console.dec(bytes / (1024 * 1024)).print(" MB");
     else if (bytes >= 10 * 1024)      console.dec(bytes / 1024).print(" KB");
@@ -166,72 +137,6 @@ void cmd_mem() {
     console.print(" used, ");
     print_size(h.free_bytes);
     console.print(" free, ").dec(h.blocks).print(" blocks (").dec(h.free_blocks).print(" free)\n");
-}
-
-// Простий псевдовипадковий генератор (xorshift) — для тесту.
-uint64_t g_rng = 0x9E3779B97F4A7C15ull;
-uint64_t rnd() { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return g_rng; }
-
-// Тестовий клас: перевіряємо, що new викликає конструктор, а delete — деструктор.
-struct Probe {
-    static inline int alive = 0;
-    uint64_t value;
-    explicit Probe(uint64_t v) : value(v) { ++alive; }
-    ~Probe() { --alive; }
-};
-
-void cmd_memtest() {
-    constexpr int kCount = 2000;
-    const uint64_t pages_before = pmm::used_pages();
-    console.print("Allocating ").dec(kCount).print(" blocks of random size...\n");
-
-    auto** blocks = new uint8_t*[kCount];
-    auto* sizes = new uint64_t[kCount];
-    for (int i = 0; i < kCount; ++i) {
-        sizes[i] = 1 + rnd() % 4000;
-        blocks[i] = new uint8_t[sizes[i]];
-        for (uint64_t j = 0; j < sizes[i]; ++j) blocks[i][j] = static_cast<uint8_t>(i + j);
-    }
-    cmd_mem();
-
-    // Звільнити кожен другий, потім перевірити, що решта даних не пошкоджена.
-    for (int i = 0; i < kCount; i += 2) { delete[] blocks[i]; blocks[i] = nullptr; }
-    uint64_t errors = 0;
-    for (int i = 1; i < kCount; i += 2)
-        for (uint64_t j = 0; j < sizes[i]; ++j)
-            if (blocks[i][j] != static_cast<uint8_t>(i + j)) ++errors;
-    for (int i = 1; i < kCount; i += 2) delete[] blocks[i];
-    delete[] sizes;
-    delete[] blocks;
-
-    Probe* p = new Probe(42);
-    const bool ctor_ok = Probe::alive == 1 && p->value == 42;
-    delete p;
-    const bool dtor_ok = Probe::alive == 0;
-
-    console.print("Data errors: ").dec(errors).print(", constructor: ").print(ctor_ok ? "ok" : "FAIL")
-           .print(", destructor: ").print(dtor_ok ? "ok" : "FAIL").print('\n');
-    cmd_mem();
-    const auto h = heap::stats();
-    console.set_color(errors == 0 && ctor_ok && dtor_ok && h.free_blocks == 1 ? Color{90, 220, 120} : Color{255, 90, 90});
-    console.print(errors == 0 && h.free_blocks == 1 ? "PASS: all memory returned, free blocks merged into one\n"
-                                                    : "FAIL\n");
-    console.set_color(kText);
-    (void)pages_before;
-}
-
-void cmd_pagefault() {
-    const uint64_t addr = 0x0000123456789000ull;
-    console.print("Address ").hex(addr, 16).print(" maps to physical ").hex(vmm::translate(addr))
-           .print(" (0 = not mapped). Reading it...\n");
-    volatile uint64_t v = *reinterpret_cast<volatile uint64_t*>(addr);
-    (void)v;
-}
-
-void cmd_native() {
-    // З v0.5 рідний режим вмикається автоматично під час завантаження.
-    gm45::Mode m;
-    gm45::switch_to_native(m); // якщо вже рідний — просто повідомить про це
 }
 
 const char* state_name(sched::State st) {
@@ -344,30 +249,6 @@ void cmd_cat(const char* arg) {
         if (offset >= 256 * 1024) { console.print("\n[... file truncated at 256 KB ...]"); break; }
     }
     if (!last_newline) console.print('\n');
-}
-
-// CRC32 (той самий, що в zip і в команді crc32 у Linux) — щоб перевіряти, що файл прочитано без помилок.
-void cmd_crc(const char* arg) {
-    char path[vfs::kMaxPath];
-    vfs::resolve(g_cwd, arg, path);
-    vfs::Entry e;
-    if (!*arg || !vfs::stat(path, e) || e.is_dir) { console.print("crc: no such file: ").print(path).print('\n'); return; }
-    static uint8_t buf[16384];
-    uint32_t crc = 0xFFFFFFFF;
-    uint64_t offset = 0;
-    const uint64_t start = timer::ticks();
-    for (;;) {
-        const int64_t n = vfs::read(path, offset, buf, sizeof(buf));
-        if (n <= 0) break;
-        for (int64_t i = 0; i < n; ++i) {
-            crc ^= buf[i];
-            for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1)));
-        }
-        offset += uint64_t(n);
-    }
-    crc = ~crc;
-    console.hex(crc, 8).print("  ").dec(offset).print(" bytes in ")
-           .dec((timer::ticks() - start) * 1000 / timer::kHz).print(" ms\n");
 }
 
 // ---- Запис файлів ---------------------------------------------------------------
@@ -704,6 +585,9 @@ void cmd_battery() {
     console.print("  remaining ").dec(b.remaining).print(' ').print(u).print(" of ").dec(b.full).print(' ').print(u);
     if (b.rate) console.print(", rate ").dec(b.rate).print(b.units_mw ? " mW" : " mA");
     console.print('\n');
+    if (b.design && b.full <= b.design)   // старіння: скільки ємності лишилось від заводської
+        console.print("  battery health ").dec(uint64_t(b.full) * 100 / b.design).print("% of design (")
+               .dec(b.design).print(' ').print(u).print(")\n");
     if (b.minutes_left) console.print("  about ").dec(b.minutes_left / 60).print("h ").dec(b.minutes_left % 60, 2).print("m left\n");
     if (b.critical) console.print("  CRITICAL: plug in the charger!\n");
     const acpi::Stats st = acpi::stats();
@@ -713,13 +597,44 @@ void cmd_battery() {
            .print(" ms), capacity reads ").dec(st.capacity_reads).print(" (last ").dec(st.last_capacity_ms).print(" ms)\n");
 }
 
+void cmd_cpu(const char* arg) {
+    if (equals(arg, "auto")) cpufreq::set_mode(cpufreq::Mode::Auto);
+    else if (equals(arg, "fast")) cpufreq::set_mode(cpufreq::Mode::Fast);
+    else if (equals(arg, "slow")) cpufreq::set_mode(cpufreq::Mode::Slow);
+    else if (arg[0]) { console.print("Usage: cpu [auto|fast|slow]\n"); return; }
+    const cpufreq::Info i = cpufreq::info();
+    if (!i.available) { console.print("CPU speed control: ").print(i.note).print('\n'); return; }
+    console.print("CPU now ").dec(cpufreq::current_mhz()).print(" MHz, mode ")
+           .print(i.mode == cpufreq::Mode::Auto ? "auto" : i.mode == cpufreq::Mode::Fast ? "fast" : "slow")
+           .print("\n  speeds:");
+    for (int k = 0; k < i.count; ++k) {
+        console.print(' ');
+        if (k == i.current) console.set_color(kAccent);
+        console.dec(i.mhz[k]);
+        console.set_color(kText);
+    }
+    console.print(" MHz\n  auto: full speed under load, slows down when idle\n");
+}
+
+void cmd_brightness(const char* arg) {
+    if (!gm45::backlight_available()) { console.print("Backlight control is not available.\n"); return; }
+    if (arg[0]) {
+        bool ok = false;
+        const unsigned v = unsigned(parse_number(arg, ok));
+        if (!ok || v < 5 || v > 100) { console.print("Usage: brightness 5..100\n"); return; }
+        gm45::set_backlight_percent(v, true);
+    }
+    console.print("Brightness ").dec(gm45::backlight_percent()).print("%");
+    if (power::dimmed()) console.print(" (dimmed: no input for a minute on battery)");
+    console.print('\n');
+}
+
 void execute(const char* line) {
     if (line[0] == '\0') return;
     const char* args;
     if (equals(line, "help"))         cmd_help();
     else if (equals(line, "clear"))   console.clear();
     else if (equals(line, "info"))    sysinfo::print();
-    else if (equals(line, "modes"))   sysinfo::print_video_modes();
     else if (equals(line, "pci")) {
         const unsigned n = pci::print_all_devices(); // спершу список, потім підсумок
         console.print("Total: ").dec(n).print(" devices\n");
@@ -727,13 +642,9 @@ void execute(const char* line) {
     else if (equals(line, "time"))    cmd_time();
     else if (equals(line, "uptime"))  cmd_uptime();
     else if ((args = match(line, "echo"))) cmd_echo(args);
-    else if (equals(line, "gpu"))     gm45::print_report();
-    else if (equals(line, "native"))  cmd_native();
-    else if (equals(line, "mouse"))   console.print("Mouse IRQs: ").dec(mouse::irq_count()).print(", packets: ").dec(mouse::packet_count()).print('\n');
     else if ((args = match(line, "ls")))  cmd_ls(args);
     else if ((args = match(line, "cd")))  cmd_cd(args);
     else if ((args = match(line, "cat"))) cmd_cat(args);
-    else if ((args = match(line, "crc"))) cmd_crc(args);
     else if ((args = match(line, "mkdir"))) cmd_mkdir(args);
     else if ((args = match(line, "touch"))) cmd_touch(args);
     else if ((args = match(line, "rm")))  cmd_rm(args);
@@ -744,16 +655,14 @@ void execute(const char* line) {
     else if (equals(line, "pwd"))     console.print(g_cwd).print('\n');
     else if (equals(line, "disks"))   storage::print_disks();
     else if (equals(line, "ps"))      cmd_ps();
-    else if (equals(line, "demo"))    apps::open_thread_demo();
     else if ((args = match(line, "kill"))) cmd_kill(args);
     else if (equals(line, "sysmon"))  gui::desktop.toggle(apps::sysmon());
     else if (equals(line, "mem"))     cmd_mem();
-    else if (equals(line, "memtest")) cmd_memtest();
-    else if (equals(line, "pagefault")) cmd_pagefault();
-    else if (equals(line, "crash"))   cmd_crash();
     else if (equals(line, "reboot"))  cmd_reboot();
     else if (equals(line, "poweroff")) { console.print("Powering off...\n"); console.flush(); timer::sleep_ms(300); acpi::poweroff(); }
     else if (equals(line, "battery")) cmd_battery();
+    else if ((args = match(line, "cpu"))) cmd_cpu(args);
+    else if ((args = match(line, "brightness"))) cmd_brightness(args);
     else if (run_program(line)) {}
     else {
         console.set_color({255, 120, 120});
@@ -789,9 +698,9 @@ void history_step(bool older) {
 
 // ---- Автодоповнення (Tab) -------------------------------------------------------
 constexpr const char* kCommands[] = {
-    "help", "clear", "info", "modes", "gpu", "native", "sysmon", "mouse", "mem", "memtest",
-    "crash", "pagefault", "ls", "cd", "cat", "pwd", "disks", "crc", "ps", "demo", "kill",
-    "time", "uptime", "echo", "reboot", "pci", "poweroff", "battery", "mkdir", "touch", "rm", "cp", "df", "format", "install",
+    "help", "clear", "info", "sysmon", "mem", "ls", "cd", "cat", "pwd", "disks", "ps", "kill",
+    "time", "uptime", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness",
+    "mkdir", "touch", "rm", "cp", "df", "format", "install",
 };
 
 constexpr int kMaxMatches = 64;

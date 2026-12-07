@@ -10,5 +10,4 @@ Try:
   cat roadmap.txt   print a file
   disks             see your SATA disks and partitions
   ls /              see all mounted file systems
-  ls /initrd/bin    programs you can run: hello, guess, primes,
-                    notes, sysinfo, segfault
+  ls /initrd/bin    programs you can run: paint, notes, sysinfo

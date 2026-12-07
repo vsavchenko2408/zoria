@@ -7,6 +7,8 @@
 #include <uacpi/opregion.h>
 #include <uacpi/resources.h>
 #include "io.hpp"
+#include "cpufreq.hpp"
+#include "power.hpp"
 #include "timer.hpp"
 #include "scheduler.hpp"
 #include "console.hpp"
@@ -177,7 +179,7 @@ uint64_t pkg_int(uacpi_object_array& a, uacpi_size i) {
 // Прочитати стан батареї: _BST (поточний стан) + _BIF або _BIX (ємність).
 // Ємність (_BIX/_BIF) майже не змінюється, а на Lenovo її читання дуже повільне (багато звертань до EC),
 // тож читаємо її рідко: на старті, раз на 2 хвилини і коли батарею вставили/вийняли.
-uint64_t g_cap_unit = 0, g_cap_full = 0;
+uint64_t g_cap_unit = 0, g_cap_full = 0, g_cap_design = 0;
 uint64_t g_cap_tick = 0;
 bool g_cap_valid = false;
 
@@ -188,6 +190,7 @@ bool read_capacity(uacpi_namespace_node* node, uint64_t& unit, uint64_t& full) {
     ++g_stats.capacity_reads;
     if (uacpi_eval_simple_package(node, "_BIX", &obj) == UACPI_STATUS_OK && uacpi_object_get_package(obj, &a) == UACPI_STATUS_OK) {
         unit = pkg_int(a, 1); full = pkg_int(a, 3);           // у _BIX на початку ще поле "revision"
+        g_cap_design = pkg_int(a, 2);
         if (!full || full == 0xFFFFFFFF) full = pkg_int(a, 2);
     } else {
         if (obj) { uacpi_object_unref(obj); obj = nullptr; }
@@ -196,6 +199,7 @@ bool read_capacity(uacpi_namespace_node* node, uint64_t& unit, uint64_t& full) {
             return false;
         }
         unit = pkg_int(a, 0); full = pkg_int(a, 2);           // last full charge capacity
+        g_cap_design = pkg_int(a, 1);
         if (!full || full == 0xFFFFFFFF) full = pkg_int(a, 1); // design capacity
     }
     uacpi_object_unref(obj);
@@ -232,6 +236,7 @@ bool read_battery(uacpi_namespace_node* node, Battery& b) {
     b.critical = state & 4;
     b.units_mw = unit == 0;
     b.full = uint32_t(full);
+    b.design = (g_cap_design && g_cap_design != 0xFFFFFFFF) ? uint32_t(g_cap_design) : 0;
     b.remaining = remaining == 0xFFFFFFFF ? 0 : uint32_t(remaining);
     b.rate = rate == 0xFFFFFFFF ? 0 : uint32_t(rate);
     b.percent = full && full != 0xFFFFFFFF ? unsigned(b.remaining * 100ull / full) : 0;
@@ -247,7 +252,7 @@ void refresh() {
     bool ok = false;
     for (int i = 0; i < g_battery_count && !ok; ++i) ok = read_battery(g_batteries[i], b);
 #ifdef ZORIA_FAKE_BATTERY   // лише для перевірки інтерфейсу в QEMU, де батареї немає
-    if (!ok) { b = {true, false, true, false, false, 73, 31000, 42000, 9500, true, 195}; ok = true; }
+    if (!ok) { b = {true, false, true, false, false, 73, 31000, 42000, 9500, 60000, true, 195}; ok = true; }
 #endif
     uacpi_u64 psr = 0;
     if (g_ac && uacpi_eval_simple_integer(g_ac, "_PSR", &psr) == UACPI_STATUS_OK) b.on_ac = psr != 0;
@@ -285,6 +290,8 @@ void acpi_thread(void*) {
         return UACPI_ITERATION_DECISION_CONTINUE;
     }, nullptr);
 
+    cpufreq::init();   // таблиця частот процесора (_PDC + _PSS)
+
     g_status = "ready";
     g_ready = true;
     uint64_t last_refresh = 0;
@@ -302,6 +309,8 @@ void acpi_thread(void*) {
             last_refresh = now;
             refresh();
         }
+        if (tick % 10 == 0) cpufreq::tick(unsigned(100 - sched::idle_percent()));   // раз на секунду
+        power::poll(g_info_valid && !g_info.on_ac);
         if (g_power_button) {
             console.print("\nPower button pressed - shutting down...\n");
             console.flush();

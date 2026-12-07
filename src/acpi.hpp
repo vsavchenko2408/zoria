@@ -10,7 +10,7 @@ struct Battery {
     bool charging, discharging, critical;
     bool on_ac;                  // адаптер у розетці
     unsigned percent;
-    uint32_t remaining, full, rate; // у мВт·год / мВт або мА·год / мА (див. units_mw)
+    uint32_t remaining, full, rate, design; // у мВт·год / мВт або мА·год / мА (див. units_mw)
     bool units_mw;
     unsigned minutes_left;       // 0 — невідомо
 };

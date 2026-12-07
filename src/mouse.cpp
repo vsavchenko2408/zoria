@@ -1,5 +1,6 @@
 #include "mouse.hpp"
 #include "io.hpp"
+#include "power.hpp"
 
 namespace mouse {
 
@@ -60,6 +61,7 @@ void on_irq() {
     const uint8_t status = io::inb(STATUS);
     if (!(status & 0x01)) return;
     const uint8_t b = io::inb(DATA);
+    power::note_input();
 
     // Синхронізація: у першому байті пакета біт 3 завжди 1.
     if (g_index == 0 && !(b & 0x08)) return;
