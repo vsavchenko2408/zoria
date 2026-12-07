@@ -1,4 +1,4 @@
-# Zoria OS v0.10
+# Zoria OS v0.11
 
 Власна операційна система з нуля на C++ (не Linux, не Unix).
 
@@ -36,6 +36,8 @@
   мініатюрна libc (user/), програми на C у /initrd/bin, Ctrl+C
 - v0.10: ACPI через uACPI — заряд батареї (панель, System monitor, команда battery),
   poweroff, кнопка живлення вимикає систему, reboot через ACPI
+- v0.11: встановлення на диск (`install hd0`): FAT32 на розділі ZORIA BOOT, Limine у MBR;
+  оновлення з флешки ZORIAUPD без dd, резервна попередня версія в меню
 
 ## Програми для Zoria
 - `abi/syscalls.h` — номери системних викликів (спільні для ядра і libc)
@@ -56,6 +58,16 @@ make run      # запуск у QEMU
    УВАГА: усе на флешці буде стерто. Перевір назву двічі.
 2. `sudo dd if=zoria.iso of=/dev/sdX bs=4M status=progress conv=fsync`
 3. На SL500 завантажся з флешки так само, як з Debian.
+4. Один раз: `install hd0`, YES. Далі Зоря стартує з SSD без флешки.
+
+## Оновлення без dd
+1. Флешка з одним розділом FAT32 і міткою ZORIAUPD (робиться один раз,
+   потрібні `sudo apt install parted dosfstools`):
+   `sudo parted -s /dev/sdX mklabel msdos mkpart primary fat32 1MiB 100%`
+   `sudo mkfs.vfat -F 32 -n ZORIAUPD /dev/sdX1`
+2. Для кожної версії скопіюй на неї `build/kernel` і `build/initrd.tar`.
+3. На SL500 у меню Limine вибери "Zoria OS - update from USB stick".
+   Зоря запише себе на SSD, стара версія лишиться як "previous version".
 
 ## Структура
 - `src/kernel.cpp` — точка входу `kmain()`, запити до Limine
@@ -68,6 +80,8 @@ make run      # запуск у QEMU
 - `src/scheduler.*`, `src/switch.asm` — планувальник і перемикання контексту
 - `src/vfs.*`, `src/tarfs.*`, `src/fatfs.*` — файлові системи
 - `src/ahci.*`, `src/storage.*` — диски SATA і розділи
+- `src/installer.*` — install/update: FAT32 і завантажувач Limine на диску
+- `vendor/limine-bios-hdd.h` — стадії 1–2 Limine (BSD-2-Clause)
 - `initrd/` — файли, що потрапляють в initrd
 - `src/ext2fs.*` — ext2 (форматування, читання, запис)
 - `src/process.*`, `src/syscall.*`, `src/user_entry.asm` — програми і системні виклики

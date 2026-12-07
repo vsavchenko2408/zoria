@@ -28,6 +28,8 @@
 #include "tarfs.hpp"
 #include "vfs.hpp"
 #include "storage.hpp"
+#include "installer.hpp"
+#include "version.hpp"
 #include "acpi.hpp"
 
 // ---- Запити до завантажувача ------------------------------------------------
@@ -57,6 +59,10 @@ __attribute__((used, section(".limine_requests")))
 volatile limine_module_request module_request = {
     .id = LIMINE_MODULE_REQUEST, .revision = 0, .response = nullptr,
     .internal_module_count = 0, .internal_modules = nullptr};
+
+__attribute__((used, section(".limine_requests")))
+volatile limine_kernel_file_request kernel_file_request = {
+    .id = LIMINE_KERNEL_FILE_REQUEST, .revision = 0, .response = nullptr}; // сам файл ядра: для install
 
 __attribute__((used, section(".limine_requests")))
 volatile limine_rsdp_request rsdp_request = {
@@ -157,13 +163,17 @@ extern "C" [[noreturn]] void kmain() {
         auto* tar = new TarFs(static_cast<const uint8_t*>(f->address), f->size);
         vfs::mount("initrd", tar);
         initrd_files = tar->file_count();
+        if (kernel_file_request.response) {
+            limine_file* k = kernel_file_request.response->kernel_file;
+            installer::set_boot_files(k->address, k->size, f->address, f->size, k->cmdline);
+        }
     }
     storage::init();
 
     // Віконна система: з цього моменту консоль живе у вікні "Terminal".
     apps::start_desktop(&screen);
     console.set_color({120, 220, 255});
-    console.print("Zoria OS v0.10.2 - welcome!\n");
+    console.print("Zoria OS v" ZORIA_VERSION " - welcome!\n");
     console.set_color({220, 220, 220});
     console.print("Boot: memory, interrupts, keyboard, scheduler OK\n");
     console.print("Mouse: ").print(have_mouse ? "OK - drag windows by the title bar\n" : "not found\n");

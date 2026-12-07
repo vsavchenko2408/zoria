@@ -20,6 +20,8 @@
 #include "storage.hpp"
 #include "process.hpp"
 #include "acpi.hpp"
+#include "installer.hpp"
+#include "version.hpp"
 
 namespace shell {
 
@@ -35,7 +37,8 @@ int g_hist_count = 0;   // скільки збережено (до kHistory)
 int g_hist_pos = 0;     // 0 = нова команда, 1 = остання, 2 = передостання...
 char g_draft[kMaxLine + 1]; // що було набрано до гортання історії
 char g_cwd[vfs::kMaxPath] = "/initrd"; // поточна тека
-int g_confirm_disk = -1;                // чекаємо "YES" для форматування цього диска
+int g_confirm_disk = -1;
+bool g_confirm_install = false;       // питання YES стосується install, а не format                // чекаємо "YES" для форматування цього диска
 
 const Color kPromptColor{255, 170, 60};
 const Color kText{220, 220, 220};
@@ -81,6 +84,7 @@ void cmd_help() {
            .print("  mkdir D  touch F  rm P  cp SRC DST  df\n")
            .print("  echo TEXT > FILE (or >> to append)\n")
            .print("  format hd0   ERASE a disk: new GPT + ext2\n")
+           .print("  install hd0  install this Zoria on the disk (boots without USB)\n")
            .print("Programs: type a name from /initrd/bin (hello, guess...).\n")
            .print("Ctrl+C stops a running program.\n")
            .print("  ps        list threads and their CPU usage\n")
@@ -527,6 +531,49 @@ void finish_format(const char* answer) {
     if (!vfs::stat(g_cwd, e)) { const char* home = "/initrd"; for (int i = 0; i < 8; ++i) g_cwd[i] = home[i]; }
 }
 
+// ---- Встановлення на диск ------------------------------------------------------------
+void install_log(const char* text) { console.print(text); }
+
+int parse_disk(const char* arg, const char* usage) {
+    if (arg[0] != 'h' || arg[1] != 'd' || arg[2] < '0' || arg[2] > '9' || arg[3]) {
+        console.print(usage);
+        return -1;
+    }
+    const int index = arg[2] - '0';
+    if (index >= storage::disk_count()) { console.print("No such disk: ").print(arg).print('\n'); return -1; }
+    return index;
+}
+
+void cmd_install(const char* arg) {
+    const int index = parse_disk(arg, "Usage: install hd0   (see 'disks')\n");
+    if (index < 0) return;
+    console.print("Install Zoria v" ZORIA_VERSION " to hd").dec(index).print(": ").print(storage::disk_model(index)).print('\n')
+           .print("Only the 512 MB 'ZORIA BOOT' partition and the boot code are rewritten.\n")
+           .print("Your files on hd").dec(index).print("p2 stay. Type YES (capitals) to continue: ");
+    g_confirm_disk = index;
+    g_confirm_install = true;
+}
+
+void run_install(int index) {
+    const uint64_t start = timer::ticks();
+    const bool ok = installer::install(index, install_log);
+    if (!ok) return;
+    console.set_color({90, 220, 120});
+    console.print("Zoria v" ZORIA_VERSION " is on hd").dec(index).print(" (").dec((timer::ticks() - start) / timer::kHz)
+           .print(" s). Remove the USB stick and type 'reboot'.\n");
+    console.set_color(kText);
+    vfs::Entry e;
+    if (!vfs::stat(g_cwd, e)) { const char* home = "/initrd"; for (int i = 0; i < 8; ++i) g_cwd[i] = home[i]; }
+}
+
+void finish_install(const char* answer) {
+    const int index = g_confirm_disk;
+    g_confirm_disk = -1;
+    g_confirm_install = false;
+    if (!equals(answer, "YES")) { console.print("Cancelled, nothing was changed.\n"); return; }
+    run_install(index);
+}
+
 // ---- Запуск програм ------------------------------------------------------------
 // Шукаємо: шлях як є (якщо є '/'), потім поточна тека, потім /initrd/bin.
 bool find_program(const char* name, char out[vfs::kMaxPath]) {
@@ -634,6 +681,7 @@ void execute(const char* line) {
     else if ((args = match(line, "cp")))  cmd_cp(args);
     else if (equals(line, "df"))      cmd_df();
     else if ((args = match(line, "format"))) cmd_format(args);
+    else if ((args = match(line, "install"))) cmd_install(args);
     else if (equals(line, "pwd"))     console.print(g_cwd).print('\n');
     else if (equals(line, "disks"))   storage::print_disks();
     else if (equals(line, "ps"))      cmd_ps();
@@ -684,7 +732,7 @@ void history_step(bool older) {
 constexpr const char* kCommands[] = {
     "help", "clear", "info", "modes", "gpu", "native", "sysmon", "mouse", "mem", "memtest",
     "crash", "pagefault", "ls", "cd", "cat", "pwd", "disks", "crc", "ps", "demo", "kill",
-    "time", "uptime", "echo", "reboot", "pci", "poweroff", "battery", "mkdir", "touch", "rm", "cp", "df", "format",
+    "time", "uptime", "echo", "reboot", "pci", "poweroff", "battery", "mkdir", "touch", "rm", "cp", "df", "format", "install",
 };
 
 constexpr int kMaxMatches = 64;
@@ -827,7 +875,8 @@ void on_key(int key) {
         while (g_len && g_line[g_len - 1] == ' ') --g_len;   // пробіли в кінці не враховуємо
         g_line[g_len] = '\0';
         if (g_confirm_disk >= 0) {                          // відповідь на "Type YES"
-            finish_format(g_line);
+            if (g_confirm_install) finish_install(g_line);
+            else finish_format(g_line);
             g_len = 0;
             prompt();
             return;
@@ -853,6 +902,18 @@ void on_key(int key) {
 namespace {
 
 void shell_thread(void*) {
+    // Пункт меню "update from USB stick": ставимо цю версію на SSD без питань.
+    static bool update_done = false;
+    if (!update_done && installer::update_requested()) {
+        update_done = true;
+        console.show_cursor(false);
+        console.set_color(kAccent);
+        console.print("\nUpdate mode: installing Zoria v" ZORIA_VERSION " from the USB stick to hd0...\n");
+        console.set_color(kText);
+        if (storage::disk_count() > 0) run_install(0);
+        else console.print("No SATA disk found.\n");
+        prompt();
+    }
     for (;;) {
         int key;
         while ((key = keyboard::get_char()) >= 0) on_key(key);

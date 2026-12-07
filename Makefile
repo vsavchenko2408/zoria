@@ -57,6 +57,8 @@ build/initrd.tar: $(shell find initrd -type f 2>/dev/null) $(USER_APPS)
 	mkdir -p build/initrd_root/bin
 	cp -r initrd/. build/initrd_root/
 	cp $(USER_APPS) build/initrd_root/bin/
+	mkdir -p build/initrd_root/boot
+	cp $(LIMINE)/limine-bios.sys build/initrd_root/boot/
 	tar --format=ustar --owner=0 --group=0 -cf $@ -C build/initrd_root .
 
 zoria.iso: build/kernel build/initrd.tar limine.conf $(LIMINE)/limine
