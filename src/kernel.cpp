@@ -28,6 +28,7 @@
 #include "tarfs.hpp"
 #include "vfs.hpp"
 #include "storage.hpp"
+#include "acpi.hpp"
 
 // ---- Запити до завантажувача ------------------------------------------------
 // Limine знаходить ці структури у бінарнику ядра і заповнює поле response.
@@ -57,6 +58,10 @@ volatile limine_module_request module_request = {
     .id = LIMINE_MODULE_REQUEST, .revision = 0, .response = nullptr,
     .internal_module_count = 0, .internal_modules = nullptr};
 
+__attribute__((used, section(".limine_requests")))
+volatile limine_rsdp_request rsdp_request = {
+    .id = LIMINE_RSDP_REQUEST, .revision = 0, .response = nullptr};
+
 __attribute__((used, section(".limine_requests_start")))
 volatile LIMINE_REQUESTS_START_MARKER;
 
@@ -83,6 +88,8 @@ void run_global_constructors() {
 }
 
 } // namespace
+
+volatile uint64_t g_acpi_rsdp_phys = 0;   // читає acpi_glue.cpp
 
 // ---- Точка входу ----------------------------------------------------------------
 extern "C" [[noreturn]] void kmain() {
@@ -156,7 +163,7 @@ extern "C" [[noreturn]] void kmain() {
     // Віконна система: з цього моменту консоль живе у вікні "Terminal".
     apps::start_desktop(&screen);
     console.set_color({120, 220, 255});
-    console.print("Zoria OS v0.9.1 - welcome!\n");
+    console.print("Zoria OS v0.10 - welcome!\n");
     console.set_color({220, 220, 220});
     console.print("Boot: memory, interrupts, keyboard, scheduler OK\n");
     console.print("Mouse: ").print(have_mouse ? "OK - drag windows by the title bar\n" : "not found\n");
@@ -166,6 +173,13 @@ extern "C" [[noreturn]] void kmain() {
     // Багатозадачність: цей код стає потоком "kernel" (робочий стіл),
     // оболонка отримує власний потік.
     sched::init();
+    if (rsdp_request.response && rsdp_request.response->address) {
+        // Залежно від версії протоколу Limine адреса може бути фізичною або в HHDM.
+        uint64_t a = reinterpret_cast<uint64_t>(rsdp_request.response->address);
+        if (a >= pmm::hhdm_offset()) a -= pmm::hhdm_offset();
+        g_acpi_rsdp_phys = a;
+    }
+    acpi::start();   // ACPI (батарея, кнопка живлення) — у фоновому потоці
     shell::start();
     shell::spawn_thread();
     gui::desktop.update();

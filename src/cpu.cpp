@@ -124,7 +124,7 @@ extern "C" void interrupt_dispatch(InterruptFrame* frame) {
     switch (irq) {
         case 1: keyboard::on_irq(); break;
         case 12: mouse::on_irq(); break;
-        default: break;
+        default: pic::call(irq); break;   // наприклад, SCI від ACPI
     }
     pic::end_of_interrupt(irq);
 }

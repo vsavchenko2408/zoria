@@ -10,9 +10,13 @@ done  v0.6  preemptive multitasking
 done  v0.7  files: initrd, AHCI SATA, MBR/GPT, FAT32 (read-only)
 done  v0.8  disk writing, GPT partitioning, own ext2 (read/write)
 done  v0.9  user mode, ELF loader, system calls, mini libc, C programs
+done  v0.10 ACPI (uACPI): battery, power off, power button
 
-next  ACPI (uACPI): battery, power off
-next  FPU/SSE state, Cyrillic font
+next  v0.11 Ukrainian: Cyrillic font, Ukrainian commands and messages
+next  v0.12 object shell: commands pass tables, not text
+next  v0.13 sandbox: programs see only what they are given
+next  graphics first: window API for programs, file manager
+next  FPU/SSE state
 next  Zoria libc -> port C/C++ programs
 next  network: Realtek 8168 Ethernet, TCP/IP, TLS
 next  Wi-Fi (Intel 5100), browser, C++ compiler

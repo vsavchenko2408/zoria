@@ -12,4 +12,10 @@ void unmask(uint8_t irq);
 void end_of_interrupt(uint8_t irq);
 bool is_spurious(uint8_t irq);    // "фантомні" IRQ7/IRQ15
 
+// Додаткові обробники IRQ (наприклад, SCI від ACPI). Повертає false, якщо зайнято.
+using Handler = bool (*)(void* ctx);
+bool install(uint8_t irq, Handler fn, void* ctx);
+void uninstall(uint8_t irq);
+bool call(uint8_t irq);           // викликати встановлений обробник
+
 } // namespace pic

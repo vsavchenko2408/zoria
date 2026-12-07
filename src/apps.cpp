@@ -6,6 +6,7 @@
 #include "heap.hpp"
 #include "scheduler.hpp"
 #include "lock.hpp"
+#include "acpi.hpp"
 
 namespace apps {
 
@@ -48,7 +49,7 @@ bool TerminalWindow::take_dirty(gui::Rect& r) {
 }
 
 // ---- Системний монітор ------------------------------------------------------------
-SysMonWindow::SysMonWindow(int64_t x, int64_t y) : Window("System monitor", x, y, 300, 206, true) {
+SysMonWindow::SysMonWindow(int64_t x, int64_t y) : Window("System monitor", x, y, 300, 236, true) {
     on_second();
 }
 
@@ -85,6 +86,16 @@ void SysMonWindow::on_second() {
     Text cpu;
     cpu << "CPU " << 100 - sched::idle_percent() << "%  Thr " << uint64_t(sched::count());
     c.draw_text(16, 166, cpu.c_str(), {255, 190, 80}, 2);
+
+    acpi::Battery b;
+    Text bat;
+    if (acpi::battery(b)) {
+        bat << "Bat " << uint64_t(b.percent) << "% " << (b.charging ? "charging" : b.on_ac ? "AC" : "");
+        if (b.minutes_left) bat << uint64_t(b.minutes_left / 60) << "h" << uint64_t(b.minutes_left % 60) << "m";
+    } else {
+        bat << (acpi::ready() ? "No battery" : "ACPI...");
+    }
+    c.draw_text(16, 196, bat.c_str(), {150, 230, 160}, 2);
 
     mark_dirty({0, 0, int64_t(c.width()), int64_t(c.height())});
 }
@@ -161,7 +172,7 @@ void open_thread_demo() {
 
 // ---- Запуск робочого столу ---------------------------------------------------------
 void start_desktop(Framebuffer* screen) {
-    gui::desktop.init(screen, "ZORIA OS  v0.9.1");
+    gui::desktop.init(screen, "ZORIA OS  v0.10");
     const int64_t sw = int64_t(screen->width()), sh = int64_t(screen->height());
 
     // Термінал ліворуч (57 колонок по 16 пікселів), монітор праворуч угорі.

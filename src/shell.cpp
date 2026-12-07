@@ -19,6 +19,7 @@
 #include "vfs.hpp"
 #include "storage.hpp"
 #include "process.hpp"
+#include "acpi.hpp"
 
 namespace shell {
 
@@ -94,6 +95,8 @@ void cmd_help() {
            .print("  crash     test: divide by zero -> kernel panic\n")
            .print("  pagefault test: read an unmapped address\n")
            .print("  reboot    restart the computer\n")
+           .print("  poweroff  turn the computer off (ACPI)\n")
+           .print("  battery   battery charge and AC adapter\n")
            .print("Up/Down: command history.  Tab: complete commands and file names.\n");
 }
 
@@ -119,6 +122,7 @@ void cmd_uptime() {
 [[noreturn]] void cmd_reboot() {
     console.print("Rebooting...\n");
     timer::sleep_ms(300);
+    acpi::reboot();                       // спершу правильний спосіб через ACPI
     // Попросити контролер клавіатури "смикнути" лінію RESET процесора.
     for (int i = 0; i < 1000 && (io::inb(0x64) & 0x02); ++i) {}
     io::outb(0x64, 0xFE);
@@ -579,6 +583,26 @@ bool run_program(const char* line) {
     return true;
 }
 
+void cmd_battery() {
+    if (!acpi::ready()) { console.print("ACPI: ").print(acpi::status()).print('\n'); return; }
+    acpi::Battery b;
+    if (!acpi::battery(b)) {
+        console.print("No battery found");
+        if (b.on_ac) console.print(" (running on AC power)");
+        console.print(".\n");
+        return;
+    }
+    console.print("Battery: ").dec(b.percent).print("%  ")
+           .print(b.charging ? "charging" : b.discharging ? "discharging" : "full / idle")
+           .print(b.on_ac ? ", AC adapter connected\n" : ", on battery\n");
+    const char* u = b.units_mw ? "mWh" : "mAh";
+    console.print("  remaining ").dec(b.remaining).print(' ').print(u).print(" of ").dec(b.full).print(' ').print(u);
+    if (b.rate) console.print(", rate ").dec(b.rate).print(b.units_mw ? " mW" : " mA");
+    console.print('\n');
+    if (b.minutes_left) console.print("  about ").dec(b.minutes_left / 60).print("h ").dec(b.minutes_left % 60, 2).print("m left\n");
+    if (b.critical) console.print("  CRITICAL: plug in the charger!\n");
+}
+
 void execute(const char* line) {
     if (line[0] == '\0') return;
     const char* args;
@@ -617,6 +641,8 @@ void execute(const char* line) {
     else if (equals(line, "pagefault")) cmd_pagefault();
     else if (equals(line, "crash"))   cmd_crash();
     else if (equals(line, "reboot"))  cmd_reboot();
+    else if (equals(line, "poweroff")) { console.print("Powering off...\n"); console.flush(); timer::sleep_ms(300); acpi::poweroff(); }
+    else if (equals(line, "battery")) cmd_battery();
     else if (run_program(line)) {}
     else {
         console.set_color({255, 120, 120});
@@ -654,7 +680,7 @@ void history_step(bool older) {
 constexpr const char* kCommands[] = {
     "help", "clear", "info", "modes", "gpu", "native", "sysmon", "mouse", "mem", "memtest",
     "crash", "pagefault", "ls", "cd", "cat", "pwd", "disks", "crc", "ps", "demo", "kill",
-    "time", "uptime", "echo", "reboot", "pci", "mkdir", "touch", "rm", "cp", "df", "format",
+    "time", "uptime", "echo", "reboot", "pci", "poweroff", "battery", "mkdir", "touch", "rm", "cp", "df", "format",
 };
 
 constexpr int kMaxMatches = 64;

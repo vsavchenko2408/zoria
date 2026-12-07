@@ -1,6 +1,7 @@
 #include "lock.hpp"
 #include "gui.hpp"
 #include "rtc.hpp"
+#include "acpi.hpp"
 
 namespace gui {
 
@@ -121,6 +122,19 @@ void Desktop::draw_background() {
     wallpaper_.gradient_rect(0, 0, w, kTopBarH, {255, 160, 60}, {200, 70, 40});
 }
 
+// Значок батареї: контур, "носик" і заливка за рівнем заряду.
+void draw_battery_icon(Framebuffer& fb, int64_t x, int64_t y, unsigned percent, bool charging) {
+    const Color frame{255, 255, 255};
+    fb.fill_rect(x, y, 34, 2, frame);
+    fb.fill_rect(x, y + 14, 34, 2, frame);
+    fb.fill_rect(x, y, 2, 16, frame);
+    fb.fill_rect(x + 32, y, 2, 16, frame);
+    fb.fill_rect(x + 34, y + 5, 3, 6, frame);
+    const Color fill = charging ? Color{120, 220, 255} : percent > 50 ? Color{90, 230, 120}
+                     : percent > 20 ? Color{255, 210, 80} : Color{255, 70, 60};
+    fb.fill_rect(x + 4, y + 4, 26 * (percent > 100 ? 100 : percent) / 100, 8, fill);
+}
+
 void Desktop::draw_clock() {
     const auto t = rtc::local_now();
     char text[9] = "00:00:00";
@@ -131,6 +145,24 @@ void Desktop::draw_clock() {
     wallpaper_.gradient_rect(x - 4, 0, 8 * 2 * 8 + 8, kTopBarH, {255, 160, 60}, {200, 70, 40});
     wallpaper_.draw_text(x, 8, text, {255, 255, 255}, 2);
     invalidate({x - 4, 0, 8 * 2 * 8 + 8, kTopBarH});
+
+    // Батарея — ліворуч від годинника (якщо ACPI її знайшов).
+    const int64_t bx = x - 150;
+    wallpaper_.gradient_rect(bx, 0, 140, kTopBarH, {255, 160, 60}, {200, 70, 40});
+    acpi::Battery b;
+    if (acpi::battery(b)) {
+        char pct[6];
+        int n = 0;
+        if (b.percent >= 100) pct[n++] = '1';
+        if (b.percent >= 10) pct[n++] = char('0' + b.percent / 10 % 10);
+        pct[n++] = char('0' + b.percent % 10);
+        pct[n++] = '%';
+        if (b.charging) pct[n++] = '+';
+        pct[n] = '\0';
+        draw_battery_icon(wallpaper_, bx + 4, 8, b.percent, b.charging);
+        wallpaper_.draw_text(bx + 46, 8, pct, {255, 255, 255}, 2);
+    }
+    invalidate({bx, 0, 140, kTopBarH});
 }
 
 void Desktop::add(Window* w) {

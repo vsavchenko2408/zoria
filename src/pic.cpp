@@ -53,4 +53,25 @@ bool is_spurious(uint8_t irq) {
     return false;
 }
 
+namespace {
+Handler g_handlers[16] = {};
+void* g_ctx[16] = {};
+} // namespace
+
+bool install(uint8_t irq, Handler fn, void* ctx) {
+    if (irq >= 16 || g_handlers[irq]) return false;
+    g_ctx[irq] = ctx;
+    g_handlers[irq] = fn;
+    unmask(irq);
+    return true;
+}
+
+void uninstall(uint8_t irq) {
+    if (irq < 16) g_handlers[irq] = nullptr;
+}
+
+bool call(uint8_t irq) {
+    return irq < 16 && g_handlers[irq] && g_handlers[irq](g_ctx[irq]);
+}
+
 } // namespace pic

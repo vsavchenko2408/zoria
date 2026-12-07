@@ -12,7 +12,7 @@ CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra \
             -fno-stack-protector -fno-stack-check -fno-PIC -fno-pie \
             -m64 -march=x86-64 -mno-80387 -mno-mmx -mno-sse -mno-sse2 \
             -mno-red-zone -mcmodel=kernel -nostdlib -nostdinc++ \
-            -Ivendor -Isrc
+            -Ivendor -Isrc -Ivendor/uacpi/include
 
 LDFLAGS  := -nostdlib -static -z max-page-size=0x1000 -z noexecstack -T linker.ld
 
@@ -21,7 +21,17 @@ include user/Makefile.inc
 
 SRCS := $(wildcard src/*.cpp)
 ASMS := $(wildcard src/*.asm)
-OBJS := $(SRCS:src/%.cpp=build/%.o) $(ASMS:src/%.asm=build/%.asm.o)
+# uACPI (MIT) — бібліотека ACPI на C, вбудовується в ядро.
+UACPI_SRCS := $(wildcard vendor/uacpi/source/*.c)
+OBJS := $(SRCS:src/%.cpp=build/%.o) $(ASMS:src/%.asm=build/%.asm.o) $(UACPI_SRCS:vendor/uacpi/source/%.c=build/uacpi/%.o)
+
+KCFLAGS := -std=gnu11 -O2 -ffreestanding -fno-stack-protector -fno-stack-check -fno-pic -fno-pie \
+           -m64 -march=x86-64 -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=kernel \
+           -nostdlib -Ivendor/uacpi/include
+
+build/uacpi/%.o: vendor/uacpi/source/%.c
+	@mkdir -p build/uacpi
+	gcc $(KCFLAGS) -c $< -o $@
 
 all: zoria.iso
 
