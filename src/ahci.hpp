@@ -6,6 +6,13 @@
 
 namespace ahci {
 
+// Що драйвер побачив на кожному порту — для діагностики на справжньому залізі.
+struct PortReport {
+    int port;
+    uint32_t ssts, sig, tfd, is;
+    const char* status;
+};
+
 class Disk : public BlockDevice {
 public:
     bool read(uint64_t lba, uint32_t count, void* buf) override;
@@ -15,7 +22,7 @@ public:
 
 private:
     friend bool init();
-    bool setup(int port, volatile uint32_t* regs);
+    bool setup(int port, volatile uint32_t* regs, PortReport& rep);
     bool command(uint8_t ata_cmd, uint64_t lba, uint16_t count, uint32_t bytes);
 
     int port_ = -1;
@@ -31,5 +38,9 @@ private:
 bool init();                // знайти контролер і диски
 int disk_count();
 Disk* disk(int index);
+int report_count();
+const PortReport& report(int index);
+uint32_t controller_ports();
+uint32_t controller_cap();
 
 } // namespace ahci

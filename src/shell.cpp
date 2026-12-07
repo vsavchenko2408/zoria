@@ -26,7 +26,12 @@ namespace {
 constexpr unsigned kMaxLine = 120;
 char g_line[kMaxLine + 1];
 unsigned g_len = 0;
-char g_prev[kMaxLine + 1]; // попередня команда (стрілка вгору)
+// Історія команд: стрілка вгору — старіші, вниз — новіші.
+constexpr int kHistory = 32;
+char g_history[kHistory][kMaxLine + 1];
+int g_hist_count = 0;   // скільки збережено (до kHistory)
+int g_hist_pos = 0;     // 0 = нова команда, 1 = остання, 2 = передостання...
+char g_draft[kMaxLine + 1]; // що було набрано до гортання історії
 char g_cwd[vfs::kMaxPath] = "/initrd"; // поточна тека
 
 const Color kPromptColor{255, 170, 60};
@@ -82,7 +87,7 @@ void cmd_help() {
            .print("  crash     test: divide by zero -> kernel panic\n")
            .print("  pagefault test: read an unmapped address\n")
            .print("  reboot    restart the computer\n")
-           .print("Up arrow repeats the last command.\n");
+           .print("Up/Down: command history.  Tab: complete commands and file names.\n");
 }
 
 void print_datetime(const rtc::DateTime& t) {
@@ -389,6 +394,140 @@ void execute(const char* line) {
     }
 }
 
+const char* history_entry(int pos) { // pos >= 1
+    return g_history[(g_hist_count - pos) % kHistory];
+}
+
+void replace_line(const char* text);
+
+void remember(const char* line) {
+    if (!line[0]) return;
+    if (g_hist_count && equals(history_entry(1), line)) return; // не дублюємо однакові підряд
+    char* slot = g_history[g_hist_count % kHistory];
+    unsigned i = 0;
+    for (; line[i] && i < kMaxLine; ++i) slot[i] = line[i];
+    slot[i] = '\0';
+    ++g_hist_count;
+}
+
+void history_step(bool older) {
+    const int available = g_hist_count < kHistory ? g_hist_count : kHistory;
+    if (g_hist_pos == 0) { g_line[g_len] = '\0'; for (unsigned i = 0; i <= g_len; ++i) g_draft[i] = g_line[i]; }
+    int pos = g_hist_pos + (older ? 1 : -1);
+    if (pos < 0 || pos > available) return;
+    g_hist_pos = pos;
+    replace_line(pos == 0 ? g_draft : history_entry(pos));
+}
+
+// ---- Автодоповнення (Tab) -------------------------------------------------------
+constexpr const char* kCommands[] = {
+    "help", "clear", "info", "modes", "gpu", "native", "sysmon", "mouse", "mem", "memtest",
+    "crash", "pagefault", "ls", "cd", "cat", "pwd", "disks", "crc", "ps", "demo", "kill",
+    "time", "uptime", "echo", "reboot", "pci",
+};
+
+constexpr int kMaxMatches = 64;
+struct Match { char name[vfs::kMaxName]; bool is_dir; };
+Match g_matches[kMaxMatches];
+int g_match_count = 0;
+const char* g_match_prefix = "";
+
+char lower(char c) { return (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c; }
+
+bool has_prefix(const char* s, const char* prefix) {
+    for (; *prefix; ++prefix, ++s) if (lower(*s) != lower(*prefix)) return false;
+    return true;
+}
+
+void add_match(const char* name, bool is_dir) {
+    if (g_match_count >= kMaxMatches || !has_prefix(name, g_match_prefix)) return;
+    Match& m = g_matches[g_match_count++];
+    int i = 0;
+    for (; name[i] && i < vfs::kMaxName - 1; ++i) m.name[i] = name[i];
+    m.name[i] = '\0';
+    m.is_dir = is_dir;
+}
+
+void insert_text(const char* text) {
+    for (; *text && g_len < kMaxLine; ++text) {
+        g_line[g_len++] = *text;
+        console.print(*text);
+    }
+}
+
+void complete() {
+    console.show_cursor(false);
+    g_line[g_len] = '\0';
+
+    // Слово, яке доповнюємо: усе після останнього пробілу.
+    unsigned word = g_len;
+    while (word > 0 && g_line[word - 1] != ' ') --word;
+    const bool is_command = true && [&] { for (unsigned i = 0; i < word; ++i) if (g_line[i] != ' ') return false; return true; }();
+
+    g_match_count = 0;
+    const char* typed;            // частина, яку вже набрано в імені
+    if (is_command) {
+        typed = g_line + word;
+        g_match_prefix = typed;
+        for (const char* c : kCommands) add_match(c, false);
+    } else {
+        // Шлях: тека — до останнього '/', ім'я — після.
+        const char* token = g_line + word;
+        const char* slash = nullptr;
+        for (const char* p = token; *p; ++p) if (*p == '/') slash = p;
+        char dir_part[vfs::kMaxPath] = "";
+        if (slash) {
+            int n = 0;
+            for (const char* p = token; p <= slash && n < vfs::kMaxPath - 1; ++p) dir_part[n++] = *p;
+            dir_part[n] = '\0';
+            typed = slash + 1;
+        } else {
+            typed = token;
+        }
+        char dir[vfs::kMaxPath];
+        vfs::resolve(g_cwd, dir_part[0] ? dir_part : ".", dir);
+        g_match_prefix = typed;
+        vfs::list(dir, [](const vfs::Entry& e, void*) { add_match(e.name, e.is_dir); }, nullptr);
+    }
+
+    unsigned typed_len = 0;
+    while (typed[typed_len]) ++typed_len;
+
+    if (g_match_count == 1) {
+        insert_text(g_matches[0].name + typed_len);
+        insert_text(g_matches[0].is_dir ? "/" : " ");
+    } else if (g_match_count > 1) {
+        // Спільний початок усіх варіантів.
+        unsigned common = 0;
+        for (;; ++common) {
+            const char c = g_matches[0].name[common];
+            bool all = c != '\0';
+            for (int m = 1; m < g_match_count && all; ++m) if (lower(g_matches[m].name[common]) != lower(c)) all = false;
+            if (!all) break;
+        }
+        if (common > typed_len) {
+            char ext[vfs::kMaxName];
+            unsigned n = 0;
+            for (unsigned i = typed_len; i < common && n < vfs::kMaxName - 1; ++i) ext[n++] = g_matches[0].name[i];
+            ext[n] = '\0';
+            insert_text(ext);
+        } else {
+            // Нічого дописати — показуємо варіанти і повторюємо рядок.
+            console.print('\n');
+            for (int m = 0; m < g_match_count; ++m) {
+                console.set_color(g_matches[m].is_dir ? kAccent : kText);
+                console.print(g_matches[m].name).print(g_matches[m].is_dir ? "/  " : "  ");
+            }
+            console.set_color(kText);
+            console.print('\n');
+            prompt();
+            console.show_cursor(false);
+            for (unsigned i = 0; i < g_len; ++i) console.print(g_line[i]);
+        }
+    }
+    console.show_cursor(true);
+}
+
 void replace_line(const char* text) {
     console.show_cursor(false);
     while (g_len) { console.backspace(); --g_len; }
@@ -408,23 +547,25 @@ void start() {
 }
 
 void on_key(int key) {
-    if (key == keyboard::KeyUp) { replace_line(g_prev); return; }
-    if (key > 0xFF) return; // інші стрілки поки ігноруємо
+    if (key == keyboard::KeyUp || key == keyboard::KeyDown) { history_step(key == keyboard::KeyUp); return; }
+    if (key > 0xFF) return; // стрілки вліво/вправо поки ігноруємо
+    if (key == '\t') { complete(); return; }
 
     const char c = static_cast<char>(key);
     console.show_cursor(false);
 
     if (c == '\n') {
         console.print('\n');
+        while (g_len && g_line[g_len - 1] == ' ') --g_len;   // пробіли в кінці не враховуємо
         g_line[g_len] = '\0';
-        if (g_len) {
-            for (unsigned i = 0; i <= g_len; ++i) g_prev[i] = g_line[i];
-        }
+        remember(g_line);
+        g_hist_pos = 0;
         execute(g_line);
         g_len = 0;
         prompt();
         return;
     }
+    g_hist_pos = 0; // будь-яке редагування — це вже нова команда
     if (c == '\b') {
         if (g_len) { --g_len; console.backspace(); }
     } else if (c >= ' ' && c <= '~' && g_len < kMaxLine) {

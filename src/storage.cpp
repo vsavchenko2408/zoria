@@ -118,7 +118,15 @@ void init() {
 
 void print_disks() {
     if (!g_controller) { console.print("No AHCI SATA controller found.\n"); return; }
-    if (!ahci::disk_count()) { console.print("AHCI controller found, but no SATA disks.\n"); return; }
+    console.print("AHCI: CAP=").hex(ahci::controller_cap(), 8).print(" ports=").hex(ahci::controller_ports(), 8).print('\n');
+    for (int r = 0; r < ahci::report_count(); ++r) {
+        const auto& rep = ahci::report(r);
+        console.print("  port ").dec(rep.port).print(": ").print(rep.status)
+               .print("  SSTS=").hex(rep.ssts, 3).print(" SIG=").hex(rep.sig, 8).print(" TFD=").hex(rep.tfd, 2);
+        if (rep.is) console.print(" IS=").hex(rep.is, 8);
+        console.print('\n');
+    }
+    if (!ahci::disk_count()) { console.print("No usable SATA disks.\n"); return; }
     for (int i = 0; i < ahci::disk_count(); ++i) {
         ahci::Disk* d = ahci::disk(i);
         console.set_color({120, 220, 255});
