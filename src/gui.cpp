@@ -121,7 +121,7 @@ void Desktop::draw_background() {
 }
 
 void Desktop::draw_clock() {
-    const auto t = rtc::now();
+    const auto t = rtc::local_now();
     char text[9] = "00:00:00";
     two_digits(text, t.hour);
     two_digits(text + 3, t.minute);

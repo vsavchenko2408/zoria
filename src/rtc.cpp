@@ -45,4 +45,60 @@ DateTime now() {
     return b;
 }
 
+namespace {
+
+// Перетворення дати <-> кількість днів від 1970-01-01 (алгоритм Говарда Хіннанта).
+int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + int64_t(doe) - 719468;
+}
+
+void civil_from_days(int64_t z, int64_t& y, unsigned& m, unsigned& d) {
+    z += 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    y = int64_t(yoe) + era * 400;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp < 10 ? mp + 3 : mp - 9;
+    y += m <= 2;
+}
+
+// День останньої неділі місяця (1970-01-01 був четвергом).
+int64_t last_sunday(int64_t year, unsigned month) {
+    const unsigned next_m = month == 12 ? 1 : month + 1;
+    const int64_t next_y = month == 12 ? year + 1 : year;
+    const int64_t last_day = days_from_civil(next_y, next_m, 1) - 1;
+    const int64_t weekday = ((last_day % 7) + 7 + 4) % 7; // 0 = неділя
+    return last_day - weekday;
+}
+
+} // namespace
+
+DateTime local_now() {
+    const DateTime u = now();
+    int64_t minutes = (days_from_civil(u.year, u.month, u.day) * 24 + u.hour) * 60 + u.minute;
+
+    int offset = kStandardOffsetMin;
+    if (kEuDst) {
+        // Літній час ЄС: з останньої неділі березня 01:00 UTC до останньої неділі жовтня 01:00 UTC.
+        const int64_t start = (last_sunday(u.year, 3) * 24 + 1) * 60;
+        const int64_t end = (last_sunday(u.year, 10) * 24 + 1) * 60;
+        if (minutes >= start && minutes < end) offset += 60;
+    }
+    minutes += offset;
+
+    int64_t y; unsigned m, d;
+    civil_from_days(minutes / (24 * 60), y, m, d);
+    const int64_t in_day = minutes % (24 * 60);
+    return {static_cast<uint16_t>(y), static_cast<uint8_t>(m), static_cast<uint8_t>(d),
+            static_cast<uint8_t>(in_day / 60), static_cast<uint8_t>(in_day % 60), u.second};
+}
+
 } // namespace rtc

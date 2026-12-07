@@ -62,7 +62,7 @@ void cmd_help() {
            .print("  sysmon    show/hide the System monitor window\n")
            .print("  mouse     mouse driver statistics\n")
            .print("  pci       list PCI devices\n")
-           .print("  time      date and time from the RTC clock\n")
+           .print("  time      local date and time (Denmark) and UTC\n")
            .print("  uptime    time since boot\n")
            .print("  echo X    print X\n")
            .print("  mem       physical memory and heap usage\n")
@@ -73,10 +73,17 @@ void cmd_help() {
            .print("Up arrow repeats the last command.\n");
 }
 
-void cmd_time() {
-    const auto t = rtc::now();
+void print_datetime(const rtc::DateTime& t) {
     console.dec(t.year).print('-').dec(t.month, 2).print('-').dec(t.day, 2).print("  ")
-           .dec(t.hour, 2).print(':').dec(t.minute, 2).print(':').dec(t.second, 2).print('\n');
+           .dec(t.hour, 2).print(':').dec(t.minute, 2).print(':').dec(t.second, 2);
+}
+
+void cmd_time() {
+    console.print("Local: ");
+    print_datetime(rtc::local_now());
+    console.print("  (Denmark, CET/CEST)\nUTC:   ");
+    print_datetime(rtc::now());
+    console.print("  (hardware clock)\n");
 }
 
 void cmd_uptime() {

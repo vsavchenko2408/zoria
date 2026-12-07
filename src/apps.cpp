@@ -54,7 +54,7 @@ void SysMonWindow::on_second() {
     c.fill({22, 24, 38});
     const Color label{150, 160, 190}, value{255, 255, 255};
 
-    const auto t = rtc::now();
+    const auto t = rtc::local_now();
     Text time;
     time.two(t.hour) << ":"; time.two(t.minute) << ":"; time.two(t.second);
     c.draw_text(16, 14, time.c_str(), {255, 190, 80}, 3);
@@ -91,7 +91,7 @@ bool SysMonWindow::take_dirty(gui::Rect& r) {
 
 // ---- Запуск робочого столу ---------------------------------------------------------
 void start_desktop(Framebuffer* screen) {
-    gui::desktop.init(screen, "ZORIA OS  v0.5");
+    gui::desktop.init(screen, "ZORIA OS  v0.5.1");
     const int64_t sw = int64_t(screen->width()), sh = int64_t(screen->height());
 
     // Термінал ліворуч (57 колонок по 16 пікселів), монітор праворуч угорі.
