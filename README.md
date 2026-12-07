@@ -1,4 +1,4 @@
-# Zoria OS v0.7
+# Zoria OS v0.8
 
 Власна операційна система з нуля на C++ (не Linux, не Unix).
 Ціль — ThinkPad SL500 (Core 2 Duo P9600, 4 ГБ, Intel GMA X4500, BIOS).
@@ -21,6 +21,10 @@
   оболонка в окремому потоці, падіння потоку не валить систему, команди ps/kill/demo
 - v0.7: файли — VFS, initrd (tar), драйвер SATA AHCI, розділи MBR/GPT,
   читання FAT32/FAT16 з довгими іменами; команди ls/cd/cat/pwd/disks/crc
+- v0.7.1: історія команд (стрілки), Tab-доповнення, діагностика SATA-портів
+- v0.8: запис на диск (AHCI write/flush, 64 КБ за команду), розмітка GPT,
+  власна ext2: format, читання і запис, теки, видалення; перевірено e2fsck.
+  Команди format/mkdir/touch/rm/cp/df, echo > та >>
 
 ## Збірка на Debian
 ```
@@ -47,6 +51,7 @@ make run      # запуск у QEMU
 - `src/vfs.*`, `src/tarfs.*`, `src/fatfs.*` — файлові системи
 - `src/ahci.*`, `src/storage.*` — диски SATA і розділи
 - `initrd/` — файли, що потрапляють в initrd
+- `src/ext2fs.*` — ext2 (форматування, читання, запис)
 - `src/lib.cpp` — memcpy/memset (стандартної бібліотеки в ядрі немає)
 - `linker.ld` — де в пам'яті лежить ядро
 

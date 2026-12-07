@@ -101,4 +101,10 @@ DateTime local_now() {
             static_cast<uint8_t>(in_day / 60), static_cast<uint8_t>(in_day % 60), u.second};
 }
 
+uint32_t unix_time() {
+    const DateTime u = now();
+    const int64_t days = days_from_civil(u.year, u.month, u.day);
+    return uint32_t(((days * 24 + u.hour) * 60 + u.minute) * 60 + u.second);
+}
+
 } // namespace rtc

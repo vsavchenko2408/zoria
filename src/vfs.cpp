@@ -51,6 +51,22 @@ void mount(const char* name, FileSystem* fs) {
     m.fs = fs;
 }
 
+void unmount_prefix(const char* prefix) {
+    int w = 0;
+    for (int m = 0; m < g_mount_count; ++m) {
+        const char* a = g_mounts[m].name;
+        const char* p = prefix;
+        while (*p && *a == *p) { ++a; ++p; }
+        if (*p == '\0') continue;            // збігається — прибираємо (об'єкт ФС знищує власник)
+        g_mounts[w++] = g_mounts[m];
+    }
+    g_mount_count = w;
+}
+
+int mount_count() { return g_mount_count; }
+const char* mount_name(int i) { return g_mounts[i].name; }
+FileSystem* mount_fs(int i) { return g_mounts[i].fs; }
+
 bool stat(const char* path, Entry& out) {
     const char* rest;
     FileSystem* fs = split(path, rest);
@@ -114,6 +130,31 @@ void resolve(const char* cwd, const char* input, char out[kMaxPath]) {
     }
     if (o == 0) out[o++] = '/';
     out[o] = '\0';
+}
+
+namespace {
+template <typename R, typename Fn>
+R on_fs(const char* path, R fail, Fn fn) {
+    const char* rest;
+    FileSystem* fs = split(path, rest);
+    if (!fs || !rest || !*rest) return fail;   // корінь і самі точки монтування змінювати не можна
+    R r = fn(fs, rest);
+    fs->sync();                                // одразу на диск: живлення можуть вимкнути будь-коли
+    return r;
+}
+} // namespace
+
+bool writable(const char* path) {
+    const char* rest;
+    FileSystem* fs = split(path, rest);
+    return fs && fs->writable();
+}
+bool create(const char* path) { return on_fs(path, false, [](FileSystem* fs, const char* r) { return fs->create(r); }); }
+bool mkdir(const char* path)  { return on_fs(path, false, [](FileSystem* fs, const char* r) { return fs->mkdir(r); }); }
+bool truncate(const char* path) { return on_fs(path, false, [](FileSystem* fs, const char* r) { return fs->truncate(r); }); }
+bool remove(const char* path) { return on_fs(path, false, [](FileSystem* fs, const char* r) { return fs->remove(r); }); }
+int64_t write(const char* path, uint64_t offset, const void* buf, uint64_t len) {
+    return on_fs(path, int64_t(-1), [&](FileSystem* fs, const char* r) { return fs->write(r, offset, buf, len); });
 }
 
 } // namespace vfs

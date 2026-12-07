@@ -33,6 +33,7 @@ int g_hist_count = 0;   // скільки збережено (до kHistory)
 int g_hist_pos = 0;     // 0 = нова команда, 1 = остання, 2 = передостання...
 char g_draft[kMaxLine + 1]; // що було набрано до гортання історії
 char g_cwd[vfs::kMaxPath] = "/initrd"; // поточна тека
+int g_confirm_disk = -1;                // чекаємо "YES" для форматування цього диска
 
 const Color kPromptColor{255, 170, 60};
 const Color kText{220, 220, 220};
@@ -75,6 +76,9 @@ void cmd_help() {
            .print("  cat FILE  print a file    pwd      current folder\n")
            .print("  disks     SATA disks, partitions, file systems\n")
            .print("  crc FILE  CRC32 checksum (same as Linux 'crc32')\n")
+           .print("  mkdir D  touch F  rm P  cp SRC DST  df\n")
+           .print("  echo TEXT > FILE (or >> to append)\n")
+           .print("  format hd0   ERASE a disk: new GPT + ext2\n")
            .print("  ps        list threads and their CPU usage\n")
            .print("  demo      open a window with 3 worker threads\n")
            .print("  kill N    stop thread number N\n")
@@ -355,6 +359,167 @@ void cmd_crc(const char* arg) {
            .dec((timer::ticks() - start) * 1000 / timer::kHz).print(" ms\n");
 }
 
+// ---- Запис файлів ---------------------------------------------------------------
+bool check_writable(const char* path, const char* cmd) {
+    if (vfs::writable(path)) return true;
+    console.print(cmd).print(": read-only file system: ").print(path).print('\n');
+    return false;
+}
+
+void cmd_mkdir(const char* arg) {
+    char path[vfs::kMaxPath];
+    vfs::resolve(g_cwd, arg, path);
+    if (!*arg || !check_writable(path, "mkdir")) return;
+    if (!vfs::mkdir(path)) console.print("mkdir: cannot create ").print(path).print('\n');
+}
+
+void cmd_touch(const char* arg) {
+    char path[vfs::kMaxPath];
+    vfs::resolve(g_cwd, arg, path);
+    if (!*arg || !check_writable(path, "touch")) return;
+    if (!vfs::create(path)) console.print("touch: cannot create ").print(path).print('\n');
+}
+
+void cmd_rm(const char* arg) {
+    char path[vfs::kMaxPath];
+    vfs::resolve(g_cwd, arg, path);
+    if (!*arg || !check_writable(path, "rm")) return;
+    if (!vfs::remove(path)) console.print("rm: cannot remove ").print(path).print(" (not found, or folder not empty)\n");
+}
+
+// echo TEXT > FILE  /  echo TEXT >> FILE  /  echo TEXT
+void cmd_echo(const char* args) {
+    const char* redirect = nullptr;
+    bool append = false;
+    for (const char* p = args; *p; ++p) if (*p == '>') { redirect = p; append = p[1] == '>'; break; }
+    if (!redirect) { console.print(args).print('\n'); return; }
+
+    char text[kMaxLine + 2];
+    int n = int(redirect - args);
+    while (n > 0 && args[n - 1] == ' ') --n;
+    for (int i = 0; i < n; ++i) text[i] = args[i];
+    text[n++] = '\n';
+    const char* target = redirect + (append ? 2 : 1);
+    while (*target == ' ') ++target;
+
+    char path[vfs::kMaxPath];
+    vfs::resolve(g_cwd, target, path);
+    if (!*target || !check_writable(path, "echo")) return;
+    if (!vfs::create(path)) { console.print("echo: cannot create ").print(path).print('\n'); return; }
+    uint64_t offset = 0;
+    vfs::Entry e;
+    if (append && vfs::stat(path, e)) offset = e.size;
+    else vfs::truncate(path);
+    if (vfs::write(path, offset, text, uint64_t(n)) != n) console.print("echo: write failed\n");
+}
+
+void cmd_cp(const char* args) {
+    // Два аргументи: джерело і призначення (без пробілів у іменах).
+    char src_arg[vfs::kMaxPath], dst_arg[vfs::kMaxPath];
+    int i = 0, k = 0;
+    while (args[i] && args[i] != ' ' && k < vfs::kMaxPath - 1) src_arg[k++] = args[i++];
+    src_arg[k] = '\0';
+    while (args[i] == ' ') ++i;
+    k = 0;
+    while (args[i] && args[i] != ' ' && k < vfs::kMaxPath - 1) dst_arg[k++] = args[i++];
+    dst_arg[k] = '\0';
+    if (!src_arg[0] || !dst_arg[0]) { console.print("Usage: cp SOURCE DEST\n"); return; }
+
+    char src[vfs::kMaxPath], dst[vfs::kMaxPath];
+    vfs::resolve(g_cwd, src_arg, src);
+    vfs::resolve(g_cwd, dst_arg, dst);
+    vfs::Entry se, de;
+    if (!vfs::stat(src, se) || se.is_dir) { console.print("cp: no such file: ").print(src).print('\n'); return; }
+    if (vfs::stat(dst, de) && de.is_dir) {                // копія в теку — з тим самим ім'ям
+        int n = 0;
+        while (dst[n]) ++n;
+        if (n > 1) dst[n++] = '/';
+        for (int j = 0; se.name[j] && n < vfs::kMaxPath - 1; ++j) dst[n++] = se.name[j];
+        dst[n] = '\0';
+    }
+    if (!check_writable(dst, "cp")) return;
+    if (!vfs::create(dst) || !vfs::truncate(dst)) { console.print("cp: cannot create ").print(dst).print('\n'); return; }
+
+    static uint8_t buf[64 * 1024];
+    uint64_t offset = 0;
+    const uint64_t start = timer::ticks();
+    for (;;) {
+        const int64_t n = vfs::read(src, offset, buf, sizeof(buf));
+        if (n < 0) { console.print("cp: read error\n"); return; }
+        if (n == 0) break;
+        if (vfs::write(dst, offset, buf, uint64_t(n)) != n) { console.print("cp: write error (disk full?)\n"); return; }
+        offset += uint64_t(n);
+    }
+    console.print("Copied ").dec(offset).print(" bytes to ").print(dst).print(" in ")
+           .dec((timer::ticks() - start) * 1000 / timer::kHz).print(" ms\n");
+}
+
+void cmd_df() {
+    console.set_color(kAccent);
+    console.print(" MOUNT     TYPE              SIZE       FREE\n");
+    console.set_color(kText);
+    for (int i = 0; i < vfs::mount_count(); ++i) {
+        vfs::FileSystem* fs = vfs::mount_fs(i);
+        const char* name = vfs::mount_name(i);
+        console.print(" /").print(name);
+        int n = 1; while (name[n - 1]) ++n;
+        for (; n < 10; ++n) console.print(' ');
+        const char* t = fs->type();
+        console.print(t);
+        int tl = 0; while (t[tl]) ++tl;
+        for (; tl < 18; ++tl) console.print(' ');
+        uint64_t total, free;
+        if (fs->space(total, free)) {
+            console.dec(total / (1024 * 1024)).print(" MB   ").dec(free / (1024 * 1024)).print(" MB");
+        } else {
+            console.print("-          -");
+        }
+        console.print(fs->writable() ? "\n" : "   (read-only)\n");
+    }
+}
+
+// ---- Форматування диска ------------------------------------------------------------
+void cmd_format(const char* arg) {
+    if (arg[0] != 'h' || arg[1] != 'd' || arg[2] < '0' || arg[2] > '9' || arg[3]) {
+        console.print("Usage: format hd0   (see 'disks')\n");
+        return;
+    }
+    const int index = arg[2] - '0';
+    if (index >= storage::disk_count()) { console.print("No such disk: ").print(arg).print('\n'); return; }
+    console.set_color({255, 90, 90});
+    console.print("WARNING: this ERASES EVERYTHING on hd").dec(index).print(": ")
+           .print(storage::disk_model(index)).print(", ").dec(storage::disk_sectors(index) / 2048 / 1024).print(" GB\n");
+    console.set_color(kText);
+    console.print("New layout: GPT, 512 MB 'ZORIA BOOT' (for a future bootloader),\n")
+           .print("the rest is ext2 'Zoria'. Type YES (capitals) to continue: ");
+    g_confirm_disk = index;
+}
+
+void format_progress(unsigned pct) {
+    static unsigned last = 999;
+    if (pct == last) return;
+    if (pct / 10 != last / 10 || pct == 100) console.dec(pct).print("% ");
+    last = pct;
+}
+
+void finish_format(const char* answer) {
+    const int index = g_confirm_disk;
+    g_confirm_disk = -1;
+    if (!equals(answer, "YES")) { console.print("Cancelled, nothing was changed.\n"); return; }
+    console.print("Formatting hd").dec(index).print("... ");
+    const uint64_t start = timer::ticks();
+    const bool ok = storage::format_disk(index, format_progress);
+    console.print('\n');
+    if (!ok) { console.set_color({255, 90, 90}); console.print("Format FAILED.\n"); console.set_color(kText); return; }
+    console.set_color({90, 220, 120});
+    console.print("Done in ").dec((timer::ticks() - start) / timer::kHz).print(" s. Your disk is now /hd")
+           .dec(index).print("p2 (ext2, read/write).\n");
+    console.set_color(kText);
+    // Якщо поточна тека була на старому розділі — повертаємося в initrd.
+    vfs::Entry e;
+    if (!vfs::stat(g_cwd, e)) { const char* home = "/initrd"; for (int i = 0; i < 8; ++i) g_cwd[i] = home[i]; }
+}
+
 void execute(const char* line) {
     if (line[0] == '\0') return;
     const char* args;
@@ -368,7 +533,7 @@ void execute(const char* line) {
     }
     else if (equals(line, "time"))    cmd_time();
     else if (equals(line, "uptime"))  cmd_uptime();
-    else if ((args = match(line, "echo"))) console.print(args).print('\n');
+    else if ((args = match(line, "echo"))) cmd_echo(args);
     else if (equals(line, "gpu"))     gm45::print_report();
     else if (equals(line, "native"))  cmd_native();
     else if (equals(line, "mouse"))   console.print("Mouse IRQs: ").dec(mouse::irq_count()).print(", packets: ").dec(mouse::packet_count()).print('\n');
@@ -376,6 +541,12 @@ void execute(const char* line) {
     else if ((args = match(line, "cd")))  cmd_cd(args);
     else if ((args = match(line, "cat"))) cmd_cat(args);
     else if ((args = match(line, "crc"))) cmd_crc(args);
+    else if ((args = match(line, "mkdir"))) cmd_mkdir(args);
+    else if ((args = match(line, "touch"))) cmd_touch(args);
+    else if ((args = match(line, "rm")))  cmd_rm(args);
+    else if ((args = match(line, "cp")))  cmd_cp(args);
+    else if (equals(line, "df"))      cmd_df();
+    else if ((args = match(line, "format"))) cmd_format(args);
     else if (equals(line, "pwd"))     console.print(g_cwd).print('\n');
     else if (equals(line, "disks"))   storage::print_disks();
     else if (equals(line, "ps"))      cmd_ps();
@@ -423,7 +594,7 @@ void history_step(bool older) {
 constexpr const char* kCommands[] = {
     "help", "clear", "info", "modes", "gpu", "native", "sysmon", "mouse", "mem", "memtest",
     "crash", "pagefault", "ls", "cd", "cat", "pwd", "disks", "crc", "ps", "demo", "kill",
-    "time", "uptime", "echo", "reboot", "pci",
+    "time", "uptime", "echo", "reboot", "pci", "mkdir", "touch", "rm", "cp", "df", "format",
 };
 
 constexpr int kMaxMatches = 64;
@@ -558,11 +729,18 @@ void on_key(int key) {
         console.print('\n');
         while (g_len && g_line[g_len - 1] == ' ') --g_len;   // пробіли в кінці не враховуємо
         g_line[g_len] = '\0';
+        if (g_confirm_disk >= 0) {                          // відповідь на "Type YES"
+            finish_format(g_line);
+            g_len = 0;
+            prompt();
+            return;
+        }
         remember(g_line);
         g_hist_pos = 0;
         execute(g_line);
         g_len = 0;
-        prompt();
+        if (g_confirm_disk < 0) prompt();   // інакше чекаємо відповіді на питання
+        else console.show_cursor(true);
         return;
     }
     g_hist_pos = 0; // будь-яке редагування — це вже нова команда

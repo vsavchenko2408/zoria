@@ -10,7 +10,8 @@ struct DateTime {
 };
 
 DateTime now();          // як записано в годиннику BIOS (у нас — UTC)
-DateTime local_now();    // місцевий час: Данія, CET/CEST з переходом на літній час
+DateTime local_now();
+uint32_t unix_time();     // секунд від 1970-01-01 UTC (для часу файлів)    // місцевий час: Данія, CET/CEST з переходом на літній час
 
 // Часовий пояс: зсув від UTC взимку (хвилини) і чи діє літній час ЄС.
 constexpr int kStandardOffsetMin = 60; // CET = UTC+1

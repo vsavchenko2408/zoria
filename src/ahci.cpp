@@ -30,6 +30,7 @@ constexpr uint32_t SIG_ATAPI = 0xEB140101;   // CD/DVD
 constexpr uint32_t SIG_PM = 0x96690101;      // port multiplier
 // ---- Команди ATA ----
 constexpr uint8_t ATA_CMD_ID_ATA = 0xEC, ATA_CMD_READ_EXT = 0x25;
+constexpr uint8_t ATA_CMD_WRITE_EXT = 0x35, ATA_CMD_FLUSH_EXT = 0xEA;
 // ---- Розкладка нашої службової сторінки ----
 constexpr uint64_t kCmdList = 0;      // 32 заголовки по 32 байти (вирівнювання 1 КБ)
 constexpr uint64_t kFisArea = 1024;   // прийняті FIS, 256 байтів (вирівнювання 256)
@@ -77,10 +78,13 @@ bool Disk::setup(int port, volatile uint32_t* regs, PortReport& rep) {
 
     // 2. Службова пам'ять для команд і прийнятих FIS.
     mem_phys_ = alloc_dma_page();
-    dma_phys_ = alloc_dma_page();
-    if (!mem_phys_ || !dma_phys_) return fail("no DMA memory");
+    if (!mem_phys_) return fail("no DMA memory");
     mem_ = pmm::phys_to_virt<uint8_t>(mem_phys_);
-    dma_ = pmm::phys_to_virt<uint8_t>(dma_phys_);
+    for (int i = 0; i < kDmaPages; ++i) {
+        dma_phys_[i] = alloc_dma_page();
+        if (!dma_phys_[i]) return fail("no DMA memory");
+        dma_[i] = pmm::phys_to_virt<uint8_t>(dma_phys_[i]);
+    }
     memset(mem_, 0, pmm::kPageSize);
     wr(regs_, PORT_LST_ADDR, uint32_t(mem_phys_ + kCmdList));
     wr(regs_, PORT_LST_ADDR_HI, uint32_t((mem_phys_ + kCmdList) >> 32));
@@ -121,7 +125,7 @@ bool Disk::setup(int port, volatile uint32_t* regs, PortReport& rep) {
         rep.is = rd(regs_, PORT_IRQ_STAT);
         return fail("IDENTIFY failed");
     }
-    const auto* id = reinterpret_cast<const uint16_t*>(dma_);
+    const auto* id = reinterpret_cast<const uint16_t*>(dma_[0]);
     for (int i = 0; i < 20; ++i) {             // слова 27..46, байти в кожному слові переставлені
         model_[i * 2] = char(id[27 + i] >> 8);
         model_[i * 2 + 1] = char(id[27 + i] & 0xFF);
@@ -133,19 +137,20 @@ bool Disk::setup(int port, volatile uint32_t* regs, PortReport& rep) {
     return true;
 }
 
-bool Disk::command(uint8_t ata_cmd, uint64_t lba, uint16_t count, uint32_t bytes) {
+bool Disk::command(uint8_t ata_cmd, uint64_t lba, uint16_t count, uint32_t bytes, bool write) {
     if (!wait_clear(regs_, PORT_TFDATA, ATA_BUSY | ATA_DRQ, 1000)) return false;
+    const uint32_t prd_count = (bytes + pmm::kPageSize - 1) / pmm::kPageSize; // 0 — команда без даних
 
-    // Заголовок команди в слоті 0: довжина FIS = 5 слів, 1 запис PRDT, читання.
+    // Заголовок команди в слоті 0: довжина FIS = 5 слів, W — запис, кількість записів PRDT.
     auto* hdr = reinterpret_cast<volatile uint32_t*>(mem_ + kCmdList);
-    hdr[0] = 5 | (1u << 16);
+    hdr[0] = 5 | (write ? (1u << 6) : 0) | (prd_count << 16);
     hdr[1] = 0;
     hdr[2] = uint32_t(mem_phys_ + kCmdTable);
     hdr[3] = uint32_t((mem_phys_ + kCmdTable) >> 32);
 
-    // Таблиця команди: FIS "Host to Device" + один запис PRDT (куди класти дані).
+    // Таблиця команди: FIS "Host to Device" + PRDT (по запису на кожну сторінку даних).
     uint8_t* table = mem_ + kCmdTable;
-    memset(table, 0, 0x80 + 16);
+    memset(table, 0, 0x80 + 16 * kDmaPages);
     table[0] = 0x27;                 // тип FIS: Register H2D
     table[1] = 0x80;                 // це команда
     table[2] = ata_cmd;
@@ -159,15 +164,18 @@ bool Disk::command(uint8_t ata_cmd, uint64_t lba, uint16_t count, uint32_t bytes
     table[12] = uint8_t(count);
     table[13] = uint8_t(count >> 8);
     auto* prd = reinterpret_cast<volatile uint32_t*>(table + 0x80);
-    prd[0] = uint32_t(dma_phys_);
-    prd[1] = uint32_t(dma_phys_ >> 32);
-    prd[2] = 0;
-    prd[3] = bytes - 1;              // кількість байтів мінус 1
+    for (uint32_t i = 0; i < prd_count; ++i) {
+        const uint32_t chunk = (i + 1 == prd_count) ? bytes - i * uint32_t(pmm::kPageSize) : uint32_t(pmm::kPageSize);
+        prd[i * 4 + 0] = uint32_t(dma_phys_[i]);
+        prd[i * 4 + 1] = uint32_t(dma_phys_[i] >> 32);
+        prd[i * 4 + 2] = 0;
+        prd[i * 4 + 3] = chunk - 1;  // кількість байтів мінус 1
+    }
 
     wr(regs_, PORT_IRQ_STAT, 0xFFFFFFFF);
     wr(regs_, PORT_CMD_ISSUE, 1);    // поїхали: виконати слот 0
 
-    const uint64_t end = timer::ticks() + 5 * timer::kHz;
+    const uint64_t end = timer::ticks() + 10 * timer::kHz;
     while (rd(regs_, PORT_CMD_ISSUE) & 1) {
         if (rd(regs_, PORT_IRQ_STAT) & PORT_IRQ_TF_ERR) return false;
         if (timer::ticks() > end) return false;
@@ -178,17 +186,41 @@ bool Disk::command(uint8_t ata_cmd, uint64_t lba, uint16_t count, uint32_t bytes
 
 bool Disk::read(uint64_t lba, uint32_t count, void* buf) {
     auto* out = static_cast<uint8_t*>(buf);
-    while (count) {                                    // по 8 секторів (4 КБ) за команду
-        const uint32_t n = count > 8 ? 8 : count;
+    constexpr uint32_t kMax = kDmaPages * 8;          // 128 секторів за команду
+    while (count) {
+        const uint32_t n = count > kMax ? kMax : count;
         if (lba + n > sectors_) return false;
         if (!command(ATA_CMD_READ_EXT, lba, uint16_t(n), n * 512)) return false;
-        memcpy(out, dma_, n * 512);
+        for (uint32_t done = 0; done < n * 512; done += uint32_t(pmm::kPageSize)) {
+            const uint32_t chunk = n * 512 - done < pmm::kPageSize ? n * 512 - done : uint32_t(pmm::kPageSize);
+            memcpy(out + done, dma_[done / pmm::kPageSize], chunk);
+        }
         out += n * 512;
         lba += n;
         count -= n;
     }
     return true;
 }
+
+bool Disk::write(uint64_t lba, uint32_t count, const void* buf) {
+    const auto* in = static_cast<const uint8_t*>(buf);
+    constexpr uint32_t kMax = kDmaPages * 8;
+    while (count) {
+        const uint32_t n = count > kMax ? kMax : count;
+        if (lba + n > sectors_) return false;
+        for (uint32_t done = 0; done < n * 512; done += uint32_t(pmm::kPageSize)) {
+            const uint32_t chunk = n * 512 - done < pmm::kPageSize ? n * 512 - done : uint32_t(pmm::kPageSize);
+            memcpy(dma_[done / pmm::kPageSize], in + done, chunk);
+        }
+        if (!command(ATA_CMD_WRITE_EXT, lba, uint16_t(n), n * 512, true)) return false;
+        in += n * 512;
+        lba += n;
+        count -= n;
+    }
+    return true;
+}
+
+bool Disk::flush() { return command(ATA_CMD_FLUSH_EXT, 0, 0, 0); }
 
 bool init() {
     // Шукаємо PCI-клас 01/06/01: Mass storage / SATA / AHCI.

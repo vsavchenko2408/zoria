@@ -8,9 +8,9 @@ done  v0.4  own Intel GM45 driver: native 1280x800
 done  v0.5  mouse, compositor, windows
 done  v0.6  preemptive multitasking
 done  v0.7  files: initrd, AHCI SATA, MBR/GPT, FAT32 (read-only)
+done  v0.8  disk writing, GPT partitioning, own ext2 (read/write)
 
 next  user mode (ring 3), ELF loader, system calls
 next  Zoria libc -> port C/C++ programs
-next  writable file system on disk
 next  network: Realtek 8168 Ethernet, TCP/IP, TLS
 next  Wi-Fi (Intel 5100), browser, C++ compiler

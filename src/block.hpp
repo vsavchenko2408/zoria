@@ -6,6 +6,8 @@ class BlockDevice {
 public:
     virtual ~BlockDevice() = default;
     virtual bool read(uint64_t lba, uint32_t count, void* buf) = 0;
+    virtual bool write(uint64_t lba, uint32_t count, const void* buf) { (void)lba; (void)count; (void)buf; return false; }
+    virtual bool flush() { return true; }   // скинути кеш самого диска на носій
     virtual uint64_t sector_count() const = 0;
 };
 
@@ -18,6 +20,11 @@ public:
         if (lba + count > sectors_) return false;
         return disk_->read(first_ + lba, count, buf);
     }
+    bool write(uint64_t lba, uint32_t count, const void* buf) override {
+        if (lba + count > sectors_) return false;            // за межі розділу — ніколи
+        return disk_->write(first_ + lba, count, buf);
+    }
+    bool flush() override { return disk_->flush(); }
     uint64_t sector_count() const override { return sectors_; }
     uint64_t first_lba() const { return first_; }
 private:

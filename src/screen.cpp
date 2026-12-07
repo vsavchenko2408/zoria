@@ -9,7 +9,7 @@ void draw_title_bar() {
     constexpr uint64_t kBarH = 48;
     fb.gradient_rect(0, 0, fb.width(), kBarH, {255, 170, 60}, {200, 70, 40});
 
-    const char* title = "ZORIA OS  v0.7.1";
+    const char* title = "ZORIA OS  v0.8";
     uint64_t x = 16;
     for (const char* p = title; *p; ++p, x += 24)
         fb.draw_char(x, 12, *p, {255, 255, 255}, {}, 3, true);
