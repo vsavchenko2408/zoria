@@ -12,6 +12,7 @@
 #include "ehci.hpp"
 #include "usbdev.hpp"
 #include "usbmsd.hpp"
+#include "wifi.hpp"
 #include "pci.hpp"
 #include "pmm.hpp"
 #include "vmm.hpp"
@@ -344,6 +345,7 @@ void detach(Controller& c, uint32_t port) {
     if (!d) return;
     d->gone = true;
     usbmsd::detach(d);
+    wifi::detach(d);
     lock(c);
     for (int i = 0; i < d->ep_count; ++i) free_qh(c, d->eps[i].qh);
     free_qh(c, d->ep0);
@@ -400,6 +402,7 @@ void enumerate(Controller& c, uint32_t port) {
 
     copy_str(c.port_note[port], "high speed device", 40);
     if (usbmsd::probe(d)) return;
+    if (wifi::probe(d)) return;
 
     // Миша чи клавіатура, що вміє USB 2.0: драйвер HID у нас на UHCI — віддаємо пристрій
     // компаньйону, там він підключиться заново на повній швидкості.

@@ -1,3 +1,4 @@
+#include "wifi.hpp"
 #include "shell.hpp"
 #include "console.hpp"
 #include "keyboard.hpp"
@@ -120,7 +121,8 @@ void cmd_help() {   // терміналу 57 колонок — кожен ря�
            .print("  system  info mem ps kill pci disks usb time uptime\n")
            .print("  power   battery  cpu [auto|fast|slow]  brightness N\n")
            .print("  screen  clear  sysmon\n")
-           .print("  network net  ping HOST  dns NAME  http HOST [PATH]\n")
+           .print("  network net  wifi [scan]  ping HOST  dns NAME\n")
+           .print("          http HOST [PATH]\n")
            .print("  disk    format hd0 (ERASES it)  install hd0\n")
            .print("  off     reboot  poweroff\n")
            .print("echo TEXT > FILE writes a file, >> appends.\n")
@@ -808,6 +810,8 @@ void execute(const char* line) {
     else if (equals(line, "battery")) cmd_battery();
     else if ((args = match(line, "cpu"))) cmd_cpu(args);
     else if (equals(line, "usb"))     usb::print_status();
+    else if (equals(line, "wifi"))    wifi::print_log();
+    else if (equals(line, "wifi scan")) { wifi::request_scan(); console.print("Scanning... run 'wifi' in a few seconds.\n"); }
     else if (equals(line, "net"))     cmd_net();
     else if ((args = match(line, "ping"))) cmd_ping(args);
     else if ((args = match(line, "dns")))  cmd_dns(args);
@@ -849,7 +853,7 @@ void history_step(bool older) {
 // ---- Автодоповнення (Tab) -------------------------------------------------------
 constexpr const char* kCommands[] = {
     "help", "clear", "info", "sysmon", "mem", "ls", "cd", "cat", "pwd", "disks", "ps", "kill",
-    "time", "uptime", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "net", "ping", "dns", "http",
+    "time", "uptime", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "wifi", "net", "ping", "dns", "http",
     "mkdir", "touch", "rm", "cp", "df", "format", "install",
 };
 

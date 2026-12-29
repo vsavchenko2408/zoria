@@ -15,6 +15,7 @@
 #include "net.hpp"
 #include "rtc.hpp"
 #include "usbmsd.hpp"
+#include "wifi.hpp"
 
 namespace apps {
 
@@ -438,13 +439,55 @@ gui::Desktop::PopupItem info(const char* a, const char* b = "", const char* c = 
     return it;
 }
 
+void connect_network(int) {
+    gui::desktop.notify("Wi-Fi", "Connecting comes in the next version of Zoria.");
+}
+void rescan(int) {
+    wifi::request_scan();
+    gui::desktop.notify("Wi-Fi", "Searching for networks (about 3 seconds)...");
+}
+
 int network_popup(gui::Desktop::PopupItem* items, int max) {
     int n = 0;
     auto put = [&](const gui::Desktop::PopupItem& it) { if (n < max) items[n++] = it; };
     auto sep = [&]() { gui::Desktop::PopupItem s{}; s.separator = true; put(s); };
 
     put(info("Wi-Fi"));
-    put(info("  adapter not found (driver coming soon)"));
+    if (!wifi::present()) {
+        const char* st = wifi::status();
+        if (st[0] == 'n') put(info("  no Wi-Fi adapter found"));
+        else put(info("  adapter: ", st));
+    } else {
+        static wifi::Network nets[16];
+        const int count = wifi::networks(nets, 9);
+        if (wifi::scanning()) put(info("  searching for networks..."));
+        else if (!count) put(info("  no networks found"));
+        for (int i = 0; i < count; ++i) {
+            gui::Desktop::PopupItem it{};
+            // "Назва          -52 lock"
+            const char* name = nets[i].ssid[0] ? nets[i].ssid : "(hidden)";
+            int n = 0;
+            for (; name[n] && n < 14; ++n) it.label[n] = name[n];
+            while (n < 15) it.label[n++] = ' ';
+            int r = nets[i].rssi < 0 ? -nets[i].rssi : nets[i].rssi;
+            it.label[n++] = nets[i].rssi < 0 ? '-' : ' ';
+            if (r >= 100) r = 99;
+            it.label[n++] = char('0' + r / 10);
+            it.label[n++] = char('0' + r % 10);
+            const char* tail = nets[i].secured ? " lock" : " open";
+            for (; *tail; ++tail) it.label[n++] = *tail;
+            it.label[n] = 0;
+            it.enabled = true;
+            it.fn = connect_network;
+            it.arg = i;
+            put(it);
+        }
+        gui::Desktop::PopupItem again{};
+        copy_label(again.label, "Scan again");
+        again.enabled = !wifi::scanning();
+        again.fn = rescan;
+        put(again);
+    }
     sep();
     const net::Config c = net::config();
     put(info("Wired"));
@@ -499,8 +542,9 @@ void stick_event(int slot, bool added, const char* mount, const char* detail) {
 
 int network_state() {
     const net::Config c = net::config();
-    if (!c.device) return 0;
-    return c.configured ? 5 : 1;
+    if (c.device && c.configured) return 5;
+    if (c.device || wifi::present()) return 1;
+    return 0;
 }
 
 } // namespace

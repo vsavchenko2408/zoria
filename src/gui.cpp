@@ -306,7 +306,7 @@ void Desktop::open_network_popup() {
     p.count = net_fill_ ? net_fill_(p.items, 16) : 0;
     for (int i = 0; i < p.count; ++i) p.actions[i] = nullptr;
     if (!p.count) return;
-    p.w = 340;
+    p.w = 420;
     p.x = tray_left() + kNetIconW - p.w;
     if (p.x < 0) p.x = 0;
     p.open = true;
