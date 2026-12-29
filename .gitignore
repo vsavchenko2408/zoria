@@ -4,3 +4,5 @@ limine/.DS_Store
 build/
 *.iso
 *.o
+__pycache__/
+*.pyc
