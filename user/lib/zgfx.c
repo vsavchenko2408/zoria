@@ -1,6 +1,7 @@
 #include "../include/zgfx.h"
 #include "font8x8.h"
 #include "font_ext.h"
+#include "font8x16.h"
 
 int gfx_open(canvas* c, const char* title, int w, int h) {
     c->w = w; c->h = h;
@@ -93,6 +94,35 @@ static void draw_glyph(canvas* c, int x, int y, int code, uint32_t color, int sc
                 bits >>= run - 1; col += run - 1;
             }
     }
+}
+
+/* Літера шрифтом 8x16 (Spleen); якої в ньому немає — шрифтом 8x8, розтягнутим по висоті. */
+int gfx_glyph16(canvas* c, int x, int y, int cp, uint32_t color) {
+    int lo = 0, hi = ZFONT16_COUNT - 1;                   /* коди в таблиці йдуть за зростанням */
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (zfont16_cp[mid] == cp) {
+            for (int row = 0; row < 16; ++row) {
+                unsigned bits = zfont16[mid][row];
+                for (int col = 0; col < 8; ++col) {
+                    if (!(bits & (0x80u >> col))) continue;
+                    int run = 1;
+                    while (col + run < 8 && (bits & (0x80u >> (col + run)))) ++run;
+                    gfx_fill_rect(c, x + col, y + row, run, 1, color);
+                    col += run - 1;
+                }
+            }
+            return 8;
+        }
+        if (zfont16_cp[mid] < cp) lo = mid + 1; else hi = mid - 1;
+    }
+    int code = gfx_code(cp);
+    const unsigned char* g = code && code < 128 ? font8x8_basic[code]
+                           : code >= 128 && code - 128 < ZFONT_EXT_COUNT ? zfont_ext[code - 128] : font8x8_basic['?'];
+    for (int row = 0; row < 8; ++row)
+        for (int col = 0; col < 8; ++col)
+            if (g[row] & (1u << col)) gfx_fill_rect(c, x + col, y + row * 2, 1, 2, color);
+    return 8;
 }
 
 int gfx_utf8_next(const char** sp) {

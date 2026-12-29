@@ -50,9 +50,11 @@ static int sel, ay, ax;           /* виділення: від (ay, ax) до к
 static int top, left;             /* перший видимий рядок, зсув уліво (колонки) */
 
 static canvas cv;
-static int scale = 1;
-#define CW (8 * scale)
-#define LH (8 * scale + 4 * scale)
+static int fsize = 1;              /* шрифт: 0 — малий 8x8, 1 — середній 8x16, 2 — великий 16x16 */
+#define CW (fsize == 2 ? 16 : 8)
+#define GH (fsize == 0 ? 8 : 16)    /* висота літери */
+#define LH (GH + (fsize == 0 ? 4 : 3))
+#define SIZE_FILE "/home/.code-font"
 #define BAR_H 26
 #define STATUS_H 20
 #define TABW 4
@@ -393,7 +395,8 @@ static void glyph(int x, int y, int cp, uint32_t color) {
     char s[2];
     int code = cp < 128 ? cp : gfx_code(cp);
     s[0] = (char)(code ? code : '?'); s[1] = 0;
-    gfx_text8(&cv, x, y, s, color, scale);
+    if (fsize == 1) { gfx_glyph16(&cv, x, y, cp, color); return; }
+    gfx_text8(&cv, x, y, s, color, fsize == 2 ? 2 : 1);
 }
 static int utf8_cp(const char* s, int n, int* used) {
     unsigned char c = (unsigned char)s[0];
@@ -445,7 +448,8 @@ static void draw_text(void) {
         if (py + LH > y0 + h) break;
         if (y == cy) gfx_fill_rect(&cv, gw, py, cv.w - gw, LH, C_CURLINE);
         char num[16]; snprintf(num, sizeof num, "%d", y + 1);
-        gfx_text8(&cv, gw - CW - (int)strlen(num) * CW, py + 2 * scale, num, y == cy ? C_LINENO_C : C_LINENO, scale);
+        for (int i = 0; num[i]; ++i)
+            glyph(gw - CW - ((int)strlen(num) - i) * CW, py + (LH - GH) / 2, num[i], y == cy ? C_LINENO_C : C_LINENO);
         int v = 0;
         int x = 0;
         while (x <= L[y].len) {
@@ -462,7 +466,7 @@ static void draw_text(void) {
             if (v >= left && v - left < cols()) {
                 int px = gw + 4 + (v - left) * CW;
                 if (selected) gfx_fill_rect(&cv, px, py, (nv - v) * CW, LH, C_SEL);
-                if (cp != ' ') glyph(px, py + 2 * scale, cp, col[x]);
+                if (cp != ' ') glyph(px, py + (LH - GH) / 2, cp, col[x]);
             }
             v = nv;
             x += used;
@@ -834,8 +838,13 @@ static void on_mouse_down(int mx, int my) {
             else if (!strcmp(b, "Save")) on_key(19);
             else if (!strcmp(b, "Build")) build(0);
             else if (!strcmp(b, "Run")) build(1);
-            else if (!strcmp(b, "A-")) scale = 1;
-            else if (!strcmp(b, "A+")) scale = 2;
+            else if (!strcmp(b, "A-") || !strcmp(b, "A+")) {
+                fsize += b[1] == '+' ? 1 : -1;
+                if (fsize < 0) fsize = 0;
+                if (fsize > 2) fsize = 2;
+                FILE* f = fopen(SIZE_FILE, "w");                 /* запам'ятати на наступний раз */
+                if (f) { fprintf(f, "%d\n", fsize); fclose(f); }
+            }
         }
         return;
     }
@@ -854,6 +863,8 @@ static void on_mouse_down(int mx, int my) {
 int main(int argc, char** argv) {
     if (gfx_open(&cv, "Code", 960, 620) != 0) { printf("edit: cannot open a window\n"); return 1; }
     win_resizable(420, 260);
+    FILE* sf = fopen(SIZE_FILE, "r");
+    if (sf) { int v = fgetc(sf) - '0'; if (v >= 0 && v <= 2) fsize = v; fclose(sf); }
     clear_text();
     if (argc > 1) {
         char full[256];

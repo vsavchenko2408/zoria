@@ -32,5 +32,6 @@ int  gfx_text_width(const char* s, int scale);         /* ширина UTF-8 р�
 int  gfx_code(int cp);                                  /* символ Unicode -> байт; 0 — немає в шрифті */
 int  gfx_text8(canvas* c, int x, int y, const char* s, uint32_t color, int scale);
 int  gfx_utf8_next(const char** s);                     /* наступний символ UTF-8, рядок зсувається */
+int  gfx_glyph16(canvas* c, int x, int y, int cp, uint32_t color);   /* літера шрифтом 8x16 (Spleen); ширина 8 */
 
 #endif
