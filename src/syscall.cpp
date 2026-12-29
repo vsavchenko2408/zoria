@@ -71,7 +71,9 @@ int64_t sys_read(proc::Process* p, uint64_t fd, uint64_t buf, uint64_t len) {
         // Чекаємо хоча б одну клавішу, потім віддаємо все, що вже набралось.
         int key;
         for (;;) {   // клавіші — терміналу, лише якщо у фокусі не вікно програми
-            if (gui::desktop.keys_for_terminal() && (key = keyboard::get_char()) >= 0) break;
+            // Клавіші — лише коли у фокусі термінал, з якого запущено програму.
+            if (gui::desktop.focused() && gui::desktop.focused() == sched::current()->terminal &&
+                (key = keyboard::get_char()) >= 0) break;
             sched::sleep_ms(10);
         }
         uint64_t n = 0;

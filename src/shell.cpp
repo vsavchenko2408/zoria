@@ -31,17 +31,60 @@ namespace shell {
 namespace {
 
 constexpr unsigned kMaxLine = 120;
-char g_line[kMaxLine + 1];
-unsigned g_len = 0;
-// Історія команд: стрілка вгору — старіші, вниз — новіші.
 constexpr int kHistory = 32;
-char g_history[kHistory][kMaxLine + 1];
-int g_hist_count = 0;   // скільки збережено (до kHistory)
-int g_hist_pos = 0;     // 0 = нова команда, 1 = остання, 2 = передостання...
-char g_draft[kMaxLine + 1]; // що було набрано до гортання історії
-char g_cwd[vfs::kMaxPath] = "/initrd"; // поточна тека
-int g_confirm_disk = -1;
-bool g_confirm_install = false;       // питання YES стосується install, а не format                // чекаємо "YES" для форматування цього диска
+constexpr int kMaxBackground = 8;
+constexpr int kMaxMatches = 64;
+struct Match { char name[vfs::kMaxName]; bool is_dir; };
+
+// Стан однієї оболонки. Терміналів (і оболонок) може бути кілька — у кожної свій стан,
+// а потік оболонки знаходить його через sched::current()->shell.
+struct State {
+    char line[kMaxLine + 1];
+    unsigned len = 0;
+    // Історія команд: стрілка вгору — старіші, вниз — новіші.
+    char history[kHistory][kMaxLine + 1];
+    int hist_count = 0;   // скільки збережено (до kHistory)
+    int hist_pos = 0;     // 0 = нова команда, 1 = остання, 2 = передостання...
+    char draft[kMaxLine + 1]; // що було набрано до гортання історії
+    char cwd[vfs::kMaxPath] = "/initrd"; // поточна тека
+    int confirm_disk = -1;      // чекаємо "YES" для format/install цього диска
+    bool confirm_install = false;
+    proc::Process* background[kMaxBackground] = {};   // програми, запущені у фоні
+    proc::Process* foreground = nullptr;              // програма, якої зараз чекаємо
+    Match matches[kMaxMatches];
+    int match_count = 0;
+    const char* match_prefix = "";
+    Console* con = nullptr;
+    void* window = nullptr;       // вікно терміналу
+    sched::Thread* thread = nullptr;
+    bool greeted = false;
+};
+
+// Програми без терміналу (запущені з меню або з закритого терміналу): прибираємо, коли завершаться.
+constexpr int kMaxOrphans = 16;
+proc::Process* g_orphans[kMaxOrphans] = {};
+
+void adopt_orphan(proc::Process* p) {
+    IrqGuard guard;
+    for (auto*& slot : g_orphans) if (!slot) { slot = p; return; }
+}
+
+State* cur() { return static_cast<State*>(sched::current()->shell); }
+
+// Старі імена змінних — тепер поля стану поточної оболонки.
+#define g_line            (cur()->line)
+#define g_len             (cur()->len)
+#define g_history         (cur()->history)
+#define g_hist_count      (cur()->hist_count)
+#define g_hist_pos        (cur()->hist_pos)
+#define g_draft           (cur()->draft)
+#define g_cwd             (cur()->cwd)
+#define g_confirm_disk    (cur()->confirm_disk)
+#define g_confirm_install (cur()->confirm_install)
+#define g_background      (cur()->background)
+#define g_matches         (cur()->matches)
+#define g_match_count     (cur()->match_count)
+#define g_match_prefix    (cur()->match_prefix)
 
 const Color kPromptColor{255, 170, 60};
 const Color kText{220, 220, 220};
@@ -474,8 +517,6 @@ bool find_program(const char* name, char out[vfs::kMaxPath]) {
 }
 
 // Програми, запущені у фоні ("paint &"): термінал лишається вільним.
-constexpr int kMaxBackground = 8;
-proc::Process* g_background[kMaxBackground] = {};
 
 void reap_background() {
     for (auto*& p : g_background) {
@@ -492,27 +533,6 @@ void reap_background() {
         prompt();
         for (int i = 0; i < int(g_len); ++i) console.print(g_line[i]);   // недонабраний рядок — назад
     }
-}
-
-// Команди з меню робочого столу (виконуються в потоці оболонки).
-char g_request[64];
-volatile bool g_has_request = false;
-
-void execute(const char* line);
-
-void run_request() {
-    if (!g_has_request) return;
-    char cmd[64];
-    {
-        IrqGuard guard;
-        for (int i = 0; i < 64; ++i) cmd[i] = g_request[i];
-        g_has_request = false;
-    }
-    console.show_cursor(false);
-    console.print(cmd).print('\n');     // видно, що сталося, — ніби ввели вручну
-    execute(cmd);
-    prompt();
-    for (int i = 0; i < int(g_len); ++i) console.print(g_line[i]);
 }
 
 bool run_program(const char* full_line) {
@@ -556,6 +576,7 @@ bool run_program(const char* full_line) {
     }
     keyboard::take_interrupt();           // старі натискання Ctrl+C не рахуються
     console.show_cursor(false);
+    cur()->foreground = p;
     bool interrupted = false;
     while (!p->finished) {                // поки програма працює, клавіатура — її
         // Програма відкрила вікно — далі вона живе у своєму вікні, а термінал звільняємо.
@@ -565,10 +586,12 @@ bool run_program(const char* full_line) {
                 slot = p;
                 console.print("[").print(p->name).print(" runs in its window, thread ")
                        .dec(p->thread->id).print("]\n");
+                cur()->foreground = nullptr;
                 return true;
             }
         }
-        if (keyboard::take_interrupt() && !interrupted) {
+        // Ctrl+C — лише якщо натиснули в цьому терміналі.
+        if (gui::desktop.focused() == cur()->window && keyboard::take_interrupt() && !interrupted) {
             interrupted = true;
             sched::kill(p->thread->id);
             p->exit_code = 130;
@@ -576,6 +599,7 @@ bool run_program(const char* full_line) {
         sched::reap_dead();               // звільнить пам'ять програми, щойно вона завершиться
         sched::sleep_ms(20);
     }
+    cur()->foreground = nullptr;
     if (interrupted) console.print("^C\n");
     if (p->exit_code != 0) {
         console.set_color({255, 190, 80});
@@ -739,11 +763,6 @@ constexpr const char* kCommands[] = {
     "mkdir", "touch", "rm", "cp", "df", "format", "install",
 };
 
-constexpr int kMaxMatches = 64;
-struct Match { char name[vfs::kMaxName]; bool is_dir; };
-Match g_matches[kMaxMatches];
-int g_match_count = 0;
-const char* g_match_prefix = "";
 
 char lower(char c) { return (c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : c; }
 
@@ -860,9 +879,9 @@ void replace_line(const char* text) {
 
 } // namespace
 
-void start() {
+void welcome() {
     console.set_color(kAccent);
-    console.print("Welcome to Zoria OS. Type 'help' for commands.\n\n");
+    console.print("Zoria OS v" ZORIA_VERSION ". Type 'help' for commands.\n\n");
     prompt();
 }
 
@@ -905,7 +924,10 @@ void on_key(int key) {
 
 namespace {
 
-void shell_thread(void*) {
+void shell_thread(void* arg) {
+    State* st = static_cast<State*>(arg);
+    sched::current()->shell = st;
+    if (!st->greeted) { st->greeted = true; welcome(); }
     // Пункт меню "update from USB stick": ставимо цю версію на SSD без питань.
     static bool update_done = false;
     if (!update_done && installer::update_requested()) {
@@ -920,34 +942,93 @@ void shell_thread(void*) {
     }
     for (;;) {
         int key;
-        // Клавіші — терміналу, лише коли у фокусі не вікно програми.
-        while (gui::desktop.keys_for_terminal() && (key = keyboard::get_char()) >= 0) on_key(key);
+        // Клавіші — цій оболонці, лише коли у фокусі її вікно.
+        while (gui::desktop.focused() == st->window && (key = keyboard::get_char()) >= 0) on_key(key);
         reap_background();
-        run_request();
         sched::sleep_ms(10); // немає клавіш — віддаємо процесор іншим
     }
 }
 
+void spawn_for(State* st);
+
 void respawn_after_crash() {
-    g_len = 0;
+    State* st = cur();
+    if (!st) return;
+    st->len = 0;
     console.print("Restarting the shell...\n");
-    spawn_thread();
+    spawn_for(st);
     prompt();
 }
 
+void spawn_for(State* st) {
+    IrqGuard guard;   // поля мають бути заповнені до першого запуску потоку
+    sched::Thread* t = sched::spawn("shell", shell_thread, st);
+    if (!t) return;
+    t->con = st->con;
+    t->terminal = st->window;
+    t->shell = st;
+    t->on_crash = respawn_after_crash;
+    st->thread = t;
+}
+
+constexpr int kMaxShells = 8;
+State* g_shells[kMaxShells] = {};
+
 } // namespace
 
-void spawn_thread() {
-    sched::Thread* t = sched::spawn("shell", shell_thread);
-    if (t) t->on_crash = respawn_after_crash;
+void open(Console* con, void* window) {
+    State* st = new State{};
+    st->con = con;
+    st->window = window;
+    {
+        IrqGuard guard;
+        for (auto*& slot : g_shells) if (!slot) { slot = st; break; }
+    }
+    spawn_for(st);
 }
 
-void request(const char* command) {
-    IrqGuard guard;
-    int i = 0;
-    for (; command[i] && i < 63; ++i) g_request[i] = command[i];
-    g_request[i] = 0;
-    g_has_request = true;
+void close(void* window) {
+    State* st = nullptr;
+    {
+        IrqGuard guard;
+        for (auto*& slot : g_shells) if (slot && slot->window == window) { st = slot; slot = nullptr; break; }
+    }
+    if (!st) return;
+    if (st->thread) {
+        st->thread->on_crash = nullptr;   // kill викликає on_crash — перезапуск тут не потрібен
+        sched::kill(st->thread->id);
+    }
+    if (st->foreground && !st->foreground->finished) sched::kill(st->foreground->thread->id);
+    // Фонові програми живуть далі, але друкувати їм більше нікуди: віддаємо "сиротинцю".
+    for (auto* p : st->background) {
+        if (!p) continue;
+        { IrqGuard guard; if (!p->finished) { p->thread->con = nullptr; p->thread->terminal = nullptr; } }
+        adopt_orphan(p);
+    }
+    if (st->foreground) adopt_orphan(st->foreground);
+    delete st;
 }
+
+void reboot() { cmd_reboot(); }
+
+bool launch(const char* name) {
+    char path[vfs::kMaxPath];
+    if (!find_program(name, path)) return false;
+    const char* error = nullptr;
+    proc::Process* p = proc::spawn(path, name, "/initrd", error);
+    if (!p) return false;
+    adopt_orphan(p);
+    return true;
+}
+
+void reap_orphans() {
+    for (auto*& p : g_orphans) {
+        proc::Process* done = nullptr;
+        { IrqGuard guard; if (p && p->finished) { done = p; p = nullptr; } }
+        delete done;
+    }
+}
+
+
 
 } // namespace shell

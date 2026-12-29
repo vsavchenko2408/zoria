@@ -83,6 +83,7 @@ public:
     Window* focused() const { return focused_; }
     bool keys_for_terminal() const { return !focused_ || !focused_->wants_keys(); }
     Rect screen_rect() const;
+    Framebuffer* screen() const { return screen_; }
 
     // Меню "Zoria" у лівому куті верхньої панелі. Дії виконуються поза перериваннями
     // (з update()), тож їм можна звертатися до ACPI, дисків тощо.

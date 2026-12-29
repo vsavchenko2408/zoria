@@ -2,15 +2,25 @@
 // коли з'явиться багатозадачність, стануть окремими процесами.
 #pragma once
 #include "gui.hpp"
+#include "console.hpp"
 
 namespace apps {
 
 // Термінал: вікно, у якому працює консоль і оболонка zoria>.
+// Вікно терміналу: своя консоль і своя оболонка. Таких вікон може бути кілька.
 class TerminalWindow : public gui::Window {
 public:
     TerminalWindow(int64_t x, int64_t y, int64_t w, int64_t h);
+    ~TerminalWindow() override;
     bool take_dirty(gui::Rect& r) override;
+    bool on_close() override;              // закрити: оболонку зупинити, вікно прибрати
+    Console* con() { return con_; }
+    bool closing = false;
+private:
+    Console* con_;
 };
+
+void open_terminal();
 
 // Системний монітор: час, час роботи, пам'ять. Оновлюється щосекунди.
 class SysMonWindow : public gui::Window {

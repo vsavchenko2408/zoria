@@ -48,4 +48,10 @@ private:
     uint64_t dx0_ = 0, dy0_ = 0, dx1_ = 0, dy1_ = 0;
 };
 
-extern Console console;
+// Консолей може бути кілька: у кожного вікна терміналу своя. "console" — консоль
+// поточного потоку (його терміналу), а для потоків без терміналу — системний журнал
+// (до появи робочого столу журнал видно на екрані, потім він пишеться "за кадром").
+extern Console g_log_console;
+Console& current_console();
+Console* panic_console(Framebuffer* screen);   // повноекранна консоль для kernel panic
+#define console (current_console())

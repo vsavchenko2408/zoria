@@ -131,6 +131,8 @@ Thread* spawn(const char* name, EntryFn fn, void* arg, bool critical, uint64_t c
     t->cr3 = cr3;
     t->stack = new uint8_t[kStackSize];
     give_fpu_area(t);
+    // Нові потоки (зокрема програми, запущені з терміналу) друкують туди ж, що й батьківський.
+    if (g_current) { t->con = g_current->con; t->terminal = g_current->terminal; }
     t->kstack_top = (reinterpret_cast<uint64_t>(t->stack + kStackSize)) & ~0xFull;
 
     // Готуємо стек так, ніби потік уже колись зупинився в switch_context:

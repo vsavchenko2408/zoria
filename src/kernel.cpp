@@ -193,8 +193,8 @@ extern "C" [[noreturn]] void kmain() {
     }
     acpi::start();   // ACPI (батарея, кнопка живлення) — у фоновому потоці
     usb::start();    // USB-миша — теж у фоновому потоці
-    shell::start();
-    shell::spawn_thread();
+    // Робочий стіл без терміналу; лише оновлення з флешки одразу показує термінал з ходом роботи.
+    if (installer::update_requested()) apps::open_terminal();
     gui::desktop.update();
 
     // Головний цикл: спимо (hlt), доки переривання не принесе натискання клавіші.
@@ -208,6 +208,7 @@ extern "C" [[noreturn]] void kmain() {
             last_second = second;
             gui::desktop.on_second();
             sched::reap_dead();
+            shell::reap_orphans();
         }
 
         gui::desktop.update();   // перемалювати лише те, що змінилось

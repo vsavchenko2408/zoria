@@ -35,20 +35,60 @@ private:
     int len_ = 0;
 };
 
-TerminalWindow* g_terminal = nullptr;
+constexpr int kMaxTerminals = 8;
+TerminalWindow* g_terminals[kMaxTerminals] = {};
+int g_terminal_serial = 0;
+Framebuffer g_log_surface;   // куди пише системний журнал, коли є робочий стіл (не видно)
+
+// Закриття терміналу — поза перериваннями (зупинити оболонку, звільнити пам'ять).
+void close_pending_terminals() {
+    for (auto*& t : g_terminals) {
+        if (!t || !t->closing) continue;
+        TerminalWindow* w = t;
+        t = nullptr;
+        shell::close(w);
+        gui::desktop.remove(w);
+        delete w;
+    }
+}
 SysMonWindow* g_sysmon = nullptr;
 
 } // namespace
 
 // ---- Термінал -------------------------------------------------------------------
 TerminalWindow::TerminalWindow(int64_t x, int64_t y, int64_t w, int64_t h)
-    : Window("Terminal", x, y, w, h, false) {}
+    : Window("Terminal", x, y, w, h, true), con_(new Console) {
+    con_->init(&content(), 0, 2);
+    con_->flush_hook = [] { gui::desktop.update(); };
+}
+
+TerminalWindow::~TerminalWindow() { delete con_; }
 
 bool TerminalWindow::take_dirty(gui::Rect& r) {
     uint64_t x, y, w, h;
-    if (!console.take_dirty(x, y, w, h)) return false;
+    if (!con_->take_dirty(x, y, w, h)) return false;
     r = {int64_t(x), int64_t(y), int64_t(w), int64_t(h)};
     return true;
+}
+
+bool TerminalWindow::on_close() {
+    closing = true;
+    gui::desktop.defer(close_pending_terminals);
+    return true;
+}
+
+void open_terminal() {
+    int slot = -1;
+    for (int i = 0; i < kMaxTerminals; ++i) if (!g_terminals[i]) { slot = i; break; }
+    if (slot < 0) return;   // і так забагато
+    const gui::Rect area = gui::desktop.screen_rect();
+    const int64_t w = area.w - 360 < 912 ? area.w - 360 : 912;
+    const int64_t h = area.h - 110 < 640 ? area.h - 110 : 640;
+    const int64_t off = 32 * (g_terminal_serial++ % 5);
+    auto* t = new TerminalWindow(16 + off, area.y + 16 + off, w, h);
+    g_terminals[slot] = t;
+    gui::desktop.add(t);
+    shell::open(t->con(), t);
 }
 
 // ---- Системний монітор ------------------------------------------------------------
@@ -221,13 +261,13 @@ void SettingsWindow::on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint
 }
 
 // ---- Пункти меню "Zoria" ----
-void menu_terminal() { gui::desktop.show(g_terminal); }
-void menu_paint()    { shell::request("paint"); }
-void menu_calc()     { shell::request("calc"); }
+void menu_terminal() { open_terminal(); }
+void menu_paint()    { shell::launch("paint"); }
+void menu_calc()     { shell::launch("calc"); }
 void menu_sysmon()   { gui::desktop.show(g_sysmon); }
 void menu_settings() { g_settings->refresh(); gui::desktop.show(g_settings); }
-void menu_reboot()   { shell::request("reboot"); }
-void menu_poweroff() { shell::request("poweroff"); }
+void menu_reboot()   { shell::reboot(); }
+void menu_poweroff() { acpi::poweroff(); }
 
 } // namespace
 
@@ -236,10 +276,8 @@ void start_desktop(Framebuffer* screen) {
     gui::desktop.init(screen, "ZORIA OS  v" ZORIA_VERSION);
     const int64_t sw = int64_t(screen->width()), sh = int64_t(screen->height());
 
-    // Термінал ліворуч (57 колонок по 16 пікселів), монітор праворуч угорі.
-    const int64_t tw = sw - 360 < 912 ? sw - 360 : 912;
-    const int64_t th = sh - 110 < 640 ? sh - 110 : 640;
-    g_terminal = new TerminalWindow(16, 48, tw, th);
+    // Робочий стіл стартує без терміналу: його відкривають з меню (скільки завгодно).
+    (void)sh;
     g_sysmon = new SysMonWindow(sw - 304 - 16, 48);
 
     g_settings = new SettingsWindow((sw - SettingsWindow::kW) / 2, 120);
@@ -247,7 +285,6 @@ void start_desktop(Framebuffer* screen) {
 
     gui::desktop.add(g_settings);
     gui::desktop.add(g_sysmon);
-    gui::desktop.add(g_terminal);  // термінал — зверху і з фокусом
 
     gui::desktop.add_menu_item("Terminal", menu_terminal);
     gui::desktop.add_menu_item("Paint", menu_paint);
@@ -259,8 +296,10 @@ void start_desktop(Framebuffer* screen) {
     gui::desktop.add_menu_item("Restart", menu_reboot);
     gui::desktop.add_menu_item("Power off", menu_poweroff);
 
-    console.init(&g_terminal->content(), 0, 2);
-    console.flush_hook = [] { gui::desktop.update(); };
+    // Системний журнал більше не малює на екран (там тепер робочий стіл).
+    g_log_surface = Framebuffer(new uint32_t[912 * 640], 912, 640, 912 * 4);
+    g_log_console.init(&g_log_surface, 0, 2);
+    g_log_console.flush_hook = nullptr;
 }
 
 SysMonWindow* sysmon() { return g_sysmon; }

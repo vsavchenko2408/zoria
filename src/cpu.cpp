@@ -1,5 +1,6 @@
 #include "cpu.hpp"
 #include "console.hpp"
+#include "gui.hpp"
 #include "pic.hpp"
 #include "timer.hpp"
 #include "keyboard.hpp"
@@ -84,6 +85,9 @@ const char* const kExceptionNames[32] = {
 
 [[noreturn]] void panic(const InterruptFrame* f) {
     if (sched::running() && !sched::current()->critical) kill_faulting_thread(f);
+    // Kernel panic видно завжди: друкуємо прямо на екран, поверх робочого столу.
+    if (sched::running())
+        if (Console* pc = panic_console(gui::desktop.screen())) sched::current()->con = pc;
 
     console.set_color({255, 90, 90});
     console.print("\n\n*** KERNEL PANIC: ").print(kExceptionNames[f->vector])

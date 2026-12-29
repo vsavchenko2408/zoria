@@ -1,8 +1,24 @@
 #include "lock.hpp"
 #include "console.hpp"
+#include "scheduler.hpp"
 #include "serial.hpp"
 
-Console console;
+Console g_log_console;
+
+Console& current_console() {
+    if (sched::running()) {
+        sched::Thread* t = sched::current();
+        if (t && t->con) return *static_cast<Console*>(t->con);
+    }
+    return g_log_console;
+}
+
+Console* panic_console(Framebuffer* screen) {
+    static Console c;
+    if (!screen) return nullptr;
+    c.init(screen, 40, 2);
+    return &c;
+}
 
 void Console::init(Framebuffer* fb, uint64_t top_px, unsigned scale) {
     fb_ = fb;
