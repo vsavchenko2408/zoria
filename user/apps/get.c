@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
         if (s < 0) { printf("get: cannot connect\n"); return 1; }
     }
     char req[700];
-    int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria-get/0.27\r\nConnection: close\r\n\r\n", path, host);
+    int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria-get/0.28\r\nConnection: close\r\n\r\n", path, host);
     if (t) ztls_write(t, req, rl); else tcp_send(s, req, rl);
 
     static char buf[4096];
@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
                 if (c == '\n') { if (nl) { in_body = 1; if (headers_only) { shown = 2500; break; } } nl = 1; }
                 else if (c != '\r') nl = 0;
             }
-            if (c == '\n' || c == '\t' || (c >= 32 && c < 127)) { write(1, &c, 1); ++shown; }
+            if (c == '\n' || c == '\t' || (unsigned char)c >= 32) { write(1, &c, 1); ++shown; }   /* UTF-8 — термінал покаже кирилицю */
         }
     }
     if (t) ztls_close_socket(t); else tcp_close(s);

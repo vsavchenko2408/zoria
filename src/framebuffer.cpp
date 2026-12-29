@@ -1,5 +1,6 @@
 #include "framebuffer.hpp"
 #include "font8x8.hpp"
+#include "font_ext.hpp"
 
 extern "C" void* memmove(void*, const void*, size_t);
 
@@ -30,10 +31,19 @@ void Framebuffer::gradient_rect(uint64_t x, uint64_t y, uint64_t w, uint64_t h,
     }
 }
 
+// Символ Unicode -> байт кодової сторінки Zoria (0 — такої літери немає).
+unsigned char zoria_code(uint32_t cp) {
+    if (cp < 128) return static_cast<unsigned char>(cp);
+    for (int i = 0; i < ZFONT_EXT_COUNT; ++i) if (zfont_ext_cp[i] == cp) return static_cast<unsigned char>(128 + i);
+    return 0;
+}
+
 void Framebuffer::draw_char(uint64_t x, uint64_t y, char ch, Color fg, Color bg, unsigned scale,
                             bool transparent) {
-    const auto index = static_cast<unsigned char>(ch) < 128 ? static_cast<unsigned char>(ch) : '?';
-    const unsigned char* glyph = font8x8_basic[index];
+    // 0x00-0x7F — ASCII, 0x80 і вище — кодова сторінка Zoria (кирилиця тощо, див. tools/font_ext.txt).
+    const auto code = static_cast<unsigned char>(ch);
+    const unsigned char* glyph = code < 128 ? font8x8_basic[code]
+                               : code - 128 < ZFONT_EXT_COUNT ? zfont_ext[code - 128] : font8x8_basic['?'];
     for (unsigned row = 0; row < 8; ++row) {
         for (unsigned col = 0; col < 8; ++col) {
             // У цьому шрифті молодший біт — це лівий піксель рядка.

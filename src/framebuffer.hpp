@@ -58,3 +58,6 @@ private:
     uint32_t* pixels_ = nullptr;
     uint64_t width_ = 0, height_ = 0, pitch_ = 0; // pitch_ — у пікселях
 };
+
+// Символ Unicode -> байт кодової сторінки Zoria для draw_char (0 — немає в шрифті).
+unsigned char zoria_code(uint32_t cp);

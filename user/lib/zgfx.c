@@ -1,5 +1,6 @@
 #include "../include/zgfx.h"
 #include "font8x8.h"
+#include "font_ext.h"
 
 int gfx_open(canvas* c, const char* title, int w, int h) {
     c->w = w; c->h = h;
@@ -73,16 +74,59 @@ void gfx_line(canvas* c, int x0, int y0, int x1, int y1, int thickness, uint32_t
     }
 }
 
+int gfx_code(int cp) {
+    if (cp >= 0 && cp < 128) return cp;
+    for (int i = 0; i < ZFONT_EXT_COUNT; ++i) if (zfont_ext_cp[i] == cp) return 128 + i;
+    return 0;
+}
+
+static void draw_glyph(canvas* c, int x, int y, int code, uint32_t color, int scale) {
+    const unsigned char* g = code < 128 ? font8x8_basic[code]
+                           : code - 128 < ZFONT_EXT_COUNT ? zfont_ext[code - 128] : font8x8_basic['?'];
+    for (int row = 0; row < 8; ++row) {
+        unsigned bits = g[row];
+        for (int col = 0; bits; ++col, bits >>= 1)
+            if (bits & 1) {
+                int run = 1;                               /* суцільний відрізок — одним прямокутником */
+                while ((bits >> run) & 1) ++run;
+                gfx_fill_rect(c, x + col * scale, y + row * scale, run * scale, scale, color);
+                bits >>= run - 1; col += run - 1;
+            }
+    }
+}
+
+int gfx_utf8_next(const char** sp) {
+    const unsigned char* s = (const unsigned char*)*sp;
+    int cp = s[0], n = 1;
+    if (s[0] >= 0xC0 && s[0] < 0xE0 && (s[1] & 0xC0) == 0x80) { cp = ((s[0] & 0x1F) << 6) | (s[1] & 0x3F); n = 2; }
+    else if (s[0] >= 0xE0 && s[0] < 0xF0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+        cp = ((s[0] & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F); n = 3;
+    } else if (s[0] >= 0xF0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
+        cp = ((s[0] & 0x07) << 18) | ((s[1] & 0x3F) << 12) | ((s[2] & 0x3F) << 6) | (s[3] & 0x3F); n = 4;
+    } else if (s[0] >= 0x80) cp = '?';
+    *sp += n;
+    return cp;
+}
+
 int gfx_text(canvas* c, int x, int y, const char* s, uint32_t color, int scale) {
     int start = x;
-    for (; *s; ++s) {
-        unsigned char ch = (unsigned char)*s;
-        const unsigned char* g = font8x8_basic[ch < 128 ? ch : '?'];
-        for (int row = 0; row < 8; ++row)
-            for (int col = 0; col < 8; ++col)
-                if (g[row] & (1 << col))
-                    gfx_fill_rect(c, x + col * scale, y + row * scale, scale, scale, color);
+    while (*s) {
+        int cp = gfx_utf8_next(&s);
+        int code = gfx_code(cp);
+        draw_glyph(c, x, y, code ? code : '?', color, scale);
         x += 8 * scale;
     }
     return x - start;
+}
+
+int gfx_text8(canvas* c, int x, int y, const char* s, uint32_t color, int scale) {
+    int start = x;
+    for (; *s; ++s, x += 8 * scale) draw_glyph(c, x, y, (unsigned char)*s, color, scale);
+    return x - start;
+}
+
+int gfx_text_width(const char* s, int scale) {
+    int n = 0;
+    while (*s) { gfx_utf8_next(&s); ++n; }
+    return n * 8 * scale;
 }

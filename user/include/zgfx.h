@@ -23,7 +23,14 @@ void gfx_fill_rect(canvas* c, int x, int y, int w, int h, uint32_t color);
 void gfx_rect(canvas* c, int x, int y, int w, int h, uint32_t color);           /* контур */
 void gfx_line(canvas* c, int x0, int y0, int x1, int y1, int thickness, uint32_t color);
 void gfx_fill_circle(canvas* c, int cx, int cy, int r, uint32_t color);
-/* Текст шрифтом 8x8, збільшеним у scale разів. Повертає ширину в пікселях. */
+/* Текст шрифтом 8x8, збільшеним у scale разів. Повертає ширину в пікселях.
+ * s — UTF-8: латиниця, кирилиця (укр./рос.), данські й інші поширені літери, лапки, тире. */
 int  gfx_text(canvas* c, int x, int y, const char* s, uint32_t color, int scale);
+int  gfx_text_width(const char* s, int scale);         /* ширина UTF-8 рядка в пікселях */
+/* Кодова сторінка Zoria: один байт на літеру (0x80+ — кирилиця тощо). Зручно, коли текст
+ * треба різати й міряти побайтово, як у браузері. */
+int  gfx_code(int cp);                                  /* символ Unicode -> байт; 0 — немає в шрифті */
+int  gfx_text8(canvas* c, int x, int y, const char* s, uint32_t color, int scale);
+int  gfx_utf8_next(const char** s);                     /* наступний символ UTF-8, рядок зсувається */
 
 #endif

@@ -161,6 +161,30 @@ void Console::newline() {
 Console& Console::print(char c) {
     IrqGuard guard; // захист від втручання інших потоків
     if (view_) back_to_live();
+    // UTF-8: кілька байтів складаються в один символ, який показуємо літерою з кодової сторінки Zoria.
+    const unsigned char b = static_cast<unsigned char>(c);
+    if (b >= 0x80) {
+        serial::put(c);
+        if ((b & 0xC0) == 0x80 && utf8_need_ > 0) {
+            utf8_cp_ = (utf8_cp_ << 6) | (b & 0x3F);
+            if (--utf8_need_ > 0) return *this;
+            const unsigned char code = zoria_code(utf8_cp_);
+            c = static_cast<char>(code ? code : '?');
+        } else {
+            if ((b & 0xE0) == 0xC0) { utf8_cp_ = b & 0x1F; utf8_need_ = 1; }
+            else if ((b & 0xF0) == 0xE0) { utf8_cp_ = b & 0x0F; utf8_need_ = 2; }
+            else if ((b & 0xF8) == 0xF0) { utf8_cp_ = b & 0x07; utf8_need_ = 3; }
+            else utf8_need_ = 0;
+            return *this;
+        }
+        if (!fb_) return *this;
+        if (col_ >= cols_) newline();
+        cells_[row_][col_] = {c, fg_};
+        draw_cell(col_, row_);
+        ++col_;
+        return *this;
+    }
+    utf8_need_ = 0;
     if (c == '\n') { newline(); return *this; }
     serial::put(c);
     if (!fb_) return *this;

@@ -53,7 +53,8 @@ int64_t sys_write(proc::Process* p, uint64_t fd, uint64_t buf, uint64_t len) {
         for (uint64_t i = 0; i < len; ++i) {
             const char c = data[i];
             if (c == '\b') console.backspace();
-            else console.print((c == '\n' || (c >= ' ' && c <= '~')) ? c : (c == '\t' ? ' ' : '?'));
+            // Байти 0x80+ — UTF-8 (консоль складає їх у літери кирилиці тощо).
+            else console.print((c == '\n' || (c >= ' ' && c <= '~') || (c & 0x80)) ? c : (c == '\t' ? ' ' : '?'));
         }
         if (fd == STDERR) console.set_color({220, 220, 220});
         return int64_t(len);

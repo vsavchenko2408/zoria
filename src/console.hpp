@@ -54,6 +54,8 @@ private:
     unsigned scale_ = 1;
     Color fg_{220, 220, 220};
     Color bg_{16, 18, 28};
+    uint32_t utf8_cp_ = 0;                 // UTF-8: символ, що збирається з кількох байтів
+    int utf8_need_ = 0;
     Cell* hist_ = nullptr;                 // kHistory x kMaxCols, кільце
     uint64_t hist_count_ = 0, hist_next_ = 0, view_ = 0;
     bool dirty_ = false;

@@ -119,7 +119,9 @@ static int add_link(const char* href) {
     return g_nlinks++;
 }
 
-/* ---------- UTF-8 і сутності HTML -> ASCII (шрифт поки лише латинський) ---------- */
+/* ---------- UTF-8 і сутності HTML -> текст сторінки ----------
+ * Текст сторінки зберігаємо в кодовій сторінці Zoria: один байт на літеру (ASCII або 0x80+ —
+ * кирилиця, данські літери, лапки, тире; див. tools/font_ext.txt). Так ширина слова = байти * 8. */
 static int g_latin1 = 0;   /* сторінка в ISO-8859-1 / windows-1252, а не UTF-8 */
 
 static int decode_utf8(const unsigned char* s, int* cp) {
@@ -141,10 +143,14 @@ static int decode_utf8(const unsigned char* s, int* cp) {
     *cp = '?'; return 1;
 }
 
-/* Символ Unicode -> рядок ASCII (наближено). */
+/* Символ Unicode -> текст: літера зі шрифту Zoria, інакше наближено латиницею. */
 static const char* ascii_for(int cp, char* tmp) {
     if ((cp >= 32 && cp < 127) || cp == '\n' || cp == '\t' || cp == '\r' || cp == '\f') { tmp[0] = (char)cp; tmp[1] = 0; return tmp; }
     if (cp < 32) return "";
+    if (cp >= 128) {                                  /* є в шрифті Zoria — один байт */
+        int code = gfx_code(cp);
+        if (code) { tmp[0] = (char)code; tmp[1] = 0; return tmp; }
+    }
     switch (cp) {
         case 0xA0: return " ";
         case 0xAD: case 0x200B: case 0x200C: case 0x200D: case 0xFEFF: return "";   /* невидимі */
@@ -161,10 +167,6 @@ static const char* ascii_for(int cp, char* tmp) {
         case 0xB0: return "deg";
         case 0xD7: return "x";
         case 0x2192: return "->";
-        case 0xE6: return "ae"; case 0xC6: return "AE";       /* данські літери */
-        case 0xF8: return "oe"; case 0xD8: return "OE";
-        case 0xE5: return "aa"; case 0xC5: return "AA";
-        case 0xDF: return "ss";
         case 0x2190: return "<-";
     }
     /* Латиниця з діакритикою — без позначок. */
@@ -172,7 +174,7 @@ static const char* ascii_for(int cp, char* tmp) {
         static const char* map = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
         tmp[0] = map[cp - 0xC0]; tmp[1] = 0; return tmp;
     }
-    /* Кирилиця — транслітерацією (шрифт поки без кирилиці). */
+    /* Кирилиця, якої немає в шрифті (наприклад, з інших мов), — транслітерацією. */
     if (cp >= 0x410 && cp <= 0x44F) {
         static const char* cyr[] = {"A","B","V","H","D","E","Zh","Z","Y","Y","K","L","M","N","O","P","R","S","T","U","F","Kh","Ts","Ch","Sh","Shch","","Y","","E","Yu","Ya"};
         const int i = (cp - 0x410) % 32;
@@ -465,7 +467,7 @@ static void draw_bar(void) {
 
 static void draw_status(void) {
     gfx_fill_rect(&cv, 0, H - STATUS, W, STATUS, C_BAR);
-    gfx_text(&cv, 8, H - STATUS + 6, g_status, RGB(200, 195, 225), 1);
+    gfx_text8(&cv, 8, H - STATUS + 6, g_status, RGB(200, 195, 225), 1);
     gfx_show(&cv, 0, H - STATUS, W, STATUS);
 }
 
@@ -485,8 +487,8 @@ static void draw_page(void) {
         memcpy(tmp, g_text + w->text, (size_t)n); tmp[n] = 0;
         int ty = y + (w->h - 8 * sc) / 2;
         if (ty < VIEW_Y || ty + 8 * sc > VIEW_Y + VIEW_H) continue;
-        gfx_text(&cv, w->x, ty, tmp, col, sc);
-        if (w->style & ST_BOLD) gfx_text(&cv, w->x + 1, ty, tmp, col, sc);
+        gfx_text8(&cv, w->x, ty, tmp, col, sc);
+        if (w->style & ST_BOLD) gfx_text8(&cv, w->x + 1, ty, tmp, col, sc);
         if (w->style & ST_LINK) gfx_fill_rect(&cv, w->x, ty + 8 * sc + 1, n * 8 * sc, 1, col);
         /* Пробіл між словами одного посилання теж підкреслюємо. */
         if ((w->style & ST_LINK) && i > 0 && w->space_before && !w->brk && g_words[i - 1].link == w->link)
@@ -609,7 +611,7 @@ static int http_get(const Url* u, char** body, int* status, char* location, char
     }
     char req[1600];
     int rl = snprintf(req, sizeof req,
-        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria/0.27 (web)\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.1\r\n"
+        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria/0.28 (web)\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.1\r\n"
         "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", u->path, u->host);
     if (tls) ztls_write(tls, req, rl); else tcp_send(s, req, rl);
     if (!g_resp) g_resp = (char*)malloc(MAX_PAGE + 1);

@@ -427,9 +427,9 @@ void cmd_cat(const char* arg) {
         if (n <= 0) break;
         for (int64_t i = 0; i < n; ++i) {
             const char c = buf[i];
-            if (c == '\n' || (c >= ' ' && c <= '~')) console.print(c);
+            if (c == '\n' || (c >= ' ' && c <= '~') || (c & 0x80)) console.print(c);   // 0x80+ — UTF-8
             else if (c == '\t') console.print("    ");
-            else if (c != '\r') console.print('.');      // не-ASCII (наприклад, кирилиця) — поки крапкою
+            else if (c != '\r') console.print('.');
             last_newline = c == '\n';
         }
         offset += uint64_t(n);
@@ -862,7 +862,7 @@ void cmd_http(const char* arg) {
         if (got <= 0) break;
         for (int64_t k = 0; k < got && shown < 1200; ++k, ++shown) {
             const char c = buf[k];
-            if (c == '\n' || (c >= ' ' && c <= '~')) console.print(c);
+            if (c == '\n' || (c >= ' ' && c <= '~') || (c & 0x80)) console.print(c);
         }
         total += uint64_t(got);
     }

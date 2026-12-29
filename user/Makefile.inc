@@ -19,7 +19,7 @@ build/user/zmath.o: user/lib/zmath.c user/include/zoria.h
 	@mkdir -p build/user
 	$(USER_CC) $(USER_CFLAGS) -c $< -o $@
 
-build/user/zgfx.o: user/lib/zgfx.c user/include/zgfx.h user/include/zoria.h user/lib/font8x8.h
+build/user/zgfx.o: user/lib/zgfx.c user/include/zgfx.h user/include/zoria.h user/lib/font8x8.h user/lib/font_ext.h
 	@mkdir -p build/user
 	$(USER_CC) $(USER_CFLAGS) -c $< -o $@
 
