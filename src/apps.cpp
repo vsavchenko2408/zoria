@@ -1,5 +1,6 @@
 #include "version.hpp"
 #include "apps.hpp"
+#include "perms.hpp"
 #include "cpufreq.hpp"
 #include "power.hpp"
 #include "console.hpp"
@@ -412,6 +413,68 @@ void SettingsWindow::on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint
         if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) gui::desktop.defer(b.action);
 }
 
+// ---- Запит дозволу: вікно ядра (програма не може його підробити чи натиснути) ----
+class PermissionWindow : public gui::Window {
+public:
+    static constexpr int64_t kW = 520, kH = 176;
+    PermissionWindow(int64_t x, int64_t y) : Window("Permission", x, y, kW, kH, true) {}
+    struct Btn { int64_t x, y, w, h; const char* label; int answer; };
+    static constexpr Btn kBtns[3] = {{16, 120, 150, 40, "Allow once", 1}, {182, 120, 172, 40, "Always allow", 2}, {370, 120, 134, 40, "Deny", 3}};
+
+    void refresh() {
+        Framebuffer& c = content();
+        const perms::Request& r = perms::request();
+        c.fill({30, 28, 44});
+        c.fill_rect(0, 0, kW, 4, {255, 140, 60});
+        Text t; t << "The program \"" << r.who << "\"";
+        c.draw_text(16, 18, t.c_str(), {255, 255, 255}, 2);
+        c.draw_text(16, 50, "wants to:", {170, 170, 200}, 1);
+        c.draw_text(16, 66, r.what, {255, 200, 120}, 2);
+        c.draw_text(16, 96, "Only allow what you expect this program to do.", {140, 140, 170}, 1);
+        for (const auto& b : kBtns) {
+            c.fill_rect(b.x, b.y, b.w, b.h, b.answer == 3 ? Color{150, 52, 40} : Color{70, 64, 96});
+            uint64_t n = 0; while (b.label[n]) ++n;
+            c.draw_text(b.x + (b.w - int64_t(n) * 8) / 2, b.y + 16, b.label, {255, 255, 255}, 1);
+        }
+        mark_dirty({0, 0, kW, kH});
+    }
+    bool take_dirty(gui::Rect& r) override {
+        if (!dirty_) return false;
+        dirty_ = false;
+        r = dirty_rect_;
+        return true;
+    }
+    void on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_t) override {
+        if (kind != MouseDown) return;
+        for (const auto& b : kBtns)
+            if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) { answer(b.answer); return; }
+    }
+    bool on_close() override { answer(3); return true; }
+private:
+    static void hide();
+    void answer(int a) {
+        perms::Request& r = perms::request();
+        if (r.active && r.answer == 0) r.answer = a;
+        gui::desktop.defer(hide);
+    }
+};
+constexpr PermissionWindow::Btn PermissionWindow::kBtns[3];
+PermissionWindow* g_permwin = nullptr;
+void PermissionWindow::hide() { if (g_permwin && g_permwin->visible) gui::desktop.toggle(g_permwin); }
+
+void show_permission() {
+    if (!g_permwin) {
+        const gui::Rect a = gui::desktop.screen_rect();
+        g_permwin = new PermissionWindow(a.x + (a.w - PermissionWindow::kW) / 2, a.y + (a.h - PermissionWindow::kH) / 3);
+        g_permwin->visible = false;
+        gui::desktop.add(g_permwin);
+        if (g_permwin->visible) gui::desktop.toggle(g_permwin);
+    }
+    g_permwin->refresh();
+    gui::desktop.show(g_permwin);
+}
+void permission_hook() { gui::desktop.defer(show_permission); }
+
 // ---- Пункти меню "Zoria" ----
 void menu_terminal() { open_terminal(); }
 void menu_paint()    { shell::launch("paint"); }
@@ -750,6 +813,7 @@ void start_desktop(Framebuffer* screen) {
 
     // Робочий стіл стартує без терміналу: його відкривають з меню (скільки завгодно).
     (void)sh;
+    perms::set_dialog_hook(permission_hook);
     g_sysmon = new SysMonWindow(sw - 304 - 16, 48);
 
     g_settings = new SettingsWindow((sw - SettingsWindow::kW) / 2, 120);
@@ -799,6 +863,12 @@ void run_autostart() {
         for (int k = 0; f[k]; ++k) path[n++] = f[k];
         path[n] = 0;
         wifi::set_store(path);
+        n = 0;
+        for (; g_config_dir[n]; ++n) path[n] = g_config_dir[n];
+        const char* pf = "/permissions";
+        for (int k = 0; pf[k]; ++k) path[n++] = pf[k];
+        path[n] = 0;
+        perms::set_store(path);          // "Always allow" — поруч із ключем Wi-Fi, програмам недоступно
     }
     for (const auto& it : g_auto) {
         if (it.key[0] == 'm') { if (!it.on && g_sysmon->visible) gui::desktop.toggle(g_sysmon); }

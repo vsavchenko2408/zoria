@@ -36,8 +36,9 @@ done  v0.30 forms in web, Ukrainian keyboard layout
 done  v0.31 text cursor in address bar and forms, clearer network errors in web
 next  web: keep-alive and faster TCP, CSS colours and backgrounds, WebP, SVG
 After the browser - what makes Zoria not a Linux clone:
-next  sandbox: each program gets explicit permissions (network, folders);
+done  v0.32 sandbox: each program gets explicit permissions (network, folders);
       Zoria asks you when a program wants more
+next  signed updates (Ed25519), fuzzing of network parsers (HTML, TLS, TCP, Wi-Fi)
 next  object shell: commands pass tables of objects, not text
       (files /home | where size > 1MB | sort date)
 Later:

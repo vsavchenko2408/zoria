@@ -1,0 +1,19 @@
+# Права вбудованих програм Zoria (пісочниця). Файл лише для читання: він у initrd.
+# Формат: програма  право  право ...
+#   net          — інтернет (DNS і з'єднання)
+#   wifi         — список мереж Wi-Fi і підключення
+#   spawn        — запускати інші програми
+#   read:/тека   — читати файли в теці (і глибше)
+#   rw:/тека     — читати й змінювати файли в теці
+#   /usb*, /hd*  — "*" у кінці: усі теки, що так починаються (усі флешки, усі диски)
+# Чого тут немає — програма попросить, і Zoria запитає вас у вікні.
+# Тека налаштувань /hdXpY/zoria (там і ключ Wi-Fi) недоступна жодній програмі.
+
+web       net  read:/initrd/etc
+get       net  read:/initrd/etc
+files     spawn  rw:/home  rw:/usb*  rw:/hd*  read:/initrd
+notes     rw:/home  rw:/usb*
+paint     rw:/home
+sysinfo   read:/home  read:/initrd  read:/usb*
+wifipass  wifi
+calc

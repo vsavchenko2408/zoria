@@ -118,7 +118,7 @@ void cmd_help() {   // терміналу 57 колонок — кожен ря�
     console.print("Commands:\n");
     console.set_color(kText);
     console.print("  files   ls cd cat pwd mkdir touch rm cp df echo\n")
-           .print("  system  info fetch mem ps kill pci disks usb uptime\n")
+           .print("  system  info fetch mem ps perms kill pci disks usb uptime\n")
            .print("  power   battery  cpu [auto|fast|slow]  brightness N\n")
            .print("  screen  clear  sysmon\n")
            .print("  network net  wifi [scan]  ping HOST  dns NAME\n")
@@ -334,6 +334,43 @@ const char* state_name(sched::State st) {
         case sched::State::Dead:     return "dead    ";
     }
     return "?";
+}
+
+// perms — права запущених програм і збережені "Always allow"; perms forget NAME|all
+void cmd_perms(const char* arg) {
+    while (*arg == ' ') ++arg;
+    if (arg[0] == 'f' && arg[1] == 'o' && arg[2] == 'r' && arg[3] == 'g' && arg[4] == 'e' && arg[5] == 't') {
+        const char* name = arg + 6;
+        while (*name == ' ') ++name;
+        if (!*name) { console.print("usage: perms forget NAME   (or: perms forget all)\n"); return; }
+        const int n = perms::forget(name);
+        console.print("Removed ").dec(uint64_t(n)).print(n == 1 ? " saved permission.\n" : " saved permissions.\n");
+        return;
+    }
+    console.set_color(kAccent);
+    console.print("Running programs and what they may do:\n");
+    console.set_color(kText);
+    struct Row { char name[24]; char what[200]; };
+    static Row rows[32];
+    int n = 0;
+    {
+        IrqGuard g;
+        for (int i = 0; i < sched::count() && n < 32; ++i) {
+            const sched::Thread* t = sched::at(i);
+            if (!t->process) continue;
+            const auto* pr = static_cast<const proc::Process*>(t->process);
+            for (int k = 0; k < 24; ++k) rows[n].name[k] = pr->name[k];
+            perms::describe(pr->perms, rows[n].what, sizeof rows[n].what);
+            ++n;
+        }
+    }
+    if (!n) console.print("  (no programs running)\n");
+    for (int i = 0; i < n; ++i) console.print("  ").print(rows[i].name).print(": ").print(rows[i].what).print("\n");
+    console.set_color(kAccent);
+    console.print("Saved with \"Always allow\":\n");
+    console.set_color(kText);
+    perms::list_saved([](const char* t) { console.print(t).print("\n"); });
+    console.print("Built-in programs: /initrd/etc/permissions.  perms forget NAME — take back.\n");
 }
 
 void cmd_ps() {
@@ -943,6 +980,7 @@ void execute(const char* line) {
     else if (equals(line, "pwd"))     console.print(g_cwd).print('\n');
     else if (equals(line, "disks"))   storage::print_disks();
     else if (equals(line, "ps"))      cmd_ps();
+    else if ((args = match(line, "perms"))) cmd_perms(args);
     else if ((args = match(line, "kill"))) cmd_kill(args);
     else if (equals(line, "sysmon"))  gui::desktop.toggle(apps::sysmon());
     else if (equals(line, "mem"))     cmd_mem();

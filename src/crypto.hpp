@@ -17,6 +17,7 @@ struct Sha1 {
     void final(uint8_t out[20]);
 };
 void sha1(const void* data, size_t n, uint8_t out[20]);
+void sha256(const void* data, size_t n, uint8_t out[32]);
 void hmac_sha1(const uint8_t* key, size_t key_len, const void* data, size_t n, uint8_t out[20]);
 // HMAC над кількома шматками даних підряд.
 void hmac_sha1_v(const uint8_t* key, size_t key_len, const void* const* parts, const size_t* lens, int count, uint8_t out[20]);

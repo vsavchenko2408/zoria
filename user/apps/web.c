@@ -1067,6 +1067,7 @@ static int http_get(const Url* u, char** body, int* status, char* location, char
             return net_fail("The site name has non-Latin letters, Zoria cannot open such names yet. Wrong keyboard layout? Alt+Shift switches it.");
     const int dns = net_resolve(u->host, ip);
     if (dns == NET_E_OFFLINE) return net_fail("No network. Connect to Wi-Fi first.");
+    if (dns == E_DENIED) return net_fail("Zoria did not allow this program to use the internet.");
     if (dns == NET_E_NOREPLY) return net_fail("The network is up, but the DNS server does not answer. Try again.");
     if (dns != 0) return net_fail("There is no site with this name. Check the address for typos.");
     snprintf(msg, sizeof msg, "Connecting to %s (%d.%d.%d.%d)...", u->host, ip[0], ip[1], ip[2], ip[3]); set_status(msg);

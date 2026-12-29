@@ -27,7 +27,9 @@ int main(int argc, char** argv) {
     const char* path = *url ? url : "/";
 
     unsigned char ip[4];
-    if (net_resolve(host, ip) != 0) { printf("get: cannot find %s (DNS)\n", host); return 1; }
+    int dns = net_resolve(host, ip);
+    if (dns == E_DENIED) { printf("get: not allowed to use the internet (see: perms)\n"); return 1; }
+    if (dns != 0) { printf("get: cannot find %s (DNS)\n", host); return 1; }
     long t0 = uptime_ms();
     ztls* t = 0; int s = -1;
     if (https) {

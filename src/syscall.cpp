@@ -21,7 +21,7 @@ namespace syscall {
 
 namespace {
 
-constexpr int64_t E_FAIL = -1, E_BADPTR = -2, E_BADFD = -3, E_NOENT = -4, E_NOSPACE = -5;
+constexpr int64_t E_FAIL = -1, E_BADPTR = -2, E_BADFD = -3, E_NOENT = -4, E_NOSPACE = -5;   // E_DENIED (-6) — з abi/syscalls.h
 constexpr uint64_t kUserLimit = 0x0000800000000000ull;
 
 // Вказівник з програми мусить лежати в її половині адресного простору.
@@ -103,6 +103,7 @@ int64_t sys_read(proc::Process* p, uint64_t fd, uint64_t buf, uint64_t len) {
 int64_t sys_open(proc::Process* p, uint64_t path_ptr, uint64_t mode) {
     char path[vfs::kMaxPath];
     if (!user_path(p, path_ptr, path)) return E_BADPTR;
+    if (!perms::need_path(p->perms, path, mode != OPEN_READ)) return E_DENIED;   // пісочниця
     int fd = 3;                                       // 0, 1, 2 — стандартні потоки
     while (fd < proc::kMaxFds && p->files[fd].used) ++fd;
     if (fd == proc::kMaxFds) return E_FAIL;
@@ -145,6 +146,7 @@ int64_t sys_listdir(proc::Process* p, uint64_t path_ptr, uint64_t buf, uint64_t 
     char path[vfs::kMaxPath];
     if (!user_path(p, path_ptr, path)) return E_BADPTR;
     if (!user_range(buf, len)) return E_BADPTR;
+    if (!perms::may_list(p->perms, path)) return E_DENIED;
     ListCtx ctx{reinterpret_cast<char*>(buf), len, 0};
     const bool ok = vfs::list(path, [](const vfs::Entry& e, void* c) {
         auto* x = static_cast<ListCtx*>(c);
@@ -185,18 +187,23 @@ void dispatch(InterruptFrame* f) {
         case SYS_LISTDIR: r = sys_listdir(p, a, b, c); break;
         case SYS_MKDIR: {
             char path[vfs::kMaxPath];
-            r = user_path(p, a, path) ? (vfs::mkdir(path) ? 0 : E_FAIL) : E_BADPTR;
+            if (!user_path(p, a, path)) r = E_BADPTR;
+            else if (!perms::need_path(p->perms, path, true)) r = E_DENIED;
+            else r = vfs::mkdir(path) ? 0 : E_FAIL;
             break;
         }
         case SYS_REMOVE: {
             char path[vfs::kMaxPath];
-            r = user_path(p, a, path) ? (vfs::remove(path) ? 0 : E_FAIL) : E_BADPTR;
+            if (!user_path(p, a, path)) r = E_BADPTR;
+            else if (!perms::need_path(p->perms, path, true)) r = E_DENIED;
+            else r = vfs::remove(path) ? 0 : E_FAIL;
             break;
         }
         case SYS_STAT: {
             char path[vfs::kMaxPath];
             vfs::Entry e;
             if (!user_path(p, a, path) || !user_range(b, 16)) { r = E_BADPTR; break; }
+            if (!perms::can_see(p->perms, path)) { r = E_NOENT; break; }   // без запиту: лише видимі теки
             if (!vfs::stat(path, e)) { r = E_NOENT; break; }
             auto* out = reinterpret_cast<uint64_t*>(b);
             out[0] = e.size;
@@ -207,6 +214,7 @@ void dispatch(InterruptFrame* f) {
         case SYS_SPAWN: {
             char path[vfs::kMaxPath], args[256];
             if (!user_path(p, a, path)) { r = E_BADPTR; break; }
+            if (!perms::need_cap(p->perms, perms::Spawn)) { r = E_DENIED; break; }
             // Аргументи: копіюємо обережно (до 255 символів), за замовчуванням — сам шлях.
             int n = 0;
             if (b && user_range(b, 1)) {
@@ -226,6 +234,7 @@ void dispatch(InterruptFrame* f) {
         case SYS_WIN_RESIZABLE: r = userwin::set_resizable(p, a, b); break;
         case SYS_WIFI_NETWORK: {
             if (!user_range(b, sizeof(zwifi_net))) { r = E_BADPTR; break; }
+            if (!perms::need_cap(p->perms, perms::Wifi)) { r = E_DENIED; break; }
             static wifi::Network nets[32];
             const int n = wifi::networks(nets, 32);
             if (int64_t(a) < 0 || int64_t(a) >= n) { r = E_FAIL; break; }
@@ -246,6 +255,7 @@ void dispatch(InterruptFrame* f) {
                 for (; n < 127 && user_range(a + uint64_t(n), 1) && src[n]; ++n) name[n] = src[n];
                 name[n] = 0;
             }
+            if (!perms::need_cap(p->perms, perms::Net)) { r = E_DENIED; break; }
             uint32_t ip;
             net::ResolveError why;
             if (!net::resolve(name, ip, &why)) {
@@ -259,6 +269,7 @@ void dispatch(InterruptFrame* f) {
         }
         case SYS_TCP_CONNECT: {
             if (!user_range(a, 4)) { r = E_BADPTR; break; }
+            if (!perms::need_cap(p->perms, perms::Net)) { r = E_DENIED; break; }
             const auto* ipb = reinterpret_cast<const uint8_t*>(a);
             const uint32_t ip = ipb[0] | (ipb[1] << 8) | (ipb[2] << 16) | (uint32_t(ipb[3]) << 24);
             uint32_t timeout = uint32_t(c) ? uint32_t(c) : 10000;
@@ -289,6 +300,7 @@ void dispatch(InterruptFrame* f) {
             break;
         }
         case SYS_WIFI_CONNECT: {
+            if (!perms::need_cap(p->perms, perms::Wifi)) { r = E_DENIED; break; }
             char pass[64];
             int n = 0;
             if (b && user_range(b, 1)) {

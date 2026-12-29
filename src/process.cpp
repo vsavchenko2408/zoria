@@ -151,6 +151,8 @@ Process* spawn(const char* path, const char* args, const char* cwd, const char*&
         uint8_t* mem;
         if (!map_zeroed(space, v, vmm::Writable | vmm::NoExecute, mem)) return fail("out of memory");
     }
+    auto* ps = new perms::Set;                   // права — за таблицею й збереженими дозволами (за відбитком файлу)
+    perms::for_program(path, file, e.size, *ps);
     delete[] file;
 
     auto* p = new Process{};
@@ -159,6 +161,8 @@ Process* spawn(const char* path, const char* args, const char* cwd, const char*&
     copy_str(p->name, name, sizeof(p->name));
     copy_str(p->cwd, cwd, vfs::kMaxPath);
     copy_str(p->args, args, sizeof(p->args));
+    p->perms = *ps;
+    delete ps;
     p->space = space;
     p->entry = entry;
     p->brk_start = p->brk = (top + kPage - 1) & ~(kPage - 1);

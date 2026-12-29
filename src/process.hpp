@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include "vfs.hpp"
 #include "scheduler.hpp"
+#include "perms.hpp"
 
 namespace proc {
 
@@ -31,6 +32,7 @@ struct Process {
     OpenFile files[kMaxFds];
     void* window;                 // вікно програми (userwin), якщо вона його відкрила
     uint32_t sockets;             // з'єднання TCP програми (біт на номер) — закрити при виході
+    perms::Set perms;             // що програмі дозволено (пісочниця)
 };
 
 // Завантажити ELF і запустити. error — опис помилки, якщо повернуто nullptr.
