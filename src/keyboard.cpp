@@ -98,6 +98,11 @@ void on_irq() {
             case 0x50: push(KeyDown); break;
             case 0x4B: push(KeyLeft); break;
             case 0x4D: push(KeyRight); break;
+            case 0x47: push(KeyHome); break;
+            case 0x4F: push(KeyEnd); break;
+            case 0x53: push(KeyDelete); break;
+            case 0x49: push(KeyPageUp); break;
+            case 0x51: push(KeyPageDown); break;
             default: break;
         }
         return;

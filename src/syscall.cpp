@@ -247,7 +247,11 @@ void dispatch(InterruptFrame* f) {
                 name[n] = 0;
             }
             uint32_t ip;
-            if (!net::resolve(name, ip)) { r = E_FAIL; break; }
+            net::ResolveError why;
+            if (!net::resolve(name, ip, &why)) {
+                r = why == net::ResolveError::Offline ? NET_E_OFFLINE : why == net::ResolveError::NoName ? NET_E_NONAME : NET_E_NOREPLY;
+                break;
+            }
             auto* out = reinterpret_cast<uint8_t*>(b);
             for (int i = 0; i < 4; ++i) out[i] = uint8_t(ip >> (8 * i));
             r = 0;

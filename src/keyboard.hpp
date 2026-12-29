@@ -6,9 +6,10 @@
 namespace keyboard {
 
 // Символи: ASCII або код Unicode (кирилиця — 0x400 і вище, у розкладці "UK").
-// Спеціальні клавіші, що не мають символу (значення 0x100..0x103).
+// Спеціальні клавіші, що не мають символу (значення 0x100..0x108, як KEY_* в abi/syscalls.h).
 enum Key : int {
     KeyUp = 0x100, KeyDown, KeyLeft, KeyRight,
+    KeyHome, KeyEnd, KeyDelete, KeyPageUp, KeyPageDown,
 };
 
 void init();

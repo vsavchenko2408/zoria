@@ -36,7 +36,7 @@
 #define SYS_WIFI_CONNECT 21  /* (int index, const char* password) -> 0: почати підключення   */
 
 /* Мережа (TCP-клієнт). IP-адреса — 4 байти a.b.c.d у тому ж порядку. */
-#define SYS_NET_RESOLVE 22   /* (const char* name, unsigned char ip[4]) -> 0          */
+#define SYS_NET_RESOLVE 22   /* (const char* name, unsigned char ip[4]) -> 0 або NET_E_* */
 #define SYS_TCP_CONNECT 23   /* (const unsigned char ip[4], int port, int timeout_ms) -> номер з'єднання */
 #define SYS_TCP_SEND    24   /* (int s, const void* buf, long len) -> скільки відправлено */
 #define SYS_TCP_RECV    25   /* (int s, void* buf, long len, int timeout_ms) -> байтів; 0 — сервер закрив; -5 — нічого за час */
@@ -48,6 +48,11 @@ struct zwifi_net {
     int secured;     /* потрібен пароль */
     int saved;       /* пароль уже збережено */
 };
+
+/* Чому SYS_NET_RESOLVE не знайшов адресу */
+#define NET_E_OFFLINE -10   /* мережу не налаштовано (немає Wi-Fi або DHCP) */
+#define NET_E_NONAME  -11   /* сервер DNS відповів: такого імені немає */
+#define NET_E_NOREPLY -12   /* сервер DNS не відповідає */
 
 /* Події вікна */
 #define EV_MOUSE_MOVE 1
@@ -62,6 +67,13 @@ struct zwifi_net {
 #define KEY_DOWN  0x101
 #define KEY_LEFT  0x102
 #define KEY_RIGHT 0x103
+#define KEY_HOME  0x104
+#define KEY_END   0x105
+#define KEY_DEL   0x106
+#define KEY_PGUP  0x107
+#define KEY_PGDN  0x108
+/* Клавіша дає літеру (а не керування чи стрілку): ASCII, Latin-1 або кирилиця. */
+#define KEY_IS_CHAR(k) (((k) >= 32 && (k) < 127) || ((k) >= 0xA0 && (k) < 0x100) || (k) >= 0x400)
 
 struct zevent {
     int type;

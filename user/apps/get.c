@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
         if (s < 0) { printf("get: cannot connect\n"); return 1; }
     }
     char req[700];
-    int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria-get/0.30\r\nConnection: close\r\n\r\n", path, host);
+    int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria-get/0.31\r\nConnection: close\r\n\r\n", path, host);
     if (t) ztls_write(t, req, rl); else tcp_send(s, req, rl);
 
     static char buf[4096];

@@ -5,6 +5,10 @@
 
 namespace net {
 
+// Чому resolve() не знайшов адресу.
+enum class ResolveError { Offline, NoName, NoReply };
+
+
 struct Config {
     bool device;            // знайдено мережевий пристрій
     const char* driver;
@@ -25,7 +29,7 @@ bool parse_ip(const char* s, uint32_t& ip);
 
 // Блокувальні виклики (з потоків оболонки чи програм, не з потоку "net").
 bool ping(uint32_t ip, uint16_t seq, uint32_t& rtt_ms, uint32_t timeout_ms);
-bool resolve(const char* name, uint32_t& ip);  // "1.2.3.4" або ім'я через DNS
+bool resolve(const char* name, uint32_t& ip, ResolveError* why = nullptr);  // "1.2.3.4" або ім'я через DNS
 
 // TCP (клієнт). Повертає номер з'єднання або -1.
 int tcp_connect(uint32_t ip, uint16_t port, uint32_t timeout_ms);

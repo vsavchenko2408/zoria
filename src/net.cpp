@@ -272,6 +272,7 @@ void dhcp_tick() {
 volatile uint16_t g_dns_id = 0;
 volatile bool g_dns_done = false;
 volatile uint32_t g_dns_answer = 0;
+volatile uint8_t g_dns_rcode = 0;                       // 0 — гаразд, 2 — збій сервера, 3 — імені немає
 constexpr uint16_t kDnsPort = 53000;
 
 // Пропустити ім'я у відповіді DNS (з урахуванням стиснення 0xC0).
@@ -288,6 +289,7 @@ int skip_name(const uint8_t* m, int len, int o) {
 void handle_dns(const uint8_t* m, uint16_t len) {
     if (len < 12 || be16(m) != g_dns_id || !(m[2] & 0x80)) return;
     const uint16_t qd = be16(m + 4), an = be16(m + 6);
+    g_dns_rcode = m[3] & 0x0F;
     int o = 12;
     for (int i = 0; i < qd && o >= 0; ++i) { o = skip_name(m, len, o); if (o >= 0) o += 4; }
     for (int i = 0; i < an && o >= 0 && o < len; ++i) {
@@ -562,9 +564,13 @@ bool ping(uint32_t ip, uint16_t seq, uint32_t& rtt_ms, uint32_t timeout_ms) {
     return false;
 }
 
-bool resolve(const char* name, uint32_t& ip) {
+bool resolve(const char* name, uint32_t& ip, ResolveError* why) {
+    ResolveError dummy;
+    ResolveError& err = why ? *why : dummy;
+    err = ResolveError::Offline;
     if (parse_ip(name, ip)) return true;
     if (!g_configured || !g_dns) return false;
+    err = ResolveError::NoName;
     uint8_t q[300];
     zero(q, 12);
     const uint16_t id = uint16_t(random32());
@@ -583,12 +589,16 @@ bool resolve(const char* name, uint32_t& ip) {
     }
     q[o++] = 0;
     put16(q + o, 1); put16(q + o + 2, 1); o += 4;       // тип A, клас IN
+    err = ResolveError::NoReply;
     for (int attempt = 0; attempt < 3; ++attempt) {
         g_dns_id = id;
         g_dns_done = false;
         if (!send_udp(g_dns, kDnsPort, 53, q, uint16_t(o))) continue;
         for (int i = 0; i < 200 && !g_dns_done; ++i) sched::sleep_ms(10);
-        if (g_dns_done) { ip = g_dns_answer; return ip != 0; }
+        if (!g_dns_done) continue;
+        if (g_dns_answer) { ip = g_dns_answer; return true; }
+        if (g_dns_rcode == 0 || g_dns_rcode == 3) { err = ResolveError::NoName; return false; }
+        sched::sleep_ms(300);                           // збій на сервері DNS — спробувати ще раз
     }
     return false;
 }

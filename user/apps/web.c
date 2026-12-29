@@ -3,7 +3,8 @@
  * Картинки завантажуються після сторінки, по одній між подіями — вікно не "зависає".
  *
  * Керування: клік по адресі — ввести адресу або пошуковий запит, Enter — перейти;
- * клік по посиланню — перейти; стрілки ↑↓ і пробіл — прокрутка; Backspace — назад. */
+ * перший клік виділяє всю адресу, другий ставить курсор; ←→, Home, End, Delete, Ctrl+A — правка;
+ * клік по посиланню — перейти; стрілки ↑↓, PgUp, PgDn і пробіл — прокрутка; Backspace — назад. */
 #include "../include/zgfx.h"
 #include "../include/ztls.h"
 #include "../include/zimage.h"
@@ -22,7 +23,8 @@ static canvas cv;
 
 static const uint32_t C_BG = RGB(250, 248, 244), C_TEXT = RGB(30, 30, 36), C_LINK = RGB(20, 70, 200),
                       C_BAR = RGB(46, 42, 66), C_FIELD = RGB(255, 255, 255),
-                      C_ACCENT = RGB(255, 140, 60), C_CODE = RGB(120, 50, 30), C_HEAD = RGB(15, 15, 20);
+                      C_ACCENT = RGB(255, 140, 60), C_CODE = RGB(120, 50, 30), C_HEAD = RGB(15, 15, 20),
+                      C_SELECT = RGB(255, 214, 170);
 
 /* ---------- маленькі допоміжні ---------- */
 static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
@@ -393,7 +395,10 @@ static int attr(const char* tag, int tlen, const char* name, char* out, int cap)
             if (tag[j] == '"' || tag[j] == '\'') q = tag[j++];
             int k = 0;
             while (j < tlen && (q ? tag[j] != q : !is_space(tag[j]) && tag[j] != '>') && k < cap - 1) {
-                if (tag[j] == '&') { int cp; int el = entity(tag + j + 1, &cp); if (el && cp < 128) { out[k++] = (char)cp; j += el + 1; continue; } }
+                if (tag[j] == '&') { int cp; int el = entity(tag + j + 1, &cp);
+                    if (el && cp > 0 && (cp < 128 || (g_latin1 && cp < 256))) { out[k++] = (char)cp; j += el + 1; continue; }
+                    if (el && cp >= 128 && cp < 0x10000 && !g_latin1 && k < cap - 4) { k += utf8_put(out + k, cp); j += el + 1; continue; }
+                }
                 out[k++] = tag[j++];
             }
             out[k] = 0;
@@ -668,6 +673,58 @@ static int img_box(const Word* w, int avail, int* bw, int* bh) {
 
 static int utf8_chars(const char* t) { int n = 0; for (; *t; ++t) if (((unsigned char)*t & 0xC0) != 0x80) ++n; return n; }
 
+/* ---------- правка тексту в один рядок (адреса і поля форм) ----------
+ * cur — місце курсора в байтах (завжди на межі літери), all — виділено весь текст. */
+typedef struct { int cur, all, off; } Caret;     /* off — скільки літер сховано ліворуч */
+
+static int step_left(const char* s, int i) { if (i > 0) --i; while (i > 0 && ((unsigned char)s[i] & 0xC0) == 0x80) --i; return i; }
+static int step_right(const char* s, int i) { if (s[i]) ++i; while (((unsigned char)s[i] & 0xC0) == 0x80) ++i; return i; }
+static int chars_before(const char* s, int i) { int n = 0; for (int k = 0; k < i && s[k]; ++k) if (((unsigned char)s[k] & 0xC0) != 0x80) ++n; return n; }
+static int byte_of_char(const char* s, int c) { int i = 0; while (c-- > 0 && s[i]) i = step_right(s, i); return i; }
+
+static void cut(char* s, int from, int to) { int n = (int)strlen(s); memmove_k(s + from, s + to, n - to + 1); }
+
+/* Обробити клавішу. 1 — клавіша наша (текст чи курсор могли змінитись), 0 — не стосується правки. */
+static int edit_key(char* s, int cap, Caret* c, int k) {
+    const int n = (int)strlen(s);
+    if (c->cur > n) c->cur = n;
+    const int all = c->all && n > 0;
+    switch (k) {
+        case KEY_LEFT:  c->cur = all ? 0 : step_left(s, c->cur); c->all = 0; return 1;
+        case KEY_RIGHT: c->cur = all ? n : step_right(s, c->cur); c->all = 0; return 1;
+        case KEY_HOME:  c->cur = 0; c->all = 0; return 1;
+        case KEY_END:   c->cur = n; c->all = 0; return 1;
+        case 1:         c->cur = n; c->all = 1; return 1;                      /* Ctrl+A */
+        case '\b': case KEY_DEL:
+            if (all) { s[0] = 0; c->cur = 0; }
+            else if (k == '\b') { int p = step_left(s, c->cur); cut(s, p, c->cur); c->cur = p; }
+            else cut(s, c->cur, step_right(s, c->cur));
+            c->all = 0;
+            return 1;
+    }
+    if (!KEY_IS_CHAR(k)) return 0;
+    if (all) { s[0] = 0; c->cur = 0; }
+    c->all = 0;
+    char u[4];
+    const int l = utf8_put(u, k), len = (int)strlen(s);
+    if (len + l >= cap) return 1;
+    for (int i = len; i >= c->cur; --i) s[i + l] = s[i];                       /* розсунути */
+    memcpy(s + c->cur, u, (size_t)l);
+    c->cur += l;
+    return 1;
+}
+
+/* Прокрутити текст рівно настільки, щоб курсор було видно. */
+static void caret_fit(const char* s, Caret* c, int maxc) {
+    const int n = utf8_chars(s), at = chars_before(s, c->cur);
+    if (c->off > n - maxc) c->off = n - maxc;
+    if (at > c->off + maxc) c->off = at - maxc;
+    if (at < c->off) c->off = at;
+    if (c->off < 0) c->off = 0;
+}
+
+static Caret g_fcaret;               /* курсор у полі форми, що у фокусі */
+
 /* Розмір поля форми на сторінці. */
 static void field_box(const Field* f, int avail, int* bw, int* bh) {
     int w = 0, h = 20;
@@ -720,36 +777,63 @@ static void layout(void) {
 static char g_url[1024] = "about:home";
 static char g_edit[1024] = "";
 static int g_editing = 0;
+static Caret g_ecaret;              /* курсор в адресі */
 static char g_status[160] = "";
 
 static int hexdig(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+
+/* Текст UTF-8 у прямокутнику: обрізаний справа (або показати кінець, якщо tail). */
+static void text_in_box(const char* t, int x, int y, int maxw, uint32_t col, int tail) {
+    int maxc = maxw / 8, n = utf8_chars(t);
+    const char* p = t;
+    if (n > maxc) {
+        if (tail) { for (int skip = n - maxc; skip > 0; --skip) gfx_utf8_next(&p); }
+    }
+    char buf[600]; int k = 0, c = 0;
+    while (*p && c < maxc && k < 590) {
+        const char* q = p; gfx_utf8_next(&q);
+        while (p < q) buf[k++] = *p++;
+        ++c;
+    }
+    buf[k] = 0;
+    gfx_text(&cv, x, y, buf, col, 1);
+}
+
+/* Адреса по-людськи: %D0%9F... -> літери (лише байти 0x80+, решта як є). parse_url кодує їх назад. */
+static void readable_url(const char* u, char* out, int cap) {
+    int n = 0;
+    for (int i = 0; u[i] && n < cap - 1; ++i) {
+        int h1, h2;
+        if (u[i] == '%' && (h1 = hexdig(u[i + 1])) >= 8 && (h2 = hexdig(u[i + 2])) >= 0) { out[n++] = (char)(h1 * 16 + h2); i += 2; }
+        else out[n++] = u[i];
+    }
+    out[n] = 0;
+}
+
+#define EDIT_X 48                    /* поле адреси */
+#define EDIT_CHARS ((W - EDIT_X - 60 - 12) / 8)
 
 static void draw_bar(void) {
     gfx_fill_rect(&cv, 0, 0, W, BAR, C_BAR);
     gfx_fill_rect(&cv, 8, 8, 32, 24, RGB(70, 64, 96));
     gfx_text(&cv, 16, 16, "<", RGB(255, 255, 255), 1);
     gfx_text(&cv, 17, 16, "<", RGB(255, 255, 255), 1);
-    int fx = 48, fw = W - fx - 60;
+    int fx = EDIT_X, fw = W - fx - 60;
     gfx_fill_rect(&cv, fx, 8, fw, 24, C_FIELD);
     if (g_editing) gfx_rect(&cv, fx, 8, fw, 24, C_ACCENT);
-    const char* shown = g_editing ? g_edit : g_url;
-    /* Адресу показуємо по-людськи: %D0%9F... -> літери (лише байти 0x80+, решта як є). */
-    char dec[1100]; int dl = 0;
-    for (int i = 0; shown[i] && dl < 1090; ++i) {
-        int h1, h2;
-        if (!g_editing && shown[i] == '%' && (h1 = hexdig(shown[i + 1])) >= 0 && (h2 = hexdig(shown[i + 2])) >= 0 && h1 >= 8) {
-            dec[dl++] = (char)(h1 * 16 + h2); i += 2;
-        } else dec[dl++] = shown[i];
+    const int maxc = EDIT_CHARS;
+    if (g_editing) {
+        caret_fit(g_edit, &g_ecaret, maxc);
+        const int off = g_ecaret.off;
+        int vis = utf8_chars(g_edit) - off; if (vis > maxc) vis = maxc;
+        if (g_ecaret.all && vis > 0) gfx_fill_rect(&cv, fx + 6, 12, vis * 8, 16, C_SELECT);
+        text_in_box(g_edit + byte_of_char(g_edit, off), fx + 6, 16, maxc * 8, C_TEXT, 0);
+        gfx_fill_rect(&cv, fx + 6 + (chars_before(g_edit, g_ecaret.cur) - off) * 8 - 1, 13, 2, 14, C_ACCENT);
+    } else {
+        char dec[1100];
+        readable_url(g_url, dec, sizeof dec);
+        text_in_box(dec, fx + 6, 16, maxc * 8, C_TEXT, 1);        /* не влазить — показуємо кінець */
     }
-    dec[dl] = 0;
-    /* Якщо не влазить — показуємо кінець (по літерах, не по байтах). */
-    int maxc = (fw - 12) / 8, chars = 0;
-    for (const char* q = dec; *q; ) { gfx_utf8_next(&q); ++chars; }
-    const char* tmp = dec;
-    for (int skip = chars - maxc; skip > 0; --skip) gfx_utf8_next(&tmp);
-    int k = chars < maxc ? chars : maxc;
-    gfx_text(&cv, fx + 6, 16, tmp, C_TEXT, 1);
-    if (g_editing) gfx_fill_rect(&cv, fx + 6 + k * 8, 14, 2, 12, C_ACCENT);
     gfx_fill_rect(&cv, W - 52, 8, 44, 24, C_ACCENT);
     gfx_text(&cv, W - 42, 16, "Go", RGB(255, 255, 255), 1);
     gfx_show(&cv, 0, 0, W, BAR);
@@ -783,23 +867,6 @@ static void blit_img(const zimage* im, int x, int y, int dw, int dh) {
     }
 }
 
-/* Текст UTF-8 у прямокутнику: обрізаний справа (або показати кінець, якщо tail). */
-static void text_in_box(const char* t, int x, int y, int maxw, uint32_t col, int tail) {
-    int maxc = maxw / 8, n = utf8_chars(t);
-    const char* p = t;
-    if (n > maxc) {
-        if (tail) { for (int skip = n - maxc; skip > 0; --skip) gfx_utf8_next(&p); }
-    }
-    char buf[600]; int k = 0, c = 0;
-    while (*p && c < maxc && k < 590) {
-        const char* q = p; gfx_utf8_next(&q);
-        while (p < q) buf[k++] = *p++;
-        ++c;
-    }
-    buf[k] = 0;
-    gfx_text(&cv, x, y, buf, col, 1);
-}
-
 static void draw_field(const Word* w, int y) {
     const Field* f = &g_fields[w->field];
     const int x = w->x, bw = w->w, bh = w->h - 4, top = y + 2;
@@ -814,12 +881,17 @@ static void draw_field(const Word* w, int y) {
             char stars[300];
             const char* t = f->value;
             if (f->type == F_PASSWORD) { int c = utf8_chars(f->value), k; if (c > 299) c = 299; for (k = 0; k < c; ++k) stars[k] = '*'; stars[k] = 0; t = stars; }
-            text_in_box(t, x + 5, top + 6, bw - 14, C_TEXT, 1);
+            const int maxc = (bw - 14) / 8;
+            int at = 0;
             if (focus) {
-                int c = utf8_chars(t), maxc = (bw - 14) / 8;
-                if (c > maxc) c = maxc;
-                gfx_fill_rect(&cv, x + 5 + c * 8, top + 4, 2, bh - 8, C_ACCENT);
+                caret_fit(f->value, &g_fcaret, maxc);
+                at = chars_before(f->value, g_fcaret.cur) - g_fcaret.off;
+                int vis = utf8_chars(t) - g_fcaret.off; if (vis > maxc) vis = maxc;
+                if (g_fcaret.all && vis > 0) gfx_fill_rect(&cv, x + 5, top + 3, vis * 8, bh - 6, C_SELECT);
+                t += byte_of_char(t, g_fcaret.off);
             }
+            text_in_box(t, x + 5, top + 6, bw - 14, C_TEXT, 0);
+            if (focus) gfx_fill_rect(&cv, x + 4 + at * 8, top + 4, 2, bh - 8, C_ACCENT);
             break;
         }
         case F_SUBMIT:
@@ -919,7 +991,11 @@ static int parse_url(const char* u, Url* out) {
     if (*u == ':') { ++u; out->port = atoi(u); while (*u >= '0' && *u <= '9') ++u; }
     i = 0;
     if (*u != '/') out->path[i++] = '/';
-    while (*u && *u != '#' && i < 1023) out->path[i++] = *u++;
+    for (; *u && *u != '#' && i < 1020; ++u) {          /* пробіли й не-ASCII в запиті — лише як %XX */
+        const unsigned char c = (unsigned char)*u;
+        if (c > 32 && c < 127) { out->path[i++] = (char)c; continue; }
+        out->path[i++] = '%'; out->path[i++] = "0123456789ABCDEF"[c >> 4]; out->path[i++] = "0123456789ABCDEF"[c & 15];
+    }
     out->path[i] = 0;
     return out->host[0] != 0;
 }
@@ -977,12 +1053,22 @@ static int g_insecure_once = 0;    /* користувач натиснув "Ope
 static char g_secure_note[200] = "";
 static int g_fallback = 0;        /* сторінку дав FrogFind замість власного HTTPS; g_secure — сторінка прийшла по HTTPS */
 
+static char g_net_error[200] = "";      /* чому http_get повернув -1 */
+
+static int net_fail(const char* why) { snprintf(g_net_error, sizeof g_net_error, "%s", why); set_status(why); return -1; }
+
 /* Завантажити адресу. Повертає довжину тіла; *body — початок тіла в g_resp. */
 static int http_get(const Url* u, char** body, int* status, char* location, char* ctype) {
     char msg[200];
     snprintf(msg, sizeof msg, "Looking up %s...", u->host); set_status(msg);
     unsigned char ip[4];
-    if (net_resolve(u->host, ip) != 0) { set_status("Could not find the address (DNS). Is Wi-Fi connected?"); return -1; }
+    for (const char* h = u->host; *h; ++h)
+        if ((unsigned char)*h >= 0x80)
+            return net_fail("The site name has non-Latin letters, Zoria cannot open such names yet. Wrong keyboard layout? Alt+Shift switches it.");
+    const int dns = net_resolve(u->host, ip);
+    if (dns == NET_E_OFFLINE) return net_fail("No network. Connect to Wi-Fi first.");
+    if (dns == NET_E_NOREPLY) return net_fail("The network is up, but the DNS server does not answer. Try again.");
+    if (dns != 0) return net_fail("There is no site with this name. Check the address for typos.");
     snprintf(msg, sizeof msg, "Connecting to %s (%d.%d.%d.%d)...", u->host, ip[0], ip[1], ip[2], ip[3]); set_status(msg);
     int s = -1;
     ztls* tls = 0;
@@ -1000,12 +1086,12 @@ static int http_get(const Url* u, char** body, int* status, char* location, char
         else snprintf(g_secure_note, sizeof g_secure_note, "Secure: %s", ztls_cert_info(tls));
     } else {
         s = tcp_connect(ip, u->port, 10000);
-        if (s < 0) { set_status("Could not connect to the server."); return -1; }
+        if (s < 0) return net_fail("The site was found, but its server does not accept the connection.");
     }
     char req[1600 + 4096];
     const int post = g_post_body != 0;
     int rl = snprintf(req, sizeof req,
-        "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria/0.30 (web)\r\nAccept: %s\r\n"
+        "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria/0.31 (web)\r\nAccept: %s\r\n"
         "Accept-Encoding: identity\r\nConnection: close\r\n%s%s\r\n%s", post ? "POST" : "GET", u->path, u->host,
         g_quiet ? "image/png, image/jpeg, image/gif;q=0.9, */*;q=0.1" : "text/html, text/plain;q=0.9, */*;q=0.1",
         post ? "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " : "",
@@ -1027,7 +1113,7 @@ static int http_get(const Url* u, char** body, int* status, char* location, char
     /* Рядок стану і заголовки. */
     char* hdr_end = 0;
     for (int i = 0; i + 3 < got; ++i) if (!strncmp(g_resp + i, "\r\n\r\n", 4)) { hdr_end = g_resp + i; break; }
-    if (!hdr_end || strncmp(g_resp, "HTTP/", 5)) { set_status("The server sent something that is not HTTP."); return -1; }
+    if (!hdr_end || strncmp(g_resp, "HTTP/", 5)) return net_fail("The server sent something that is not HTTP.");
     *status = atoi(strchr(g_resp, ' ') ? strchr(g_resp, ' ') + 1 : "0");
     int chunked = 0;
     location[0] = 0; ctype[0] = 0;
@@ -1162,7 +1248,7 @@ static const char* kHome =
     "<li><a href=\"http://info.cern.ch/hypertext/WWW/TheProject.html\">The first web page</a> (CERN, 1991)</li>"
     "<li><a href=\"http://neverssl.com/\">NeverSSL</a></li>"
     "<li><a href=\"https://en.wikipedia.org/wiki/Operating_system\">Wikipedia: Operating system</a> (own HTTPS)</li>"
-    "</ul><p>Keys: arrows and Space scroll, Backspace goes back. Click the address bar to type.</p>";
+    "</ul><p>Keys: arrows and Space scroll, Backspace goes back. Click the address bar to type; there the left and right arrows, Home, End and Delete move and edit, and a second click places the cursor.</p>";
 
 static void show_html(const char* html, int n, int plain) {
     if (html == kHome) g_latin1 = 0;
@@ -1180,11 +1266,35 @@ static void show_message(const char* title, const char* text) {
     show_html(html, (int)strlen(html), 0);
 }
 
+/* Набране людиною -> повна адреса. Повертає 1, якщо https:// ми додали самі.
+ * Прощаємо зіпсований початок: "http:/x", "http//x", "htp://x". */
+static int make_url(const char* t, char* url, int cap) {
+    char in[1100];
+    while (is_space(*t)) ++t;
+    snprintf(in, sizeof in, "%s", t);
+    int n = (int)strlen(in);
+    while (n > 0 && is_space(in[n - 1])) in[--n] = 0;
+    if (starts_ci(in, "http://") || starts_ci(in, "https://")) { snprintf(url, (size_t)cap, "%s", in); return 0; }
+    const char* rest = in;
+    if (starts_ci(in, "http")) {
+        const int s = lower(in[4]) == 's';
+        const char* p = in + 4 + s;
+        int marks = 0, colon = 0;
+        while (*p == ':' || *p == ';' || *p == '/' || *p == '\\') { if (*p == ':') colon = 1; ++marks; ++p; }
+        if ((colon || marks >= 2) && *p && !strchr(p, ' ')) { snprintf(url, (size_t)cap, "%s://%s", s ? "https" : "http", p); return 0; }
+    }
+    const char* sep = strstr_k(in, "://");
+    if (sep && sep - in <= 8 && sep[3]) rest = sep + 3;
+    if (strchr(rest, '.') && !strchr(rest, ' ')) { snprintf(url, (size_t)cap, "https://%s", rest); return 1; }
+    char q[600]; url_encode(in, q, sizeof q);
+    snprintf(url, (size_t)cap, "http://frogfind.com/?q=%s", q);                 /* не схоже на сайт — пошук */
+    return 0;
+}
+
 static void navigate(const char* target, int add_history) {
     g_insecure_once = 0;
     if (starts_ci(target, "insecure:")) { target += 9; g_insecure_once = 1; }   /* "Open anyway" */
     char url[1100];
-    /* Адреса без схеми: схоже на сайт — http://, інакше — пошук у FrogFind. */
     if (!strcmp(target, "about:home")) {
         snprintf(g_url, sizeof g_url, "about:home");
         show_html(kHome, (int)strlen(kHome), 0);
@@ -1192,9 +1302,7 @@ static void navigate(const char* target, int add_history) {
         if (add_history && g_hist < 32) g_history[g_hist++] = dupn(g_url, (int)strlen(g_url));
         return;
     }
-    if (starts_ci(target, "http://") || starts_ci(target, "https://")) snprintf(url, sizeof url, "%s", target);
-    else if (strchr(target, '.') && !strchr(target, ' ')) snprintf(url, sizeof url, "https://%s", target);
-    else { char q[600]; url_encode(target, q, sizeof q); snprintf(url, sizeof url, "http://frogfind.com/?q=%s", q); }
+    int guessed = make_url(target, url, sizeof url);
 
     g_fallback = 0;
     for (int hop = 0; hop < 6; ++hop) {
@@ -1206,6 +1314,13 @@ static void navigate(const char* target, int add_history) {
         char* body; int status = 0; char location[1024], ctype[128];
         int n = http_get(&u, &body, &status, location, ctype);
         g_post_body = 0;                      /* після POST переспрямування — уже звичайний GET */
+        if (n == -2 && guessed) {
+            /* https:// додали ми самі, а сайт його не вміє — пробуємо звичайний http://. */
+            char plain_url[1100]; snprintf(plain_url, sizeof plain_url, "http://%s", url + 8);
+            snprintf(url, sizeof url, "%s", plain_url);
+            guessed = 0;
+            continue;
+        }
         if (n == -2) {
             /* Власний HTTPS не вдався — просимо FrogFind забрати сторінку. */
             char enc[1100]; url_encode(url, enc, sizeof enc);
@@ -1229,7 +1344,20 @@ static void navigate(const char* target, int add_history) {
             if (add_history && g_hist < 32) g_history[g_hist++] = dupn(url, (int)strlen(url));
             return;
         }
-        if (n < 0) return;
+        if (n < 0) {
+            char t[700], safe[260]; int k = 0;
+            for (const char* q = u.host; *q && k < 250; ++q) if (*q != '<' && *q != '>' && *q != '&') safe[k++] = *q;
+            safe[k] = 0;
+            snprintf(t, sizeof t, "<b>%s</b></p><p>%s</p><p>Click the address bar to fix the address.", safe, g_net_error);
+            show_message("Cannot open the page", t);
+            set_status(g_net_error);
+            /* https:// додавали ми — лишаємо адресу, як її набрали, щоб після виправлення знову спрацював вибір. */
+            if (guessed) { snprintf(g_url, sizeof g_url, "%s", url + 8); draw_bar(); }
+            g_fallback = 0;
+            if (add_history && g_hist < 32) g_history[g_hist++] = dupn(g_url, (int)strlen(g_url));
+            return;
+        }
+        guessed = 0;
         g_secure = u.https;
         if (status >= 300 && status < 400 && location[0]) {
             char next[1100]; resolve(url, location, next, sizeof next);
@@ -1355,7 +1483,11 @@ static void click_page(int x, int y) {
         if (!(x >= w->x && x < w->x + w->w && dy >= w->y && dy < w->y + w->h)) continue;
         Field* f = &g_fields[w->field];
         switch (f->type) {
-            case F_TEXT: case F_PASSWORD: g_focus = w->field; break;
+            case F_TEXT: case F_PASSWORD:
+                if (g_focus != w->field) { g_focus = w->field; g_fcaret.off = 0; }
+                g_fcaret.all = 0;
+                g_fcaret.cur = byte_of_char(f->value, g_fcaret.off + (x - w->x - 1) / 8);
+                break;
             case F_SUBMIT: g_focus = -1; submit_form(f->form, w->field); return;
             case F_CHECK: f->checked = !f->checked; break;
             case F_RADIO:
@@ -1429,9 +1561,17 @@ int main(int argc, char** argv) {
         if (ev.type == EV_MOUSE_DOWN) {
             if (ev.y < BAR) {
                 if (ev.x < 44) { go_back(); continue; }
-                if (ev.x >= W - 52) { if (g_editing) { g_editing = 0; navigate(g_edit, 1); } else navigate(g_url, 0); continue; }
-                g_editing = 1;
-                g_edit[0] = 0;
+                if (ev.x >= W - 52) { if (g_editing && g_edit[0]) { g_editing = 0; navigate(g_edit, 1); } else navigate(g_url, 0); continue; }
+                if (g_editing) {                                      /* уже редагуємо — поставити курсор */
+                    int c = g_ecaret.off + (ev.x - EDIT_X - 2) / 8;
+                    g_ecaret.all = 0;
+                    g_ecaret.cur = byte_of_char(g_edit, c < 0 ? 0 : c);
+                } else {                                              /* перший клік — виділити всю адресу */
+                    g_editing = 1;
+                    if (!strncmp(g_url, "about:", 6)) g_edit[0] = 0;
+                    else readable_url(g_url, g_edit, sizeof g_edit);
+                    g_ecaret.cur = (int)strlen(g_edit); g_ecaret.all = 1; g_ecaret.off = 0;
+                }
                 draw_bar();
                 continue;
             }
@@ -1443,44 +1583,29 @@ int main(int argc, char** argv) {
         if (ev.type != EV_KEY) continue;
         int k = ev.key;
         if (g_editing) {
-            int n = (int)strlen(g_edit);
-            if (k == '\n') { g_editing = 0; if (n) navigate(g_edit, 1); else draw_bar(); }
+            if (k == '\n') { g_editing = 0; if (g_edit[0]) navigate(g_edit, 1); else draw_bar(); }
             else if (k == 27) { g_editing = 0; draw_bar(); }
-            else if (k == '\b') {                                      /* стерти цілу літеру UTF-8 */
-                while (n > 0 && ((unsigned char)g_edit[n - 1] & 0xC0) == 0x80) --n;
-                if (n) g_edit[n - 1] = 0; else g_edit[0] = 0;
-                draw_bar();
-            }
-            else if (k >= 32 && k < 127 && n < 1000) { g_edit[n] = (char)k; g_edit[n + 1] = 0; draw_bar(); }
-            else if (k >= 0xA0 && !(k >= KEY_UP && k <= KEY_RIGHT) && n < 996) { n += utf8_put(g_edit + n, k); g_edit[n] = 0; draw_bar(); }
+            else if (edit_key(g_edit, sizeof g_edit - 1, &g_ecaret, k)) draw_bar();
             continue;
         }
         if (g_focus >= 0 && g_focus < g_nfields) {               /* набір у полі форми */
             Field* f = &g_fields[g_focus];
-            int n = (int)strlen(f->value);
             if (k == '\n') { int fm = f->form; g_focus = -1; submit_form(fm, -1); continue; }
             if (k == 27) { g_focus = -1; draw_page(); continue; }
-            if (k == '\t') { g_focus = next_text_field(g_focus); draw_page(); continue; }
-            if (k == '\b') {
-                while (n > 0 && ((unsigned char)f->value[n - 1] & 0xC0) == 0x80) --n;
-                if (n > 0) --n;
-                f->value[n] = 0;
+            if (k == '\t') {
+                g_focus = next_text_field(g_focus);
+                if (g_focus >= 0) { g_fcaret.cur = (int)strlen(g_fields[g_focus].value); g_fcaret.all = 1; g_fcaret.off = 0; }
                 draw_page();
                 continue;
             }
-            if ((k >= 32 && k < 127) || k >= 0xA0) {
-                if (k >= KEY_UP && k <= KEY_RIGHT) { /* стрілки — нижче, прокрутка */ }
-                else {
-                    char u[4]; int l = utf8_put(u, k);
-                    if (n + l < (int)sizeof f->value - 1) { memcpy(f->value + n, u, (size_t)l); f->value[n + l] = 0; }
-                    draw_page();
-                    continue;
-                }
-            }
+            if (edit_key(f->value, sizeof f->value, &g_fcaret, k)) { draw_page(); continue; }
         }
         if (k == KEY_DOWN) scroll_by(LINE_H * 3);
         else if (k == KEY_UP) scroll_by(-LINE_H * 3);
-        else if (k == ' ') scroll_by(VIEW_H - 40);
+        else if (k == ' ' || k == KEY_PGDN) scroll_by(VIEW_H - 40);
+        else if (k == KEY_PGUP) scroll_by(-(VIEW_H - 40));
+        else if (k == KEY_HOME) scroll_by(-g_scroll);
+        else if (k == KEY_END) scroll_by(g_doc_h);
         else if (k == '\b') go_back();
         else if (k == 27) break;
     }
