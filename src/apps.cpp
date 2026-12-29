@@ -13,6 +13,7 @@
 #include "shell.hpp"
 #include "vfs.hpp"
 #include "net.hpp"
+#include "rtc.hpp"
 #include "usbmsd.hpp"
 
 namespace apps {
@@ -217,6 +218,16 @@ void load_autostart() {
         int64_t j = i;
         while (j < n && buf[j] != '\n' && buf[j] != '\r') ++j;
         for (auto& it : g_auto) if (same(buf + i, it.key, int(j - i))) it.on = true;
+        if (j - i >= 4 && buf[i] == 't' && buf[i + 1] == 'z' && buf[i + 2] == '=') {       // tz=+60 (хвилини)
+            int64_t k = i + 3;
+            const bool neg = buf[k] == '-';
+            if (buf[k] == '-' || buf[k] == '+') ++k;
+            int v = 0;
+            for (; k < j && buf[k] >= '0' && buf[k] <= '9'; ++k) v = v * 10 + (buf[k] - '0');
+            rtc::set_zone(neg ? -v : v, rtc::zone_dst());
+        }
+        if (j - i == 5 && buf[i] == 'd' && buf[i + 1] == 's' && buf[i + 2] == 't' && buf[i + 3] == '=')
+            rtc::set_zone(rtc::zone_offset_min(), buf[i + 4] == '1');
         if (j - i >= 7 && buf[i] == 's' && buf[i + 1] == 'c' && buf[i + 5] == '=') {   // scale=NN
             int v = 0;
             for (int64_t k = i + 6; k < j && buf[k] >= '0' && buf[k] <= '9'; ++k) v = v * 10 + (buf[k] - '0');
@@ -240,6 +251,12 @@ bool save_autostart() {
     if (g_scale != 100) {
         const char* k = g_scale == 75 ? "scale=75\n" : "scale=125\n";
         for (; *k; ++k) text[n++] = *k;
+    }
+    {   // часовий пояс
+        Text t;
+        const int off = rtc::zone_offset_min();
+        t << "tz=" << (off < 0 ? "-" : "+") << uint64_t(off < 0 ? -off : off) << "\ndst=" << (rtc::zone_dst() ? "1" : "0") << "\n";
+        for (const char* k = t.c_str(); *k; ++k) text[n++] = *k;
     }
     vfs::Entry e;
     if (!vfs::stat(path, e)) { if (!vfs::create(path)) return false; }
@@ -488,6 +505,149 @@ int network_state() {
 
 } // namespace
 
+// ---- Панелі трею: батарея і годинник -------------------------------------------------
+namespace {
+
+const Color kPanelText{230, 230, 240}, kPanelDim{160, 155, 190}, kPanelAccent{255, 170, 80};
+
+void panel_button(Framebuffer& fb, int64_t x, int64_t y, int64_t w, const char* label, bool active = false) {
+    fb.fill_rect(x, y, w, 22, active ? Color{255, 140, 60} : Color{70, 64, 96});
+    uint64_t n = 0;
+    while (label[n]) ++n;
+    fb.draw_text(x + (w - int64_t(n) * 8) / 2, y + 7, label, {255, 255, 255}, 1);
+}
+bool hit(int64_t px, int64_t py, int64_t x, int64_t y, int64_t w, int64_t h = 22) {
+    return px >= x && px < x + w && py >= y && py < y + h;
+}
+
+// Ємність для людини: "38.4 Wh" або "4200 mAh".
+void put_capacity(Text& t, uint32_t v, bool mw) {
+    if (mw) t << uint64_t(v / 1000) << "." << uint64_t(v % 1000 / 100) << " Wh";
+    else t << uint64_t(v) << " mAh";
+}
+
+void draw_battery_panel(Framebuffer& fb) {
+    acpi::Battery b;
+    if (!acpi::battery(b) || !b.present) {
+        fb.draw_text(16, 20, "No battery", kPanelText, 2);
+        fb.draw_text(16, 52, "Running on mains power.", kPanelDim, 1);
+        return;
+    }
+    Text pct; pct << uint64_t(b.percent) << "%";
+    fb.draw_text(16, 16, pct.c_str(), kPanelText, 3);
+    const char* state = b.charging ? "Charging" : b.discharging ? "On battery"
+                      : b.on_ac ? (b.percent >= 95 ? "Fully charged" : "Plugged in, not charging") : "Idle";
+    fb.draw_text(120, 18, state, kPanelAccent, 1);
+    // Скільки ще: на батареї — до розрядки, на зарядці — до повного.
+    Text left;
+    if (b.discharging && b.minutes_left)
+        left << uint64_t(b.minutes_left / 60) << " h " << uint64_t(b.minutes_left % 60) << " min left";
+    else if (b.charging && b.rate && b.full > b.remaining) {
+        const uint64_t m = uint64_t(b.full - b.remaining) * 60 / b.rate;
+        left << uint64_t(m / 60) << " h " << uint64_t(m % 60) << " min to full";
+    }
+    if (left.c_str()[0]) fb.draw_text(120, 32, left.c_str(), kPanelText, 1);
+
+    const int64_t bar_w = fb.width() - 32;
+    fb.fill_rect(16, 50, bar_w, 10, {50, 54, 76});
+    const Color fill = b.charging ? Color{120, 220, 255} : b.percent > 50 ? Color{90, 230, 120}
+                     : b.percent > 20 ? Color{255, 210, 80} : Color{255, 70, 60};
+    fb.fill_rect(16, 50, bar_w * int64_t(b.percent > 100 ? 100 : b.percent) / 100, 10, fill);
+
+    int64_t y = 74;
+    auto row = [&](const char* name, Text& value) {
+        fb.draw_text(16, y, name, kPanelDim, 1);
+        fb.draw_text(150, y, value.c_str(), kPanelText, 1);
+        y += 16;
+    };
+    Text now; put_capacity(now, b.remaining, b.units_mw); row("Charge now", now);
+    Text full; put_capacity(full, b.full, b.units_mw); row("Full charge", full);
+    if (b.design) { Text d; put_capacity(d, b.design, b.units_mw); row("Design capacity", d); }
+    if (b.design && b.full <= b.design) { Text h; h << uint64_t(b.full) * 100 / b.design << "% of design"; row("Health", h); }
+    if (b.rate) {
+        Text r;
+        if (b.units_mw) r << uint64_t(b.rate / 1000) << "." << uint64_t(b.rate % 1000 / 100) << " W";
+        else r << uint64_t(b.rate) << " mA";
+        row(b.charging ? "Charging power" : "Power use", r);
+    }
+    Text ac; ac << (b.on_ac ? "connected" : "not connected"); row("Charger", ac);
+}
+
+// Календар: місяць, що показується (можна гортати), і налаштування часу.
+int g_cal_year = 0, g_cal_month = 0;
+const char* const kMonths[] = {"January", "February", "March", "April", "May", "June", "July",
+                               "August", "September", "October", "November", "December"};
+const char* const kDays[] = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"};
+constexpr int64_t kCalTop = 64, kCellW = 40, kCellH = 22;
+
+void draw_clock_panel(Framebuffer& fb) {
+    const rtc::DateTime t = rtc::local_now();
+    if (!g_cal_year) { g_cal_year = t.year; g_cal_month = t.month; }
+    Text time; time.two(t.hour) << ":"; time.two(t.minute) << ":"; time.two(t.second);
+    fb.draw_text(16, 12, time.c_str(), kPanelText, 3);
+    Text date; date << kDays[rtc::weekday(t.year, t.month, t.day)] << ", " << uint64_t(t.day) << " "
+                    << kMonths[t.month - 1] << " " << uint64_t(t.year);
+    fb.draw_text(16, 42, date.c_str(), kPanelDim, 1);
+
+    // Заголовок місяця зі стрілками.
+    panel_button(fb, 16, kCalTop, 28, "<");
+    panel_button(fb, fb.width() - 44, kCalTop, 28, ">");
+    Text m; m << kMonths[g_cal_month - 1] << " " << uint64_t(g_cal_year);
+    uint64_t n = 0; while (m.c_str()[n]) ++n;
+    fb.draw_text((fb.width() - n * 8) / 2, kCalTop + 7, m.c_str(), kPanelText, 1);
+
+    const char* const heads[] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};
+    const int64_t gx = 16, gy = kCalTop + 30;
+    for (int i = 0; i < 7; ++i) fb.draw_text(gx + i * kCellW + 12, gy, heads[i], i >= 5 ? kPanelAccent : kPanelDim, 1);
+    const unsigned first = rtc::weekday(unsigned(g_cal_year), unsigned(g_cal_month), 1);
+    const unsigned days = rtc::days_in_month(unsigned(g_cal_year), unsigned(g_cal_month));
+    for (unsigned d = 1; d <= days; ++d) {
+        const unsigned cell = first + d - 1;
+        const int64_t x = gx + int64_t(cell % 7) * kCellW, y = gy + 16 + int64_t(cell / 7) * kCellH;
+        const bool today = int(t.year) == g_cal_year && int(t.month) == g_cal_month && t.day == d;
+        if (today) fb.fill_rect(x + 4, y - 3, kCellW - 8, kCellH - 4, {255, 140, 60});
+        Text s; s << uint64_t(d);
+        fb.draw_text(x + (d < 10 ? 16 : 12), y + 3, s.c_str(), today ? Color{255, 255, 255} : (cell % 7 >= 5 ? kPanelAccent : kPanelText), 1);
+    }
+
+    // Налаштування часу.
+    const int64_t sy = gy + 16 + 6 * kCellH + 8;
+    fb.fill_rect(16, sy, fb.width() - 32, 1, {70, 64, 96});
+    const int off = rtc::zone_offset_min();
+    Text z; z << "Time zone: UTC" << (off < 0 ? "-" : "+") << uint64_t((off < 0 ? -off : off) / 60);
+    if (rtc::zone_dst()) z << (rtc::dst_active() ? " (+1 summer)" : "");
+    fb.draw_text(16, sy + 14, z.c_str(), kPanelText, 1);
+    panel_button(fb, 236, sy + 8, 28, "-");
+    panel_button(fb, 268, sy + 8, 28, "+");
+    fb.draw_text(16, sy + 44, "Summer time (EU)", kPanelText, 1);
+    panel_button(fb, 236, sy + 38, 60, rtc::zone_dst() ? "On" : "Off", rtc::zone_dst());
+    fb.draw_text(16, sy + 74, "Adjust clock", kPanelText, 1);
+    panel_button(fb, 128, sy + 68, 40, "-1h");
+    panel_button(fb, 172, sy + 68, 40, "+1h");
+    panel_button(fb, 220, sy + 68, 36, "-1m");
+    panel_button(fb, 260, sy + 68, 36, "+1m");
+}
+
+bool clock_panel_click(int64_t x, int64_t y) {
+    const int64_t w = 312;
+    if (hit(x, y, 16, kCalTop, 28)) { if (--g_cal_month < 1) { g_cal_month = 12; --g_cal_year; } return true; }
+    if (hit(x, y, w - 44, kCalTop, 28)) { if (++g_cal_month > 12) { g_cal_month = 1; ++g_cal_year; } return true; }
+    const int64_t sy = kCalTop + 30 + 16 + 6 * kCellH + 8;
+    const int off = rtc::zone_offset_min();
+    bool zone = false;
+    if (hit(x, y, 236, sy + 8, 28)) { rtc::set_zone(off - 60, rtc::zone_dst()); zone = true; }
+    if (hit(x, y, 268, sy + 8, 28)) { rtc::set_zone(off + 60, rtc::zone_dst()); zone = true; }
+    if (hit(x, y, 236, sy + 38, 60)) { rtc::set_zone(off, !rtc::zone_dst()); zone = true; }
+    if (hit(x, y, 128, sy + 68, 40)) rtc::adjust_minutes(-60);
+    if (hit(x, y, 172, sy + 68, 40)) rtc::adjust_minutes(60);
+    if (hit(x, y, 220, sy + 68, 36)) rtc::adjust_minutes(-1);
+    if (hit(x, y, 260, sy + 68, 36)) rtc::adjust_minutes(1);
+    if (zone) save_autostart();
+    return true;
+}
+
+} // namespace
+
 // ---- Запуск робочого столу ---------------------------------------------------------
 void start_desktop(Framebuffer* screen) {
     gui::desktop.init(screen, "v" ZORIA_VERSION);
@@ -516,6 +676,12 @@ void start_desktop(Framebuffer* screen) {
     gui::desktop.set_network_popup(network_popup);
     gui::desktop.set_network_state(network_state);
     usbmsd::set_event_handler(stick_event);
+    gui::Desktop::TrayPanel bat;
+    bat.w = 312; bat.h = 190; bat.draw = draw_battery_panel;
+    gui::desktop.set_battery_panel(bat);
+    gui::Desktop::TrayPanel clk;
+    clk.w = 312; clk.h = 64 + 30 + 16 + 6 * 22 + 8 + 100; clk.draw = draw_clock_panel; clk.click = clock_panel_click;
+    gui::desktop.set_clock_panel(clk);
 
     // Системний журнал більше не малює на екран (там тепер робочий стіл).
     g_log_surface = Framebuffer(new uint32_t[912 * 640], 912, 640, 912 * 4);

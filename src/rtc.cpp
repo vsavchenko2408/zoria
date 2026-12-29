@@ -13,6 +13,11 @@ uint8_t read_reg(uint8_t reg) {
 bool update_in_progress() { return read_reg(0x0A) & 0x80; }
 
 uint8_t from_bcd(uint8_t v) { return (v & 0x0F) + (v >> 4) * 10; }
+uint8_t to_bcd(unsigned v) { return uint8_t(((v / 10) << 4) | (v % 10)); }
+void write_reg(uint8_t reg, uint8_t v) { io::outb(0x70, reg); io::outb(0x71, v); }
+
+int g_offset_min = 60;     // CET = UTC+1
+bool g_dst = true;
 
 DateTime read_raw() {
     while (update_in_progress()) {}
@@ -81,12 +86,66 @@ int64_t last_sunday(int64_t year, unsigned month) {
 
 } // namespace
 
+bool dst_at(const DateTime& u) {
+    if (!g_dst) return false;
+    const int64_t minutes = (days_from_civil(u.year, u.month, u.day) * 24 + u.hour) * 60 + u.minute;
+    const int64_t start = (last_sunday(u.year, 3) * 24 + 1) * 60;
+    const int64_t end = (last_sunday(u.year, 10) * 24 + 1) * 60;
+    return minutes >= start && minutes < end;
+}
+
+void set_zone(int standard_offset_min, bool eu_dst) {
+    if (standard_offset_min < -12 * 60) standard_offset_min = -12 * 60;
+    if (standard_offset_min > 14 * 60) standard_offset_min = 14 * 60;
+    g_offset_min = standard_offset_min;
+    g_dst = eu_dst;
+}
+int zone_offset_min() { return g_offset_min; }
+bool zone_dst() { return g_dst; }
+bool dst_active() { return dst_at(now()); }
+
+unsigned days_in_month(unsigned year, unsigned month) {
+    const unsigned next_m = month == 12 ? 1 : month + 1;
+    const int64_t next_y = month == 12 ? int64_t(year) + 1 : int64_t(year);
+    return unsigned(days_from_civil(next_y, next_m, 1) - days_from_civil(year, month, 1));
+}
+
+unsigned weekday(unsigned year, unsigned month, unsigned day) {
+    const int64_t d = days_from_civil(year, month, day);   // 1970-01-01 — четвер (3, якщо 0 — понеділок)
+    return unsigned(((d % 7) + 7 + 3) % 7);
+}
+
+void adjust_minutes(int delta) {
+    const DateTime u = now();
+    int64_t minutes = (days_from_civil(u.year, u.month, u.day) * 24 + u.hour) * 60 + u.minute + delta;
+    int64_t y; unsigned m, d;
+    civil_from_days(minutes / (24 * 60), y, m, d);
+    const unsigned hour = unsigned(minutes % (24 * 60) / 60), minute = unsigned(minutes % 60);
+    const uint8_t status_b = read_reg(0x0B);
+    const bool bcd = !(status_b & 0x04), h24 = status_b & 0x02;
+    auto enc = [&](unsigned v) { return bcd ? to_bcd(v) : uint8_t(v); };
+    uint8_t h = enc(hour);
+    if (!h24) {                                   // 12-годинний режим: біт 7 — після полудня
+        const unsigned h12 = hour % 12 == 0 ? 12 : hour % 12;
+        h = uint8_t(enc(h12) | (hour >= 12 ? 0x80 : 0));
+    }
+    while (update_in_progress()) {}
+    write_reg(0x0B, uint8_t(status_b | 0x80));    // SET: зупинити оновлення, поки пишемо
+    write_reg(0x00, enc(u.second));
+    write_reg(0x02, enc(minute));
+    write_reg(0x04, h);
+    write_reg(0x07, enc(d));
+    write_reg(0x08, enc(m));
+    write_reg(0x09, enc(unsigned(y % 100)));
+    write_reg(0x0B, uint8_t(status_b & ~0x80));
+}
+
 DateTime local_now() {
     const DateTime u = now();
     int64_t minutes = (days_from_civil(u.year, u.month, u.day) * 24 + u.hour) * 60 + u.minute;
 
-    int offset = kStandardOffsetMin;
-    if (kEuDst) {
+    int offset = g_offset_min;
+    if (g_dst) {
         // Літній час ЄС: з останньої неділі березня 01:00 UTC до останньої неділі жовтня 01:00 UTC.
         const int64_t start = (last_sunday(u.year, 3) * 24 + 1) * 60;
         const int64_t end = (last_sunday(u.year, 10) * 24 + 1) * 60;

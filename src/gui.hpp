@@ -118,6 +118,17 @@ public:
     // Клік по ньому виконує click(arg), якщо click задано.
     void notify(const char* title, const char* text, ActionArg click = nullptr, int arg = 0);
 
+    // Панелі з трею: клік по батареї або годиннику відкриває панель, яку малює модуль apps.
+    // draw малює вміст; click отримує координати всередині панелі й повертає true,
+    // якщо треба перемалювати. Обидва викликаються в потоці робочого столу.
+    struct TrayPanel {
+        int64_t w = 0, h = 0;
+        void (*draw)(Framebuffer& fb) = nullptr;
+        bool (*click)(int64_t x, int64_t y) = nullptr;
+    };
+    void set_battery_panel(const TrayPanel& p) { panels_[1] = p; }
+    void set_clock_panel(const TrayPanel& p) { panels_[2] = p; }
+
     using TrayState = int (*)();   // 0 — немає мережі, 1 — є пристрій без з'єднання, 2..5 — сила сигналу
     void set_network_state(TrayState f) { net_state_ = f; }
 
@@ -154,6 +165,16 @@ private:
     void close_popup(Popup& p);
     bool popup_mouse(Popup& p, bool pressed);   // true — подію з'їло меню
     void open_network_popup();
+
+    // Панелі трею.
+    TrayPanel panels_[3];
+    int panel_open_ = 0;                 // 0 — жодної, 1 — батарея, 2 — годинник
+    Framebuffer panel_buf_;
+    Rect panel_rect() const;
+    void open_panel(int which);
+    void close_panel();
+    void render_panel();
+    static void panel_click_trampoline(int packed);
 
     // Сповіщення.
     Rect toast_rect() const;

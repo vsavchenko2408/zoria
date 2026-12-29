@@ -314,6 +314,58 @@ void Desktop::open_network_popup() {
     render_popup(p);
 }
 
+// ---- Панелі трею (батарея, годинник) -------------------------------------------------------
+Rect Desktop::panel_rect() const {
+    const TrayPanel& p = panels_[panel_open_];
+    int64_t x = lw() - p.w - 6;
+    if (panel_open_ == 1) {                       // під значком батареї
+        const int64_t bx = lw() - 8 * 2 * 8 - 16 - 150;
+        x = bx + 140 - p.w;
+        if (x + p.w > lw() - 6) x = lw() - 6 - p.w;
+    }
+    if (x < 0) x = 0;
+    return {x, kTopBarH, p.w, p.h};
+}
+
+void Desktop::render_panel() {
+    if (!panel_open_) return;
+    const Rect r = panel_rect();
+    if (panel_buf_.width() != uint64_t(r.w) || panel_buf_.height() != uint64_t(r.h)) {
+        delete[] panel_buf_.row(0);
+        panel_buf_ = make_buffer(r.w, r.h);
+    }
+    panel_buf_.fill(Color{34, 30, 52});
+    panels_[panel_open_].draw(panel_buf_);
+    panel_buf_.fill_rect(0, 0, r.w, 2, {255, 140, 60});
+    invalidate(r);
+}
+
+void Desktop::open_panel(int which) {
+    if (!panels_[which].draw) return;
+    const bool same = panel_open_ == which;
+    close_panel();
+    if (same) return;                              // повторний клік — закрити
+    menu_.open = false;
+    close_popup(netpop_);
+    panel_open_ = which;
+    render_panel();
+}
+
+void Desktop::close_panel() {
+    if (!panel_open_) return;
+    invalidate(panel_rect());
+    panel_open_ = 0;
+}
+
+void Desktop::panel_click_trampoline(int packed) {
+    Desktop& d = desktop;
+    if (!d.panel_open_ || !d.panels_[d.panel_open_].click) return;
+    if (d.panels_[d.panel_open_].click(packed & 0xFFFF, packed >> 16)) {
+        IrqGuard g;
+        d.render_panel();
+    }
+}
+
 // ---- Сповіщення -------------------------------------------------------------------------
 void Desktop::notify(const char* title, const char* text, ActionArg click, int arg) {
     IrqGuard guard;
@@ -534,6 +586,7 @@ void Desktop::set_scale(int percent) {
     draw_taskbar();
     draw_tray_network();
     menu_.open = netpop_.open = false;
+    panel_open_ = 0;
     toast_.shown = false;
     // Вікна, що опинились за межами меншого столу, — всередину.
     for (int i = 0; i < count_; ++i) {
@@ -621,6 +674,17 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
     const bool pressed = left_now && !left_before;
     if (popup_mouse(menu_, pressed)) return;
     if (popup_mouse(netpop_, pressed)) { draw_tray_network(); return; }
+    if (panel_open_ && pressed) {
+        const Rect pr = panel_rect();
+        if (pr.contains(mx_, my_)) {
+            if (deferred_count_ < kMaxDeferred)
+                deferred_[deferred_count_++] = {nullptr, panel_click_trampoline, int((mx_ - pr.x) | ((my_ - pr.y) << 16))};
+            return;
+        }
+        const int64_t cx = lw() - 8 * 2 * 8 - 16;
+        const bool on_icon = my_ < kTopBarH && mx_ >= cx - 150;   // клік по тому ж значку обробимо нижче
+        if (!on_icon) { close_panel(); if (my_ >= kTopBarH) return; }
+    }
     if (pressed && toast_.shown && toast_rect().contains(mx_, my_)) {   // клік по сповіщенню
         if (toast_.click && deferred_count_ < kMaxDeferred) deferred_[deferred_count_++] = {nullptr, toast_.click, toast_.arg};
         hide_toast();
@@ -635,8 +699,12 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
             render_popup(menu_);
             return;
         }
+        const int64_t clock_x = lw() - 8 * 2 * 8 - 16;
+        if (mx_ >= clock_x - 4) { open_panel(2); return; }              // годинник
+        if (mx_ >= clock_x - 150 && mx_ < clock_x - 10) { open_panel(1); return; }   // батарея
         const int64_t tl = tray_left();
         if (mx_ >= tl && mx_ < tl + kNetIconW) {         // значок мережі
+            close_panel();
             open_network_popup();
             draw_tray_network();
             return;
@@ -739,6 +807,7 @@ void Desktop::on_second() {
     IrqGuard guard; // захист від втручання інших потоків
     draw_clock();
     if (toast_.shown && timer::ticks() > toast_.until) hide_toast();
+    if (panel_open_) render_panel();
     if (net_state_ && net_state_() != net_state_drawn_) draw_tray_network();
     for (int i = 0; i < count_; ++i) windows_[i]->on_second();
 }
@@ -850,6 +919,14 @@ void Desktop::compose(const Rect& area) {
         if (!part.empty())
             for (int64_t y = part.y; y < part.y + part.h; ++y)
                 copy_pixels(back_.row(y) + part.x, pp->buf.row(y - m.y) + (part.x - m.x), part.w);
+    }
+
+    if (panel_open_) {
+        const Rect m = panel_rect();
+        const Rect part = m.intersect(r);
+        if (!part.empty())
+            for (int64_t y = part.y; y < part.y + part.h; ++y)
+                copy_pixels(back_.row(y) + part.x, panel_buf_.row(y - m.y) + (part.x - m.x), part.w);
     }
 
     // 4. Сповіщення.

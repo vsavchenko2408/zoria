@@ -22,6 +22,7 @@ done  v0.18 network stack (tested in QEMU), /home
 done  v0.19 taskbar of open programs, network icon and menu
 done  v0.20 USB 2.0 (EHCI), USB flash drives (read FAT32/ext2), notifications
 done  v0.21 resizable windows, interface size 75/100/125%
+done  v0.22 battery and clock panels in the tray, calendar, time zone
 
 next  object shell: commands pass tables, not text
 next  sandbox: programs see only what they are given
