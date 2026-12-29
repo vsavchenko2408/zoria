@@ -123,6 +123,7 @@ extern "C" [[noreturn]] void kmain() {
 
     cpu::load_gdt();      ok("GDT: kernel segments loaded");
     cpu::load_idt();      ok("IDT: 32 exception + 16 IRQ handlers");
+    cpu::enable_fpu();    ok("FPU/SSE enabled");
 
     if (!hhdm_request.response || !kernel_address_request.response || !memmap_request.response) {
         console.print("Bootloader did not provide memory info. Halted.\n");

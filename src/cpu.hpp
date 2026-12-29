@@ -14,7 +14,8 @@ namespace cpu {
 
 void load_gdt();
 void load_idt();
-void set_kernel_stack(uint64_t top);   // TSS.rsp0: куди перейти зі стеку програми при перериванні
+void set_kernel_stack(uint64_t top);
+void enable_fpu();                     // дозволити FPU/SSE (для програм)   // TSS.rsp0: куди перейти зі стеку програми при перериванні
 
 constexpr uint16_t kUserCode = 0x23, kUserData = 0x1B; // селектори кільця 3
 

@@ -60,6 +60,32 @@ int memcmp(const void* x, const void* y, size_t n) {
     for (; n; --n, ++a, ++b) if (*a != *b) return *a - *b;
     return 0;
 }
+double strtod(const char* s, char** end) {
+    while (*s == ' ' || *s == '\t') ++s;
+    int neg = 0;
+    if (*s == '-' || *s == '+') neg = *s++ == '-';
+    double v = 0;
+    int any = 0;
+    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s++ - '0'); any = 1; }
+    if (*s == '.') {
+        ++s;
+        double scale = 0.1;
+        while (*s >= '0' && *s <= '9') { v += (*s++ - '0') * scale; scale /= 10; any = 1; }
+    }
+    if (any && (*s == 'e' || *s == 'E')) {
+        const char* save = s++;
+        int eneg = 0, e = 0, digits = 0;
+        if (*s == '-' || *s == '+') eneg = *s++ == '-';
+        while (*s >= '0' && *s <= '9') { e = e * 10 + (*s++ - '0'); ++digits; }
+        if (!digits) s = save;
+        else while (e--) v = eneg ? v / 10 : v * 10;
+    }
+    if (end) *end = (char*)s;
+    return neg ? -v : v;
+}
+
+double atof(const char* s) { return strtod(s, 0); }
+
 int atoi(const char* s) {
     int sign = 1, v = 0;
     while (*s == ' ') ++s;
@@ -120,6 +146,59 @@ static void out_num(Out* o, unsigned long v, int base, int width, char pad, int 
     while (n) out_ch(o, tmp[--n]);
 }
 
+/* Дробове число з prec знаками після коми (без експоненти: для дуже великих — "inf"). */
+static void out_double(Out* o, double v, int width, int prec, char pad, int left) {
+    char tmp[64]; int n = 0;
+    if (v != v) { tmp[n++] = 'n'; tmp[n++] = 'a'; tmp[n++] = 'n'; }
+    else {
+        int neg = v < 0 || (v == 0 && 1 / v < 0);
+        if (neg) v = -v;
+        if (v > 1e18) { if (neg) tmp[n++] = '-'; tmp[n++] = 'i'; tmp[n++] = 'n'; tmp[n++] = 'f'; }
+        else {
+            double r = 0.5;
+            for (int i = 0; i < prec; ++i) r /= 10;
+            v += r;                                         /* округлення */
+            unsigned long ip = (unsigned long)v;
+            double frac = v - (double)ip;
+            char digits[24]; int d = 0;
+            do { digits[d++] = (char)('0' + ip % 10); ip /= 10; } while (ip);
+            if (neg) tmp[n++] = '-';
+            while (d) tmp[n++] = digits[--d];
+            if (prec > 0) {
+                tmp[n++] = '.';
+                for (int i = 0; i < prec && n < 62; ++i) {
+                    frac *= 10;
+                    int dig = (int)frac;
+                    tmp[n++] = (char)('0' + dig);
+                    frac -= dig;
+                }
+            }
+        }
+    }
+    if (!left) for (int i = n; i < width; ++i) out_ch(o, (pad == '0' && n && tmp[0] != '-') ? '0' : ' ');
+    for (int i = 0; i < n; ++i) out_ch(o, tmp[i]);
+    if (left) for (int i = n; i < width; ++i) out_ch(o, ' ');
+}
+
+/* %g: найкоротший запис без зайвих нулів у кінці. */
+static void out_general(Out* o, double v, int width, int left) {
+    char tmp[64];
+    Out t = {tmp, sizeof tmp, 0};
+    out_double(&t, v, 0, 10, ' ', 0);
+    tmp[t.len < sizeof tmp ? t.len : sizeof tmp - 1] = 0;
+    int len = (int)strlen(tmp);
+    int has_dot = 0;
+    for (int i = 0; i < len; ++i) if (tmp[i] == '.') has_dot = 1;
+    if (has_dot) {
+        while (len > 0 && tmp[len - 1] == '0') tmp[--len] = 0;
+        if (len > 0 && tmp[len - 1] == '.') tmp[--len] = 0;
+    }
+    if (len == 2 && tmp[0] == '-' && tmp[1] == '0') { tmp[0] = '0'; tmp[1] = 0; len = 1; }
+    if (!left) for (int i = len; i < width; ++i) out_ch(o, ' ');
+    for (int i = 0; i < len; ++i) out_ch(o, tmp[i]);
+    if (left) for (int i = len; i < width; ++i) out_ch(o, ' ');
+}
+
 int vsnprintf(char* buf, size_t size, const char* f, va_list ap) {
     Out o = {buf, size, 0};
     for (; *f; ++f) {
@@ -129,6 +208,9 @@ int vsnprintf(char* buf, size_t size, const char* f, va_list ap) {
         if (*f == '-') { left = 1; ++f; }
         if (*f == '0') { pad = '0'; ++f; }
         while (*f >= '0' && *f <= '9') width = width * 10 + (*f++ - '0');
+        int prec = 6;
+        if (*f == '.') { ++f; prec = 0; while (*f >= '0' && *f <= '9') prec = prec * 10 + (*f++ - '0'); }
+        if (prec > 15) prec = 15;
         while (*f == 'l') { is_long = 1; ++f; }
         switch (*f) {
             case 'd': case 'i': {
@@ -149,6 +231,8 @@ int vsnprintf(char* buf, size_t size, const char* f, va_list ap) {
                 if (left) for (int i = len; i < width; ++i) out_ch(&o, ' ');
                 break;
             }
+            case 'f': out_double(&o, va_arg(ap, double), width, prec, pad, left); break;
+            case 'g': out_general(&o, va_arg(ap, double), width, left); break;
             case '%': out_ch(&o, '%'); break;
             default: out_ch(&o, '%'); out_ch(&o, *f); break;
         }

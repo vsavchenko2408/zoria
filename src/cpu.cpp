@@ -182,4 +182,19 @@ void load_idt() {
     asm volatile("lidt %0" : : "m"(idtr) : "memory");
 }
 
+// FPU/SSE: самому ядру вони не потрібні (зібране з -mno-sse), але програмам — так.
+// CR0: EM=0 (не емулювати), MP=1, NE=1 (помилки — винятком #MF), TS=0.
+// CR4: OSFXSR=1 (ОС зберігає стан через FXSAVE), OSXMMEXCPT=1 (винятки SSE — #XM).
+void enable_fpu() {
+    uint64_t cr0, cr4;
+    asm volatile("mov %%cr0, %0" : "=r"(cr0));
+    cr0 &= ~((1ull << 2) | (1ull << 3));
+    cr0 |= (1ull << 1) | (1ull << 5);
+    asm volatile("mov %0, %%cr0" : : "r"(cr0));
+    asm volatile("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ull << 9) | (1ull << 10);
+    asm volatile("mov %0, %%cr4" : : "r"(cr4));
+    asm volatile("fninit");
+}
+
 } // namespace cpu

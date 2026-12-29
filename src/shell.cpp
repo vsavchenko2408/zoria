@@ -79,7 +79,7 @@ void cmd_help() {   // терміналу 57 колонок — кожен ря�
            .print("  disk    format hd0 (ERASES it)  install hd0\n")
            .print("  off     reboot  poweroff\n")
            .print("echo TEXT > FILE writes a file, >> appends.\n")
-           .print("Programs: paint, notes, sysinfo. Ctrl+C stops one.\n")
+           .print("Programs: paint, calc, notes, sysinfo. Ctrl+C stops one.\n")
            .print("Up/Down: history.  Tab: completes names.\n");
 }
 

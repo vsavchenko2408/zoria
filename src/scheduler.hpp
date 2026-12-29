@@ -25,6 +25,8 @@ struct Thread {
     uint64_t kstack_top;    // верх стеку ядра цього потоку (для TSS.rsp0)
     void* process;          // для потоків-програм: їхній Process
     void (*on_reap)(Thread*); // викликається, коли потік остаточно прибирають
+    uint8_t* fpu;           // 512 байтів стану FPU/SSE (FXSAVE), вирівняні на 16
+    uint8_t* fpu_raw;       // як виділено (для delete[])
 };
 
 void init();                                       // поточний код стає потоком "kernel"

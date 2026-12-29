@@ -37,6 +37,7 @@ void reap() {
         if (t->state == State::Dead && t != g_current) {
             if (t->on_reap) t->on_reap(t);   // наприклад, звільнити пам'ять програми
             delete[] t->stack;
+            delete[] t->fpu_raw;
             delete t;
         } else {
             g_threads[w++] = t;
@@ -76,8 +77,20 @@ void schedule() {
     if (prev->state == State::Running) prev->state = State::Ready;
     next->state = State::Running;
     g_current = next;
+    asm volatile("fxsave64 (%0)" : : "r"(prev->fpu) : "memory");
+    asm volatile("fxrstor64 (%0)" : : "r"(next->fpu) : "memory");
     switch_context(&prev->rsp, next->rsp);
     // Сюди потік prev повернеться, коли його знову оберуть.
+}
+
+// Стан FPU/SSE кожного потоку: зберігаємо при кожному перемиканні (просто і надійно;
+// FXSAVE/FXRSTOR — кілька сотень тактів, на тлі 10 мс кванту це дрібниця).
+alignas(16) uint8_t g_fpu_initial[512];
+
+void give_fpu_area(Thread* t) {
+    t->fpu_raw = new uint8_t[512 + 16];
+    t->fpu = reinterpret_cast<uint8_t*>((reinterpret_cast<uint64_t>(t->fpu_raw) + 15) & ~0xFull);
+    for (int i = 0; i < 512; ++i) t->fpu[i] = g_fpu_initial[i];
 }
 
 void idle_loop(void*) {
@@ -90,7 +103,11 @@ void idle_loop(void*) {
 } // namespace
 
 void init() {
+    // Початковий стан для нових потоків: FPU після FNINIT, SSE — усі винятки замасковані.
+    const uint32_t mxcsr = 0x1F80;
+    asm volatile("fninit; ldmxcsr %0; fxsave64 %1" : : "m"(mxcsr), "m"(g_fpu_initial) : "memory");
     auto* t = new Thread{};
+    give_fpu_area(t);
     t->id = g_next_id++;
     copy_name(t->name, "desktop");
     t->state = State::Running;
@@ -113,6 +130,7 @@ Thread* spawn(const char* name, EntryFn fn, void* arg, bool critical, uint64_t c
     t->critical = critical;
     t->cr3 = cr3;
     t->stack = new uint8_t[kStackSize];
+    give_fpu_area(t);
     t->kstack_top = (reinterpret_cast<uint64_t>(t->stack + kStackSize)) & ~0xFull;
 
     // Готуємо стек так, ніби потік уже колись зупинився в switch_context:

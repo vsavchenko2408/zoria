@@ -1,4 +1,4 @@
-# Zoria OS v0.14
+# Zoria OS v0.15
 
 Власна операційна система з нуля на C++ (не Linux, не Unix).
 
@@ -42,6 +42,9 @@
 - v0.12.1: програма, що відкрила вікно, сама переходить у фон (без &)
 - v0.12: вікна для програм (SYS_WIN_*), події миші й клавіатури, бібліотека zgfx;
   програми paint (малювалка, зберігає BMP) і life (гра «Життя»); запуск у фоні через &
+- v0.15: FPU/SSE для програм (стан зберігається при кожному перемиканні потоків, FXSAVE),
+  дробові числа в libz: printf %f/%g, strtod/atof, математика (sqrt, sin, cos, exp, log, pow...);
+  програма calc (калькулятор)
 - v0.14: USB-миша (EHCI віддає порти UHCI, драйвер UHCI, HID boot protocol), команда usb;
   яскравість: клавіші Fn (ACPI Notify 0x86/0x87), рівні _BCL сортуються, brightness levels
 - v0.13.1: яскравість трьома способами (ШІМ GM45, ACPI _BCM, LBPC), brightness info
@@ -57,7 +60,7 @@
 - `user/include/zgfx.h` — вікно і малювання: gfx_open, gfx_fill_rect, gfx_line, gfx_text, gfx_show
 - Цикл віконної програми: `win_event(&ev, -1)` чекає подію (миша, клавіша, хрестик)
 - `paint &` — запустити у фоні, термінал лишається вільним
-- Поки без FPU/SSE (float, double): ядро ще не зберігає їхній стан
+- float і double працюють (з v0.15); математика — `sqrt`, `sin`, `pow`... у `zoria.h`
 
 ## Збірка на Debian
 ```
@@ -93,6 +96,7 @@ make run      # запуск у QEMU
 - `src/scheduler.*`, `src/switch.asm` — планувальник і перемикання контексту
 - `src/vfs.*`, `src/tarfs.*`, `src/fatfs.*` — файлові системи
 - `src/ahci.*`, `src/storage.*` — диски SATA і розділи
+- `user/lib/zmath.c` — математичні функції для програм
 - `src/usb.*` — USB: EHCI→UHCI, миша
 - `src/cpufreq.*` — частота процесора, `src/power.*` — затемнення екрана
 - `src/userwin.*` — вікна програм користувача (події, показ буфера)

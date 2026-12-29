@@ -30,6 +30,28 @@ int  win_present(const uint32_t* pixels, int x, int y, int w, int h);
 int  win_event(struct zevent* ev, int timeout_ms);   /* 1 — є подія, 0 — минув час */
 void win_close(void);
 
+/* ---- математика (zmath.c): x87 і SSE2 процесора ---- */
+#define M_PI 3.14159265358979323846
+#define M_E  2.71828182845904523536
+double sqrt(double x);
+double fabs(double x);
+double floor(double x);
+double ceil(double x);
+double round(double x);
+double fmod(double x, double y);
+double sin(double x);
+double cos(double x);
+double tan(double x);
+double atan(double x);
+double atan2(double y, double x);
+double asin(double x);
+double acos(double x);
+double exp(double x);
+double log(double x);
+double log10(double x);
+double log2(double x);
+double pow(double x, double y);
+
 /* ---- рядки і пам'ять ---- */
 size_t strlen(const char* s);
 int    strcmp(const char* a, const char* b);
@@ -40,6 +62,8 @@ void*  memcpy(void* dst, const void* src, size_t n);
 void*  memset(void* dst, int c, size_t n);
 int    memcmp(const void* a, const void* b, size_t n);
 int    atoi(const char* s);
+double strtod(const char* s, char** end);
+double atof(const char* s);
 
 /* ---- динамічна пам'ять ---- */
 void*  malloc(size_t size);
