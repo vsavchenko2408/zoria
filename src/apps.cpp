@@ -64,6 +64,7 @@ SysMonWindow* g_sysmon = nullptr;
 TerminalWindow::TerminalWindow(int64_t x, int64_t y, int64_t w, int64_t h)
     : Window("Terminal", x, y, w, h, true), con_(new Console) {
     con_->init(&content(), 0, 2);
+    con_->enable_history();
     con_->flush_hook = [] { gui::desktop.update(); };
     set_resizable(320, 160);
 }
@@ -644,8 +645,8 @@ void draw_battery_panel(Framebuffer& fb) {
 
     const int64_t bar_w = fb.width() - 32;
     fb.fill_rect(16, 50, bar_w, 10, {50, 54, 76});
-    const Color fill = b.charging ? Color{120, 220, 255} : b.percent > 50 ? Color{90, 230, 120}
-                     : b.percent > 20 ? Color{255, 210, 80} : Color{255, 70, 60};
+    const Color fill = b.charging ? Color{120, 220, 255} : b.percent > 20 ? Color{90, 230, 120}
+                     : b.percent > 10 ? Color{255, 160, 50} : Color{255, 70, 60};
     fb.fill_rect(16, 50, bar_w * int64_t(b.percent > 100 ? 100 : b.percent) / 100, 10, fill);
 
     int64_t y = 74;

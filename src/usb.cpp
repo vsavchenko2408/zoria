@@ -250,7 +250,8 @@ void poll_mouse(Uhci& c, int port) {
         const int len = int(((st & 0x7FF) + 1) & 0x7FF);
         if (len >= 3) {
             const uint8_t* r = c.pool->report[port];
-            mouse::push_usb(int8_t(r[1]), int8_t(r[2]), r[0]);
+            // Багато мишей і в протоколі boot надсилають четвертий байт — колесо (як у Linux usbmouse).
+            mouse::push_usb(int8_t(r[1]), int8_t(r[2]), r[0], len >= 4 ? int(int8_t(r[3])) : 0);
             ++m.reports;
         }
         m.toggle ^= 1;

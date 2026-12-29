@@ -5,7 +5,7 @@ USER_CFLAGS  := -std=c11 -O2 -Wall -Wextra -ffreestanding -fno-builtin -nostdlib
 USER_LDFLAGS := -nostdlib -static -z max-page-size=0x1000 -z noexecstack -T user/user.ld
 
 USER_APPS := $(patsubst user/apps/%.c,build/bin/%,$(wildcard user/apps/*.c))
-USER_LIB  := build/user/crt0.o build/user/libz.o build/user/zmath.o build/user/zgfx.o build/user/zcrypto.o build/user/ztls.o
+USER_LIB  := build/user/crt0.o build/user/libz.o build/user/zmath.o build/user/zgfx.o build/user/zcrypto.o build/user/zx509.o build/user/ztls.o
 
 build/user/crt0.o: user/lib/crt0.asm
 	@mkdir -p build/user
@@ -27,7 +27,11 @@ build/user/zcrypto.o: user/lib/zcrypto.c user/include/zcrypto.h user/include/zor
 	@mkdir -p build/user
 	$(USER_CC) $(USER_CFLAGS) -c $< -o $@
 
-build/user/ztls.o: user/lib/ztls.c user/include/ztls.h user/include/zcrypto.h user/include/zoria.h
+build/user/zx509.o: user/lib/zx509.c user/include/zx509.h user/include/zcrypto.h user/include/zoria.h
+	@mkdir -p build/user
+	$(USER_CC) $(USER_CFLAGS) -c $< -o $@
+
+build/user/ztls.o: user/lib/ztls.c user/include/zx509.h user/include/ztls.h user/include/zcrypto.h user/include/zoria.h
 	@mkdir -p build/user
 	$(USER_CC) $(USER_CFLAGS) -c $< -o $@
 

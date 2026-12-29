@@ -473,6 +473,11 @@ int main(int argc, char** argv) {
             if (gfx_resize(&cv, ev.x, ev.y) == 0) { ensure_visible(); redraw(); }
             continue;
         }
+        if (ev.type == EV_WHEEL) {                 /* колесо: >0 — вгору */
+            if (mode == MODE_LIST) scroll_list(-ev.key * 3);
+            else if (mode == MODE_TEXT) scroll_view(-ev.key * 3);
+            continue;
+        }
         if (ev.type == EV_MOUSE_DOWN) click(ev.x, ev.y);
         if (ev.type != EV_KEY) continue;
         int k = ev.key;

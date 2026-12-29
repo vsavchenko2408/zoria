@@ -56,6 +56,7 @@ struct zwifi_net {
 #define EV_KEY        4   /* key: символ ASCII або KEY_UP... */
 #define EV_CLOSE      5   /* натиснули хрестик */
 #define EV_RESIZE     6   /* x, y — нова ширина й висота вмісту; перемалюйте все    */
+#define EV_WHEEL      7   /* колесо миші: key — кроки (>0 — від себе, вгору), x, y — курсор */
 
 #define KEY_UP    0x100
 #define KEY_DOWN  0x101

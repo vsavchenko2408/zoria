@@ -15,6 +15,11 @@ public:
     void backspace();
     void show_cursor(bool visible);
 
+    // Історія прокрутки (для вікон терміналу): рядки, що пішли за верхній край.
+    void enable_history();
+    void scroll_view(int lines);           // >0 — назад в історію, <0 — до свіжого тексту
+    bool viewing_history() const { return view_ > 0; }
+
     // Яку частину своєї поверхні консоль змінила з минулого разу (для композитора).
     bool take_dirty(uint64_t& x, uint64_t& y, uint64_t& w, uint64_t& h);
     // Викликається, коли треба негайно показати текст (наприклад, при kernel panic).
@@ -33,7 +38,10 @@ private:
     };
     static constexpr uint64_t kMaxCols = 240, kMaxRows = 100;
 
+    static constexpr uint64_t kHistory = 500;
     void newline();
+    void back_to_live();                   // будь-який новий текст повертає до низу
+    const Cell* view_line(uint64_t row) const;
     void mark(uint64_t x, uint64_t y, uint64_t w, uint64_t h);
     void draw_cell(uint64_t col, uint64_t row);
     void redraw_all();
@@ -46,6 +54,8 @@ private:
     unsigned scale_ = 1;
     Color fg_{220, 220, 220};
     Color bg_{16, 18, 28};
+    Cell* hist_ = nullptr;                 // kHistory x kMaxCols, кільце
+    uint64_t hist_count_ = 0, hist_next_ = 0, view_ = 0;
     bool dirty_ = false;
     uint64_t dx0_ = 0, dy0_ = 0, dx1_ = 0, dy1_ = 0;
 };

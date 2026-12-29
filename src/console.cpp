@@ -56,6 +56,37 @@ void Console::resize() {
     redraw_all();
 }
 
+void Console::enable_history() {
+    IrqGuard guard;
+    if (!hist_) hist_ = new Cell[kHistory * kMaxCols];
+}
+
+// Рядок, який зараз видно в рядку row вікна (з урахуванням прокрутки в історію).
+const Console::Cell* Console::view_line(uint64_t row) const {
+    if (view_ == 0) return cells_[row];
+    const uint64_t idx = hist_count_ - view_ + row;        // 0 — найстаріший рядок історії
+    if (idx >= hist_count_) return cells_[idx - hist_count_];
+    const uint64_t slot = (hist_next_ + kHistory - hist_count_ + idx) % kHistory;
+    return hist_ + slot * kMaxCols;
+}
+
+void Console::scroll_view(int lines) {
+    IrqGuard guard;
+    if (!hist_ || !fb_) return;
+    int64_t v = int64_t(view_) + lines;
+    if (v < 0) v = 0;
+    if (v > int64_t(hist_count_)) v = int64_t(hist_count_);
+    if (uint64_t(v) == view_) return;
+    view_ = uint64_t(v);
+    redraw_all();
+}
+
+void Console::back_to_live() {
+    if (view_ == 0) return;
+    view_ = 0;
+    redraw_all();
+}
+
 void Console::mark(uint64_t x, uint64_t y, uint64_t w, uint64_t h) {
     if (!dirty_) { dx0_ = x; dy0_ = y; dx1_ = x + w; dy1_ = y + h; dirty_ = true; return; }
     if (x < dx0_) dx0_ = x;
@@ -73,6 +104,7 @@ bool Console::take_dirty(uint64_t& x, uint64_t& y, uint64_t& w, uint64_t& h) {
 }
 
 void Console::clear() {
+    view_ = 0;
     for (uint64_t r = 0; r < rows_; ++r)
         for (uint64_t c = 0; c < cols_; ++c) cells_[r][c] = {' ', fg_};
     col_ = row_ = 0;
@@ -83,7 +115,7 @@ void Console::clear() {
 }
 
 void Console::draw_cell(uint64_t col, uint64_t row) {
-    const Cell& cell = cells_[row][col];
+    const Cell& cell = view_line(row)[col];
     fb_->draw_char(col * 8 * scale_, top_ + row * line_height() + scale_,
                    cell.ch, cell.fg, bg_, scale_);
     mark(col * 8 * scale_, top_ + row * line_height(), 8 * scale_, line_height());
@@ -92,9 +124,18 @@ void Console::draw_cell(uint64_t col, uint64_t row) {
 void Console::redraw_all() {
     fb_->fill_rect(0, top_, fb_->width(), fb_->height() - top_, bg_);
     mark(0, top_, fb_->width(), fb_->height() - top_);
-    for (uint64_t r = 0; r < rows_; ++r)
+    for (uint64_t r = 0; r < rows_; ++r) {
+        const Cell* line = view_line(r);
         for (uint64_t c = 0; c < cols_; ++c)
-            if (cells_[r][c].ch != ' ') draw_cell(c, r);
+            if (line[c].ch != ' ') draw_cell(c, r);
+    }
+    if (view_ > 0) {                                        // смужка: скільки ще вгору
+        const uint64_t h = fb_->height() - top_;
+        const uint64_t total = hist_count_ + rows_;
+        const uint64_t bar = h * rows_ / total < 12 ? 12 : h * rows_ / total;
+        const uint64_t pos = (h - bar) * (hist_count_ - view_) / (hist_count_ ? hist_count_ : 1);
+        fb_->fill_rect(fb_->width() - 4, top_ + pos, 4, bar, Color{255, 150, 60});
+    }
 }
 
 void Console::newline() {
@@ -103,7 +144,13 @@ void Console::newline() {
     col_ = 0;
     if (++row_ < rows_) return;
 
-    // Прокрутка: зсуваємо сітку на рядок вгору і перемальовуємо.
+    // Прокрутка: верхній рядок іде в історію, сітка зсувається на рядок вгору.
+    if (hist_) {
+        Cell* dst = hist_ + hist_next_ * kMaxCols;
+        for (uint64_t c = 0; c < kMaxCols; ++c) dst[c] = c < cols_ ? cells_[0][c] : Cell{' ', fg_};
+        hist_next_ = (hist_next_ + 1) % kHistory;
+        if (hist_count_ < kHistory) ++hist_count_;
+    }
     for (uint64_t r = 1; r < rows_; ++r)
         for (uint64_t c = 0; c < cols_; ++c) cells_[r - 1][c] = cells_[r][c];
     for (uint64_t c = 0; c < cols_; ++c) cells_[rows_ - 1][c] = {' ', fg_};
@@ -113,6 +160,7 @@ void Console::newline() {
 
 Console& Console::print(char c) {
     IrqGuard guard; // захист від втручання інших потоків
+    if (view_) back_to_live();
     if (c == '\n') { newline(); return *this; }
     serial::put(c);
     if (!fb_) return *this;
@@ -125,6 +173,7 @@ Console& Console::print(char c) {
 
 void Console::backspace() {
     IrqGuard guard; // захист від втручання інших потоків
+    if (view_) back_to_live();
     if (col_ == 0) return;
     --col_;
     cells_[row_][col_] = {' ', fg_};
@@ -134,7 +183,7 @@ void Console::backspace() {
 
 void Console::show_cursor(bool visible) {
     IrqGuard guard; // захист від втручання інших потоків
-    if (!fb_ || col_ >= cols_) return;
+    if (!fb_ || col_ >= cols_ || view_) return;
     const uint64_t x = col_ * 8 * scale_;
     const uint64_t y = top_ + row_ * line_height() + 8 * scale_;
     fb_->fill_rect(x, y, 8 * scale_, scale_ * 2, visible ? Color{255, 190, 80} : bg_);

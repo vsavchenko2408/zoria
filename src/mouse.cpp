@@ -33,13 +33,14 @@ constexpr unsigned kQueue = 128;
 Event g_queue[kQueue];
 volatile unsigned g_head = 0, g_tail = 0;
 
-uint8_t g_packet[3];
+uint8_t g_packet[4];
+unsigned g_packet_size = 3;
 uint8_t g_ps2_buttons = 0, g_usb_buttons = 0;   // кнопки тачпада і USB-миші натискають разом
 
-void push(int dx, int dy, uint8_t buttons) {
+void push(int dx, int dy, uint8_t buttons, int wheel) {
     const unsigned next = (g_head + 1) % kQueue;
     if (next == g_tail) return;
-    g_queue[g_head] = {dx, dy, buttons};
+    g_queue[g_head] = {dx, dy, buttons, wheel};
     g_head = next;
 }
 volatile uint64_t g_irqs = 0, g_packets = 0;
@@ -59,8 +60,18 @@ bool init() {
     wait_write();
     io::outb(DATA, config);
 
-    const bool ok = mouse_cmd(0xF6)       // налаштування за замовчуванням
-                 && mouse_cmd(0xF4);      // почати надсилати пакети
+    bool ok = mouse_cmd(0xF6);            // налаштування за замовчуванням
+    // "Чарівна" послідовність IntelliMouse: частота 200, 100, 80, потім спитати ID.
+    // Відповідь 3 — миша з колесом, пакети стають 4-байтовими.
+    if (ok && mouse_cmd(0xF3) && mouse_cmd(200) && mouse_cmd(0xF3) && mouse_cmd(100)
+           && mouse_cmd(0xF3) && mouse_cmd(80) && mouse_cmd(0xF2)) {
+        if (wait_read()) {
+            const uint8_t id = io::inb(DATA);
+            if (id == 3 || id == 4) g_packet_size = 4;
+        }
+    }
+    mouse_cmd(0xF3); mouse_cmd(100);      // звичайна частота
+    ok = ok && mouse_cmd(0xF4);           // почати надсилати пакети
     while (io::inb(STATUS) & 0x01) io::inb(DATA); // прибрати залишки
     return ok;
 }
@@ -75,7 +86,7 @@ void on_irq() {
     // Синхронізація: у першому байті пакета біт 3 завжди 1.
     if (g_index == 0 && !(b & 0x08)) return;
     g_packet[g_index++] = b;
-    if (g_index < 3) return;
+    if (g_index < g_packet_size) return;
     g_index = 0;
 
     const uint8_t flags = g_packet[0];
@@ -90,16 +101,20 @@ void on_irq() {
 
     g_packets = g_packets + 1;
     g_ps2_buttons = flags & 0x07;
-    push(accel(dx), -accel(dy), uint8_t(g_ps2_buttons | g_usb_buttons));
+    int wheel = 0;
+    if (g_packet_size == 4) wheel = -int(int8_t(uint8_t(g_packet[3] << 4)) >> 4);   // 4 біти зі знаком, + — до себе
+    push(accel(dx), -accel(dy), uint8_t(g_ps2_buttons | g_usb_buttons), wheel);
 }
 
-void push_usb(int dx, int dy, uint8_t buttons) {
+bool ps2_has_wheel() { return g_packet_size == 4; }
+
+void push_usb(int dx, int dy, uint8_t buttons, int wheel) {
     // Прискорення м'якше, ніж у тачпада: USB-миша й так дає точні зсуви.
     auto accel = [](int v) { return (v > 6 || v < -6) ? v * 2 : v; };
     {
         IrqGuard guard;                // черга спільна з перериванням IRQ12
         g_usb_buttons = buttons & 0x07;
-        push(accel(dx), accel(dy), uint8_t(g_ps2_buttons | g_usb_buttons));
+        push(accel(dx), accel(dy), uint8_t(g_ps2_buttons | g_usb_buttons), wheel);
     }
     power::note_input();
 }

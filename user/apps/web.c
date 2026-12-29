@@ -578,6 +578,8 @@ static void url_encode(const char* s, char* out, int cap) {
 static char* g_resp = 0;
 static char g_tls_error[160] = "";
 static int g_secure = 0;
+static int g_insecure_once = 0;    /* користувач натиснув "Open anyway" — один раз без перевірки */
+static char g_secure_note[200] = "";
 static int g_fallback = 0;        /* сторінку дав FrogFind замість власного HTTPS; g_secure — сторінка прийшла по HTTPS */
 
 /* Завантажити адресу. Повертає довжину тіла; *body — початок тіла в g_resp. */
@@ -592,18 +594,22 @@ static int http_get(const Url* u, char** body, int* status, char* location, char
     if (u->https) {
         char err[160];
         snprintf(msg, sizeof msg, "Secure connection (TLS 1.3) to %s...", u->host); set_status(msg);
-        tls = ztls_open(ip, u->port, u->host, err, sizeof err);
+        tls = ztls_open(ip, u->port, u->host, g_insecure_once ? ZTLS_INSECURE : 0, err, sizeof err);
         if (!tls) {
             snprintf(g_tls_error, sizeof g_tls_error, "%s", err);
+            if (!strncmp(err, "certificate problem", 19)) return -3;   /* показати попередження */
             return -2;                               /* виклик спробує FrogFind */
         }
+        const char* prob = ztls_cert_problem(tls);
+        if (prob) snprintf(g_secure_note, sizeof g_secure_note, "NOT SECURE: %s", prob);
+        else snprintf(g_secure_note, sizeof g_secure_note, "Secure: %s", ztls_cert_info(tls));
     } else {
         s = tcp_connect(ip, u->port, 10000);
         if (s < 0) { set_status("Could not connect to the server."); return -1; }
     }
     char req[1600];
     int rl = snprintf(req, sizeof req,
-        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria/0.26 (web)\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.1\r\n"
+        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria/0.27 (web)\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.1\r\n"
         "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", u->path, u->host);
     if (tls) ztls_write(tls, req, rl); else tcp_send(s, req, rl);
     if (!g_resp) g_resp = (char*)malloc(MAX_PAGE + 1);
@@ -665,9 +671,9 @@ static int g_hist = 0;
 static const char* kHome =
     "<title>Zoria web</title><h1>Zoria web</h1>"
     "<p>A simple browser: text, headings, lists and links. No JavaScript, no pictures yet.</p>"
-    "<p><b>HTTPS</b> sites open directly with Zoria's own TLS 1.3. The connection is encrypted, "
-    "but the site's certificate is <b>not checked yet</b>, so do not type passwords or private data. "
-    "If a site's TLS fails, the page is fetched through <b>FrogFind</b> instead.</p>"
+    "<p><b>HTTPS</b> sites open directly with Zoria's own TLS 1.3. Zoria checks each site's certificate "
+    "against the Mozilla list of trusted authorities, so the status bar shows <b>Secure</b> only when the site "
+    "is really who it says it is. If a site's TLS fails, the page is fetched through <b>FrogFind</b> instead.</p>"
     "<p>Type an address (like example.com) or words to search, then press Enter.</p>"
     "<h3>Try</h3><ul>"
     "<li><a href=\"http://frogfind.com/\">FrogFind</a> - search the web</li>"
@@ -694,6 +700,8 @@ static void show_message(const char* title, const char* text) {
 }
 
 static void navigate(const char* target, int add_history) {
+    g_insecure_once = 0;
+    if (starts_ci(target, "insecure:")) { target += 9; g_insecure_once = 1; }   /* "Open anyway" */
     char url[1100];
     /* Адреса без схеми: схоже на сайт — http://, інакше — пошук у FrogFind. */
     if (!strcmp(target, "about:home")) {
@@ -722,6 +730,22 @@ static void navigate(const char* target, int add_history) {
             snprintf(url, sizeof url, "http://frogfind.com/read.php?a=%s", enc);
             g_fallback = 1;
             continue;
+        }
+        if (n == -3) {
+            char t[1600], safe[300]; int k = 0;
+            for (const char* q = g_tls_error + 21; *q && k < 290; ++q) if (*q != '<' && *q != '>') safe[k++] = *q;
+            safe[k] = 0;
+            snprintf(t, sizeof t,
+                "Zoria could not confirm that this really is <b>%s</b>: %s.</p>"
+                "<p>Someone on the network could be pretending to be the site, or the site is set up wrongly. "
+                "If the computer's clock is wrong, set it in the clock panel and try again.</p>"
+                "<ul><li><a href=\"about:home\">Go back home</a></li>"
+                "<li><a href=\"insecure:%s\">Open anyway (not safe: do not type passwords)</a></li></ul><p>",
+                u.host, safe, url);
+            show_message("Certificate problem", t);
+            set_status(g_tls_error);
+            if (add_history && g_hist < 32) g_history[g_hist++] = dupn(url, (int)strlen(url));
+            return;
         }
         if (n < 0) return;
         g_secure = u.https;
@@ -763,7 +787,7 @@ static void navigate(const char* target, int add_history) {
             return;
         }
         if (g_secure && status == 200)
-            snprintf(st, sizeof st, "[TLS 1.3, certificate not checked yet] %s  (%d KB)", g_title[0] ? g_title : url, n / 1024);
+            snprintf(st, sizeof st, "[%s] %s  (%d KB)", g_secure_note, g_title[0] ? g_title : url, n / 1024);
         else if (status != 200) snprintf(st, sizeof st, "HTTP %d  %s", status, g_title);
         else snprintf(st, sizeof st, "%s  (%d KB, %d links)", g_title[0] ? g_title : url, n / 1024, g_nlinks);
         set_status(st);
@@ -791,7 +815,8 @@ static void click_page(int x, int y) {
             const char* href = g_links[w->link];
             if (href[0] == '#') return;
             if (starts_ci(href, "mailto:")) { set_status("E-mail links are not supported."); return; }
-            if (!strncmp(g_url, "about:", 6)) snprintf(next, sizeof next, "%s", href);
+            if (!strncmp(g_url, "about:", 6) || starts_ci(href, "insecure:") || starts_ci(href, "about:"))
+                snprintf(next, sizeof next, "%s", href);
             else resolve(g_url, href, next, sizeof next);
             navigate(next, 1);
             return;
@@ -830,6 +855,7 @@ int main(int argc, char** argv) {
             continue;
         }
         if (ev.type == EV_MOUSE_MOVE) { hover(ev.x, ev.y); continue; }
+        if (ev.type == EV_WHEEL) { scroll_by(-ev.key * LINE_H * 3); continue; }   /* колесо: >0 — вгору */
         if (ev.type == EV_MOUSE_DOWN) {
             if (ev.y < BAR) {
                 if (ev.x < 44) { go_back(); continue; }

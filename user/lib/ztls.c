@@ -2,6 +2,7 @@
  * Сертифікат сервера поки не перевіряється (див. ztls.h). */
 #include "../include/ztls.h"
 #include "../include/zcrypto.h"
+#include "../include/zx509.h"
 
 #define REC_MAX (16384 + 256)
 
@@ -18,12 +19,42 @@ struct ztls {
     int encrypted_read, encrypted_write;
     unsigned char s_ap[32];
     int closed;
+    /* сертифікат */
+    unsigned char* certmsg;           /* копія повідомлення Certificate */
+    const unsigned char* leaf; int leaf_len;
+    const char* cert_err;             /* NULL — ланцюжок перевірено */
+    char cert_info[160];
+    int have_cv;
 };
+
+static char g_cert_why[200];
 
 static void tcopy(void* d, const void* s, size_t n) { unsigned char* a = d; const unsigned char* b = s; while (n--) *a++ = *b++; }
 static void tzero(void* d, size_t n) { volatile unsigned char* a = d; while (n--) *a++ = 0; }
 static void memmove_z(unsigned char* d, const unsigned char* s, int n) { for (int i = 0; i < n; ++i) d[i] = s[i]; }
 static void seterr(char* err, int len, const char* msg) { if (err && len > 0) snprintf(err, (size_t)len, "%s", msg); }
+
+/* ---- кореневі сертифікати і час ---- */
+#ifdef ZTLS_HOST
+static void load_roots(void) {}
+static long current_time(void) { return 0; }
+#else
+static void load_roots(void) {
+    static int tried = 0;
+    if (tried) return;
+    tried = 1;
+    unsigned long size = 0; int dir = 0;
+    if (stat_file(ZTLS_ROOTS, &size, &dir) != 0 || dir || size < 8 || size > 4000000) return;
+    unsigned char* buf = (unsigned char*)malloc(size);
+    int fd = open(ZTLS_ROOTS, 0);
+    if (fd < 0) { free(buf); return; }
+    unsigned long got = 0;
+    while (got < size) { long r = read(fd, buf + got, size - got); if (r <= 0) break; got += (unsigned long)r; }
+    close(fd);
+    if (got != size || zx509_roots_set(buf, (long)size) < 0) free(buf);
+}
+static long current_time(void) { return time(); }
+#endif
 
 /* ---- транспорт ---- */
 static int send_all(ztls* t, const unsigned char* p, long n) {
@@ -135,7 +166,7 @@ static const char* alert_text(int code) {
     return "alert from the server";
 }
 
-ztls* ztls_connect(const ztls_io* io, const char* host, char* err, int errlen) {
+ztls* ztls_connect(const ztls_io* io, const char* host, int flags, char* err, int errlen) {
     ztls* t = (ztls*)calloc(1, sizeof(ztls));
     if (!t) { seterr(err, errlen, "out of memory"); return 0; }
     t->io = *io;
@@ -227,6 +258,7 @@ ztls* ztls_connect(const ztls_io* io, const char* host, char* err, int errlen) {
                 t->encrypted_read = 1; t->rseq = 0;
                 stage = 1;
             } else {
+                if (mtype == 20 && !t->have_cv) { fail = "the server did not prove its key (no CertificateVerify)"; goto out; }
                 if (mtype == 20) {                                  /* Finished сервера */
                     unsigned char fk[32], th[32], expect[32];
                     expand_label(s_hs, "finished", 0, 0, fk, 32);
@@ -260,8 +292,49 @@ ztls* ztls_connect(const ztls_io* io, const char* host, char* err, int errlen) {
                     return t;
                 }
                 if (mtype == 13) { fail = "the server asks for a client certificate"; goto out; }
-                /* EncryptedExtensions (8), Certificate (11), CertificateVerify (15): у транскрипт.
-                 * TODO: перевірка ланцюжка сертифікатів і підпису CertificateVerify. */
+                if (mtype == 11 && !t->certmsg) {               /* Certificate: ланцюжок сертифікатів */
+                    t->certmsg = (unsigned char*)malloc((size_t)mlen + 1);
+                    tcopy(t->certmsg, body, (size_t)mlen);
+                    const unsigned char* certs[10]; int lens[10]; int nc = 0;
+                    const unsigned char* q = t->certmsg; const unsigned char* qe = t->certmsg + mlen;
+                    if (q < qe) q += 1 + q[0];                  /* certificate_request_context */
+                    if (q + 3 <= qe) q += 3;                    /* довжина списку */
+                    while (q + 3 <= qe && nc < 10) {
+                        int cl = (q[0] << 16) | (q[1] << 8) | q[2];
+                        q += 3;
+                        if (q + cl > qe) break;
+                        certs[nc] = q; lens[nc] = cl; ++nc;
+                        q += cl;
+                        if (q + 2 > qe) break;
+                        q += 2 + ((q[0] << 8) | q[1]);          /* розширення запису */
+                    }
+                    if (!nc) { fail = "the server sent no certificate"; goto out; }
+                    t->leaf = certs[0]; t->leaf_len = lens[0];
+                    zx509_describe(t->leaf, t->leaf_len, t->cert_info, sizeof t->cert_info);
+                    load_roots();
+                    long now = io->now ? io->now : current_time();
+                    t->cert_err = zx509_verify_chain(certs, lens, nc, host, now);
+                    if (t->cert_err && !(flags & ZTLS_INSECURE)) {
+                        snprintf(g_cert_why, sizeof g_cert_why, "certificate problem: %s", t->cert_err);
+                        fail = g_cert_why; goto out;
+                    }
+                }
+                if (mtype == 15) {                              /* CertificateVerify: підпис рукостискання */
+                    if (!t->leaf || mlen < 4) { fail = "bad CertificateVerify"; goto out; }
+                    int scheme = (body[0] << 8) | body[1], sl = (body[2] << 8) | body[3];
+                    if (4 + sl > mlen) { fail = "bad CertificateVerify"; goto out; }
+                    unsigned char content[64 + 34 + 32], th[32];
+                    for (int i = 0; i < 64; ++i) content[i] = 0x20;
+                    tcopy(content + 64, "TLS 1.3, server CertificateVerify", 33);
+                    content[97] = 0;
+                    sha256_ctx tmp = transcript; sha256_final(&tmp, th);
+                    tcopy(content + 98, th, 32);
+                    const char* why = zx509_verify_tls(t->leaf, t->leaf_len, scheme, content, 130, body + 4, sl);
+                    if (why) { snprintf(g_cert_why, sizeof g_cert_why, "%s", why); fail = g_cert_why; goto out; }
+                    t->have_cv = 1;
+                }
+
+                /* EncryptedExtensions (8), Certificate (11), CertificateVerify (15): у транскрипт. */
                 sha256_update(&transcript, hs, (size_t)(4 + mlen));
             }
             memmove_z(hs, hs + 4 + mlen, hs_len - 4 - mlen);
@@ -282,6 +355,7 @@ ztls* ztls_connect(const ztls_io* io, const char* host, char* err, int errlen) {
 out:
     seterr(err, errlen, fail);
     tzero(priv, 32);
+    if (t->certmsg) free(t->certmsg);
     free(t);
     return 0;
 }
@@ -331,11 +405,14 @@ void ztls_close(ztls* t) {
     if (!t) return;
     static const unsigned char notify[2] = {1, 0};
     write_record(t, 21, notify, 2);
+    if (t->certmsg) free(t->certmsg);
     tzero(t, sizeof *t);
     free(t);
 }
 
 const char* ztls_cipher(const ztls* t) { (void)t; return "TLS 1.3, AES-128-GCM, X25519"; }
+const char* ztls_cert_problem(const ztls* t) { return t->cert_err; }
+const char* ztls_cert_info(const ztls* t) { return t->cert_info; }
 
 #ifndef ZTLS_HOST
 /* ---- Транспорт Zoria: TCP через системні виклики, випадковість — з тремтіння таймера ---- */
@@ -379,13 +456,13 @@ static void z_random(void* c, unsigned char* out, int n) {
 
 typedef struct { ztls* t; zio_ctx io; } ztls_owned;
 
-ztls* ztls_open(const unsigned char ip[4], int port, const char* host, char* err, int errlen) {
+ztls* ztls_open(const unsigned char ip[4], int port, const char* host, int flags, char* err, int errlen) {
     int s = tcp_connect(ip, port, 10000);
     if (s < 0) { seterr(err, errlen, "could not connect to the server"); return 0; }
     zio_ctx* c = (zio_ctx*)malloc(sizeof(zio_ctx));
     c->sock = s;
-    ztls_io io = {z_send, z_recv, z_random, c};
-    ztls* t = ztls_connect(&io, host, err, errlen);
+    ztls_io io = {z_send, z_recv, z_random, c, 0};
+    ztls* t = ztls_connect(&io, host, flags, err, errlen);
     if (!t) { tcp_close(s); free(c); return 0; }
     return t;
 }

@@ -15,6 +15,7 @@ public:
     bool take_dirty(gui::Rect& r) override;
     bool on_close() override;              // закрити: оболонку зупинити, вікно прибрати
     void on_resized() override { con_->resize(); }
+    void on_wheel(int steps, int64_t, int64_t) override { con_->scroll_view(steps * 3); }
     Console* con() { return con_; }
     bool closing = false;
 private:

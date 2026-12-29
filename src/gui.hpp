@@ -63,11 +63,15 @@ public:
     virtual void on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_t buttons) {
         (void)kind; (void)x; (void)y; (void)buttons;
     }
+    // Колесо миші над вікном: steps >0 — від себе (вгору), x, y — у координатах вмісту.
+    virtual void on_wheel(int steps, int64_t x, int64_t y) { (void)steps; (void)x; (void)y; }
     virtual bool wants_keys() const { return false; }  // клавіатура йде цьому вікну, коли воно у фокусі
     virtual bool on_close() { return false; }          // true — вікно саме обробило закриття
 
     bool visible = true;
     bool minimized = false;   // згорнуте кнопкою на панелі (не закрите)
+    bool maximized = false;   // розгорнуте на весь екран (подвійний клік по заголовку)
+    Rect restore_frame;       // де було вікно до розгортання
 
 protected:
     void mark_dirty(Rect r);
@@ -132,7 +136,8 @@ public:
     using TrayState = int (*)();   // 0 — немає мережі, 1 — є пристрій без з'єднання, 2..5 — сила сигналу
     void set_network_state(TrayState f) { net_state_ = f; }
 
-    void on_mouse(int dx, int dy, uint8_t buttons);
+    void on_mouse(int dx, int dy, uint8_t buttons, int wheel = 0);
+    void toggle_maximize(Window* w);   // виконується в update()
     void on_second();          // годинник і вікна, що оновлюються щосекунди
     void update();             // зібрати зміни вікон і перемалювати брудне
     void flush_all();          // перемалювати весь екран негайно
@@ -233,6 +238,10 @@ private:
     Rect resize_preview_;
     Window* resize_apply_ = nullptr;     // відпустили — застосувати в update()
     int64_t resize_cw_ = 0, resize_ch_ = 0;
+    Window* maximize_ = nullptr;         // подвійний клік по заголовку — розгорнути/повернути в update()
+    Window* title_click_win_ = nullptr;  // для подвійного кліку: де й коли був попередній
+    uint64_t title_click_tick_ = 0;
+    int64_t title_click_x_ = 0, title_click_y_ = 0;
     Window* capture_ = nullptr;          // натиснули у вмісті — рух іде цьому вікну, поки кнопку не відпустять
     int64_t drag_dx_ = 0, drag_dy_ = 0;
 

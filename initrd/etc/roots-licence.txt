@@ -1,0 +1,8 @@
+roots.bin — trusted root certificates for HTTPS in Zoria.
+
+Built with tools/mkroots.py from Mozilla's list of trusted certificate
+authorities (taken from the certifi package, version 2026.11.20), keeping
+only each root's name and public key. The Mozilla CA list is published
+under the Mozilla Public License 2.0: https://mozilla.org/MPL/2.0/
+
+To refresh:  python3 tools/mkroots.py cacert.pem initrd/etc/roots.bin

@@ -152,8 +152,8 @@ void draw_battery_icon(Framebuffer& fb, int64_t x, int64_t y, unsigned percent, 
     fb.fill_rect(x, y, 2, 16, frame);
     fb.fill_rect(x + 32, y, 2, 16, frame);
     fb.fill_rect(x + 34, y + 5, 3, 6, frame);
-    const Color fill = charging ? Color{120, 220, 255} : percent > 50 ? Color{90, 230, 120}
-                     : percent > 20 ? Color{255, 210, 80} : Color{255, 70, 60};
+    const Color fill = charging ? Color{120, 220, 255} : percent > 20 ? Color{90, 230, 120}
+                     : percent > 10 ? Color{255, 160, 50} : Color{255, 70, 60};
     fb.fill_rect(x + 4, y + 4, 26 * (percent > 100 ? 100 : percent) / 100, 8, fill);
 }
 
@@ -522,6 +522,8 @@ void Desktop::remove(Window* w) {
     if (capture_ == w) capture_ = nullptr;
     if (resizing_ == w) { invalidate(resize_preview_); resizing_ = nullptr; }
     if (resize_apply_ == w) resize_apply_ = nullptr;
+    if (maximize_ == w) maximize_ = nullptr;
+    if (title_click_win_ == w) title_click_win_ = nullptr;
     if (focused_ == w) {
         focused_ = nullptr;
         for (int k = count_ - 1; k >= 0; --k)
@@ -657,7 +659,11 @@ void Desktop::invalidate(const Rect& r) {
     dirty_ = true;
 }
 
-void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
+void Desktop::toggle_maximize(Window* w) {
+    if (w && w->resizable()) maximize_ = w;
+}
+
+void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
     IrqGuard guard; // захист від втручання інших потоків
     const Rect old_cursor{mx_, my_, kCursorW, kCursorH};
     pmx_ = max64(0, min64(int64_t(screen_->width()) - 1, pmx_ + dx));
@@ -669,6 +675,15 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
 
     const bool left_now = buttons & 1, left_before = buttons_ & 1;
     buttons_ = buttons;
+
+    // Колесо: вікну під курсором (меню й панелі колесо не прокручує).
+    if (wheel && !menu_.open && !netpop_.open && !panel_open_ && my_ >= kTopBarH) {
+        Window* w = window_at(mx_, my_);
+        if (w && w->content_rect().contains(mx_, my_)) {
+            const Rect c = w->content_rect();
+            w->on_wheel(wheel, mx_ - c.x, my_ - c.y);
+        }
+    }
 
     // Спливні меню: підсвітка під курсором, клік по пункту, клік повз — закрити.
     const bool pressed = left_now && !left_before;
@@ -745,6 +760,16 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
                 drag_dy_ = w->frame().y + w->frame().h - my_;
                 invalidate(resize_preview_);
             } else if (my_ < w->frame().y + Window::kTitleH) { // за заголовок — тягнемо
+                const uint64_t now = timer::ticks();
+                const bool twice = title_click_win_ == w && now - title_click_tick_ <= timer::kHz / 2
+                                && max64(mx_ - title_click_x_, title_click_x_ - mx_) < 8
+                                && max64(my_ - title_click_y_, title_click_y_ - my_) < 8;
+                if (twice && w->resizable()) {             // подвійний клік — розгорнути або повернути
+                    title_click_win_ = nullptr;
+                    maximize_ = w;
+                    return;
+                }
+                title_click_win_ = w; title_click_tick_ = now; title_click_x_ = mx_; title_click_y_ = my_;
                 dragging_ = w;
                 drag_dx_ = mx_ - w->frame().x;
                 drag_dy_ = my_ - w->frame().y;
@@ -825,6 +850,31 @@ void Desktop::update() {
     for (int i = 0; i < n; ++i) {
         if (todo[i].fn) todo[i].fn(todo[i].arg);
         else if (todo[i].a) todo[i].a();
+    }
+
+    if (maximize_) {                             // розгорнути на весь екран або повернути як було
+        IrqGuard g;
+        Window* w = maximize_;
+        maximize_ = nullptr;
+        bool alive = false;
+        for (int i = 0; i < count_; ++i) if (windows_[i] == w) alive = true;
+        if (alive) {
+            const Rect before = w->frame();
+            if (w->maximized) {
+                const Rect r = w->restore_frame;
+                w->move_to(r.x, r.y);
+                w->resize(r.w - 2 * Window::kBorder, r.h - Window::kTitleH - Window::kBorder);
+                w->maximized = false;
+            } else {
+                w->restore_frame = before;
+                const Rect a = screen_rect();
+                w->move_to(a.x, a.y);
+                w->resize(a.w - 2 * Window::kBorder, a.h - Window::kTitleH - Window::kBorder);
+                w->maximized = true;
+            }
+            invalidate(before);
+            invalidate(w->frame());
+        }
     }
 
     if (resize_apply_) {                         // новий розмір застосовуємо тут, а не з обробника миші

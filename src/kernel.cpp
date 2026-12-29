@@ -140,7 +140,7 @@ extern "C" [[noreturn]] void kmain() {
     timer::init();        ok("PIT timer: 100 Hz");
     keyboard::init();     ok("PS/2 keyboard");
     const bool have_mouse = mouse::init();
-    if (have_mouse) ok("PS/2 mouse / touchpad");
+    if (have_mouse) ok(mouse::ps2_has_wheel() ? "PS/2 mouse / touchpad (wheel)" : "PS/2 mouse / touchpad");
 
     pic::unmask(0);       // таймер
     pic::unmask(1);       // клавіатура
@@ -204,7 +204,7 @@ extern "C" [[noreturn]] void kmain() {
     uint64_t last_second = timer::ticks() / timer::kHz;
     for (;;) {
         mouse::Event e;
-        while (mouse::get_event(e)) gui::desktop.on_mouse(e.dx, e.dy, e.buttons);
+        while (mouse::get_event(e)) gui::desktop.on_mouse(e.dx, e.dy, e.buttons, e.wheel);
 
         const uint64_t second = timer::ticks() / timer::kHz;
         if (second != last_second) {

@@ -44,6 +44,14 @@ public:
         }
         push({type, int(x), int(y), int(buttons), 0});
     }
+    void on_wheel(int steps, int64_t x, int64_t y) override {
+        IrqGuard g;
+        if (count_ > 0) {                        // кілька клацань колеса поспіль — одна подія
+            zevent& last = queue_[(head_ + count_ - 1) % kQueue];
+            if (last.type == EV_WHEEL) { last.key += steps; last.x = int(x); last.y = int(y); return; }
+        }
+        push({EV_WHEEL, int(x), int(y), 0, steps});
+    }
     bool wants_keys() const override { return true; }
     bool on_close() override { push({EV_CLOSE, 0, 0, 0, 0}); return true; }
     void on_resized() override {
