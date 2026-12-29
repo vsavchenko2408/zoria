@@ -1,0 +1,63 @@
+/* get — завантажити адресу (http:// або https://) і показати відповідь у терміналі.
+ *   get https://example.com/        — заголовки й початок сторінки
+ *   get -h https://example.com/     — лише заголовки
+ * HTTPS — власний TLS 1.3 Zoria (сертифікат поки не перевіряється). */
+#include "../include/zoria.h"
+#include "../include/ztls.h"
+
+static int starts(const char* s, const char* p) { while (*p) if (*s++ != *p++) return 0; return 1; }
+
+int main(int argc, char** argv) {
+    int headers_only = 0;
+    const char* url = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "-h")) headers_only = 1;
+        else url = argv[i];
+    }
+    if (!url) { printf("usage: get [-h] https://site/path\n"); return 1; }
+    int https = 0, port = 80;
+    if (starts(url, "https://")) { https = 1; port = 443; url += 8; }
+    else if (starts(url, "http://")) url += 7;
+    char host[256]; int n = 0;
+    while (*url && *url != '/' && *url != ':' && n < 255) host[n++] = *url++;
+    host[n] = 0;
+    if (*url == ':') { ++url; port = atoi(url); while (*url >= '0' && *url <= '9') ++url; }
+    const char* path = *url ? url : "/";
+
+    unsigned char ip[4];
+    if (net_resolve(host, ip) != 0) { printf("get: cannot find %s (DNS)\n", host); return 1; }
+    long t0 = uptime_ms();
+    ztls* t = 0; int s = -1;
+    if (https) {
+        char err[160];
+        t = ztls_open(ip, port, host, err, sizeof err);
+        if (!t) { printf("get: TLS failed: %s\n", err); return 1; }
+        printf("[%s, %ld ms handshake, certificate NOT checked]\n", ztls_cipher(t), uptime_ms() - t0);
+    } else {
+        s = tcp_connect(ip, port, 10000);
+        if (s < 0) { printf("get: cannot connect\n"); return 1; }
+    }
+    char req[700];
+    int rl = snprintf(req, sizeof req, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria-get/0.26\r\nConnection: close\r\n\r\n", path, host);
+    if (t) ztls_write(t, req, rl); else tcp_send(s, req, rl);
+
+    static char buf[4096];
+    long total = 0, shown = 0;
+    int in_body = 0, nl = 0;
+    for (;;) {
+        long r = t ? ztls_read(t, buf, sizeof buf, 15000) : tcp_recv(s, buf, sizeof buf, 15000);
+        if (r <= 0) break;
+        total += r;
+        for (long i = 0; i < r && shown < 2500; ++i) {
+            char c = buf[i];
+            if (!in_body) {
+                if (c == '\n') { if (nl) { in_body = 1; if (headers_only) { shown = 2500; break; } } nl = 1; }
+                else if (c != '\r') nl = 0;
+            }
+            if (c == '\n' || c == '\t' || (c >= 32 && c < 127)) { write(1, &c, 1); ++shown; }
+        }
+    }
+    if (t) ztls_close_socket(t); else tcp_close(s);
+    printf("\n[%ld bytes in %ld ms]\n", total, uptime_ms() - t0);
+    return 0;
+}

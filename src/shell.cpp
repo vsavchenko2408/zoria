@@ -916,6 +916,7 @@ void cmd_brightness(const char* arg) {
 }
 
 void execute(const char* line) {
+    while (*line == ' ' || *line == '\t') ++line;   // пробіли на початку не заважають
     if (line[0] == '\0') return;
     const char* args;
     if (equals(line, "help"))         cmd_help();

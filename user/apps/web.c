@@ -5,6 +5,7 @@
  * Керування: клік по адресі — ввести адресу або пошуковий запит, Enter — перейти;
  * клік по посиланню — перейти; стрілки ↑↓ і пробіл — прокрутка; Backspace — назад. */
 #include "../include/zgfx.h"
+#include "../include/ztls.h"
 
 #define BAR 40
 #define STATUS 20
@@ -33,6 +34,11 @@ static int strstr_ci(const char* p, const char* end, const char* needle) {
 }
 static void memmove_k(char* d, const char* s, int n) {   /* області можуть перекриватись (d <= s) */
     for (int i = 0; i < n; ++i) d[i] = s[i];
+}
+static const char* strstr_k(const char* h, const char* n) {
+    int ln = (int)strlen(n);
+    for (; *h; ++h) if (!strncmp(h, n, (size_t)ln)) return h;
+    return 0;
 }
 static char* dupn(const char* s, int n) { char* d = (char*)malloc((size_t)n + 1); memcpy(d, s, (size_t)n); d[n] = 0; return d; }
 
@@ -114,7 +120,16 @@ static int add_link(const char* href) {
 }
 
 /* ---------- UTF-8 і сутності HTML -> ASCII (шрифт поки лише латинський) ---------- */
+static int g_latin1 = 0;   /* сторінка в ISO-8859-1 / windows-1252, а не UTF-8 */
+
 static int decode_utf8(const unsigned char* s, int* cp) {
+    if (g_latin1) {
+        static const int w1252[32] = {0x20AC, '?', 0x201A, 'f', 0x201E, 0x2026, '+', '+', '^', '%', 'S', 0x2039 * 0 + '<', 0x152 * 0 + 'E',
+                                      '?', 'Z', '?', '?', 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, '~', 0x2122,
+                                      's', '>', 'e', '?', 'z', 'Y'};
+        *cp = (s[0] >= 0x80 && s[0] < 0xA0) ? w1252[s[0] - 0x80] : s[0];
+        return 1;
+    }
     if (s[0] < 0x80) { *cp = s[0]; return 1; }
     if ((s[0] & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) { *cp = ((s[0] & 0x1F) << 6) | (s[1] & 0x3F); return 2; }
     if ((s[0] & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
@@ -365,8 +380,11 @@ static void parse_html(const char* s, int n) {
                 continue;
             }
             if ((!strcmp(name, "input") || !strcmp(name, "button")) && !closing) {
-                char v[64];
-                if (attr(tag, tlen, "value", v, sizeof v) && v[0]) { add_word("[", 1, style, -1); for (char* p = v; *p; ++p) put_char_text((unsigned char)*p); flush_word(); add_word("]", 1, style, -1); }
+                char v[64], type[24] = "";
+                attr(tag, tlen, "type", type, sizeof type);
+                /* Показуємо лише кнопки; приховані й текстові поля — ні (форм поки немає). */
+                int is_button = !strcmp(name, "button") || starts_ci(type, "submit") || starts_ci(type, "button");
+                if (is_button && attr(tag, tlen, "value", v, sizeof v) && v[0]) { add_word("[", 1, style, -1); for (char* p = v; *p; ++p) put_char_text((unsigned char)*p); flush_word(); add_word("]", 1, style, -1); }
                 continue;
             }
             continue;
@@ -558,6 +576,9 @@ static void url_encode(const char* s, char* out, int cap) {
 
 /* ---------- HTTP ---------- */
 static char* g_resp = 0;
+static char g_tls_error[160] = "";
+static int g_secure = 0;
+static int g_fallback = 0;        /* сторінку дав FrogFind замість власного HTTPS; g_secure — сторінка прийшла по HTTPS */
 
 /* Завантажити адресу. Повертає довжину тіла; *body — початок тіла в g_resp. */
 static int http_get(const Url* u, char** body, int* status, char* location, char* ctype) {
@@ -566,25 +587,37 @@ static int http_get(const Url* u, char** body, int* status, char* location, char
     unsigned char ip[4];
     if (net_resolve(u->host, ip) != 0) { set_status("Could not find the address (DNS). Is Wi-Fi connected?"); return -1; }
     snprintf(msg, sizeof msg, "Connecting to %s (%d.%d.%d.%d)...", u->host, ip[0], ip[1], ip[2], ip[3]); set_status(msg);
-    int s = tcp_connect(ip, u->port, 10000);
-    if (s < 0) { set_status("Could not connect to the server."); return -1; }
+    int s = -1;
+    ztls* tls = 0;
+    if (u->https) {
+        char err[160];
+        snprintf(msg, sizeof msg, "Secure connection (TLS 1.3) to %s...", u->host); set_status(msg);
+        tls = ztls_open(ip, u->port, u->host, err, sizeof err);
+        if (!tls) {
+            snprintf(g_tls_error, sizeof g_tls_error, "%s", err);
+            return -2;                               /* виклик спробує FrogFind */
+        }
+    } else {
+        s = tcp_connect(ip, u->port, 10000);
+        if (s < 0) { set_status("Could not connect to the server."); return -1; }
+    }
     char req[1600];
     int rl = snprintf(req, sizeof req,
-        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria/0.25 (web)\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.1\r\n"
+        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria/0.26 (web)\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.1\r\n"
         "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", u->path, u->host);
-    tcp_send(s, req, rl);
+    if (tls) ztls_write(tls, req, rl); else tcp_send(s, req, rl);
     if (!g_resp) g_resp = (char*)malloc(MAX_PAGE + 1);
     int got = 0;
     long t0 = uptime_ms();
     for (;;) {
-        long r = tcp_recv(s, g_resp + got, MAX_PAGE - got, 15000);
+        long r = tls ? ztls_read(tls, g_resp + got, MAX_PAGE - got, 15000) : tcp_recv(s, g_resp + got, MAX_PAGE - got, 15000);
         if (r <= 0) break;
         got += (int)r;
-        snprintf(msg, sizeof msg, "Receiving... %d KB", got / 1024); set_status(msg);
+        snprintf(msg, sizeof msg, "Receiving%s... %d KB", tls ? " (encrypted)" : "", got / 1024); set_status(msg);
         if (got >= MAX_PAGE) break;
         if (uptime_ms() - t0 > 60000) break;
     }
-    tcp_close(s);
+    if (tls) ztls_close_socket(tls); else tcp_close(s);
     g_resp[got] = 0;
     /* Рядок стану і заголовки. */
     char* hdr_end = 0;
@@ -632,19 +665,20 @@ static int g_hist = 0;
 static const char* kHome =
     "<title>Zoria web</title><h1>Zoria web</h1>"
     "<p>A simple browser: text, headings, lists and links. No JavaScript, no pictures yet.</p>"
-    "<p>Sites that still work over plain <b>HTTP</b> open directly. <b>HTTPS</b> sites (most of the modern web) "
-    "open through <b>FrogFind</b> for now: it fetches the page and returns simple HTML. "
-    "HTTPS support of its own is the next step for Zoria.</p>"
+    "<p><b>HTTPS</b> sites open directly with Zoria's own TLS 1.3. The connection is encrypted, "
+    "but the site's certificate is <b>not checked yet</b>, so do not type passwords or private data. "
+    "If a site's TLS fails, the page is fetched through <b>FrogFind</b> instead.</p>"
     "<p>Type an address (like example.com) or words to search, then press Enter.</p>"
     "<h3>Try</h3><ul>"
     "<li><a href=\"http://frogfind.com/\">FrogFind</a> - search the web</li>"
     "<li><a href=\"http://68k.news/\">68k.news</a> - news headlines</li>"
     "<li><a href=\"http://info.cern.ch/hypertext/WWW/TheProject.html\">The first web page</a> (CERN, 1991)</li>"
     "<li><a href=\"http://neverssl.com/\">NeverSSL</a></li>"
-    "<li><a href=\"https://en.wikipedia.org/wiki/Operating_system\">Wikipedia: Operating system</a> (through FrogFind)</li>"
+    "<li><a href=\"https://en.wikipedia.org/wiki/Operating_system\">Wikipedia: Operating system</a> (own HTTPS)</li>"
     "</ul><p>Keys: arrows and Space scroll, Backspace goes back. Click the address bar to type.</p>";
 
 static void show_html(const char* html, int n, int plain) {
+    if (html == kHome) g_latin1 = 0;
     page_clear();
     if (plain) parse_plain(html, n); else parse_html(html, n);
     layout();
@@ -654,6 +688,7 @@ static void show_html(const char* html, int n, int plain) {
 
 static void show_message(const char* title, const char* text) {
     char html[1200];
+    g_latin1 = 0;
     snprintf(html, sizeof html, "<h2>%s</h2><p>%s</p>", title, text);
     show_html(html, (int)strlen(html), 0);
 }
@@ -669,30 +704,50 @@ static void navigate(const char* target, int add_history) {
         return;
     }
     if (starts_ci(target, "http://") || starts_ci(target, "https://")) snprintf(url, sizeof url, "%s", target);
-    else if (strchr(target, '.') && !strchr(target, ' ')) snprintf(url, sizeof url, "http://%s", target);
+    else if (strchr(target, '.') && !strchr(target, ' ')) snprintf(url, sizeof url, "https://%s", target);
     else { char q[600]; url_encode(target, q, sizeof q); snprintf(url, sizeof url, "http://frogfind.com/?q=%s", q); }
 
+    g_fallback = 0;
     for (int hop = 0; hop < 6; ++hop) {
         Url u;
         if (!parse_url(url, &u)) { show_message("Bad address", url); return; }
-        if (u.https) {
-            /* Свого HTTPS ще немає — просимо FrogFind забрати сторінку. */
-            char enc[1100]; url_encode(url, enc, sizeof enc);
-            snprintf(url, sizeof url, "http://frogfind.com/read.php?a=%s", enc);
-            continue;
-        }
         snprintf(g_url, sizeof g_url, "%s", url);
         g_editing = 0;
         draw_bar();
         char* body; int status = 0; char location[1024], ctype[128];
         int n = http_get(&u, &body, &status, location, ctype);
+        if (n == -2) {
+            /* Власний HTTPS не вдався — просимо FrogFind забрати сторінку. */
+            char enc[1100]; url_encode(url, enc, sizeof enc);
+            snprintf(url, sizeof url, "http://frogfind.com/read.php?a=%s", enc);
+            g_fallback = 1;
+            continue;
+        }
         if (n < 0) return;
+        g_secure = u.https;
         if (status >= 300 && status < 400 && location[0]) {
             char next[1100]; resolve(url, location, next, sizeof next);
             snprintf(url, sizeof url, "%s", next);
             continue;
         }
         int plain = ctype[0] && starts_ci(ctype, "text/plain");
+        /* Кодування: із заголовка Content-Type або з <meta charset> на початку сторінки. */
+        {
+            char head[2100]; int hn = n < 2048 ? n : 2048;
+            for (int i = 0; i < hn; ++i) head[i] = (char)lower(body[i]);
+            head[hn] = 0;
+            char ct[128]; int i = 0;
+            for (; ctype[i] && i < 127; ++i) ct[i] = (char)lower(ctype[i]);
+            ct[i] = 0;
+            const char* where = strstr_k(ct, "charset=") ? ct : head;
+            const char* cs = strstr_k(where, "charset=");
+            g_latin1 = 0;
+            if (cs) {
+                cs += 8;
+                while (*cs == '"' || *cs == '\'' || *cs == ' ') ++cs;
+                g_latin1 = !strncmp(cs, "iso-8859", 8) || !strncmp(cs, "windows-125", 11) || !strncmp(cs, "latin", 5);
+            }
+        }
         if (ctype[0] && !starts_ci(ctype, "text/")) {
             char t[300]; snprintf(t, sizeof t, "This is not a web page (%s). Zoria web shows only text and HTML for now.", ctype);
             show_message("Cannot show this file", t);
@@ -700,7 +755,16 @@ static void navigate(const char* target, int add_history) {
             show_html(body, n, plain);
         }
         char st[300];
-        if (status != 200) snprintf(st, sizeof st, "HTTP %d  %s", status, g_title);
+        if (g_fallback) {
+            char t[300]; snprintf(t, sizeof t, "Via FrogFind (own HTTPS failed: %s)", g_tls_error);
+            set_status(t);
+            g_fallback = 0;
+            if (add_history && g_hist < 32) g_history[g_hist++] = dupn(g_url, (int)strlen(g_url));
+            return;
+        }
+        if (g_secure && status == 200)
+            snprintf(st, sizeof st, "[TLS 1.3, certificate not checked yet] %s  (%d KB)", g_title[0] ? g_title : url, n / 1024);
+        else if (status != 200) snprintf(st, sizeof st, "HTTP %d  %s", status, g_title);
         else snprintf(st, sizeof st, "%s  (%d KB, %d links)", g_title[0] ? g_title : url, n / 1024, g_nlinks);
         set_status(st);
         if (add_history && g_hist < 32) g_history[g_hist++] = dupn(g_url, (int)strlen(g_url));
