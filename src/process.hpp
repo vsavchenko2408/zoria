@@ -30,6 +30,7 @@ struct Process {
     sched::Thread* thread;
     OpenFile files[kMaxFds];
     void* window;                 // вікно програми (userwin), якщо вона його відкрила
+    uint32_t sockets;             // з'єднання TCP програми (біт на номер) — закрити при виході
 };
 
 // Завантажити ELF і запустити. error — опис помилки, якщо повернуто nullptr.

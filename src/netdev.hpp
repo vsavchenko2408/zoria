@@ -14,6 +14,9 @@ public:
     virtual bool send(const void* frame, uint16_t len) = 0;
     // Забрати один отриманий кадр (до cap байтів). 0 — нічого немає.
     virtual uint16_t receive(void* buf, uint16_t cap) = 0;
+    // Відправлення може чекати (Wi-Fi через USB) — тоді з вимкненими перериваннями його не
+    // викликаємо, а ставимо кадр у чергу, яку відправить потік "net".
+    virtual bool can_block() const { return false; }
 };
 
 } // namespace net

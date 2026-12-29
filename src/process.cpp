@@ -1,3 +1,4 @@
+#include "net.hpp"
 #include "process.hpp"
 #include "userwin.hpp"
 #include "pmm.hpp"
@@ -62,6 +63,8 @@ void process_reaped(sched::Thread* t) {
     auto* p = static_cast<Process*>(t->process);
     if (!p) return;
     userwin::destroy(p);                     // вікно програми зникає разом з нею
+    for (int i = 0; i < 32; ++i) if (p->sockets & (1u << i)) net::tcp_close(i);
+    p->sockets = 0;
     vmm::destroy_address_space(p->space);   // усі сторінки програми — назад у PMM
     p->space = 0;
     p->finished = true;

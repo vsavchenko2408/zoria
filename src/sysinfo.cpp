@@ -28,6 +28,17 @@ void cpu_brand(char out[49]) {
 } // namespace
 
 void set_memory(uint64_t usable_bytes) { g_mem = usable_bytes; }
+void cpu_name(char out[49]) {
+    char b[49];
+    cpu_brand(b);
+    const char* p = b;
+    while (*p == ' ') ++p;
+    int i = 0;
+    // Подвійні пробіли з назви Intel ("CPU     P9600") — в один.
+    for (; *p && i < 48; ++p) if (!(*p == ' ' && i && out[i - 1] == ' ')) out[i++] = *p;
+    out[i] = 0;
+}
+void screen_size(uint64_t& w, uint64_t& h) { w = g_w; h = g_h; }
 void set_screen(uint64_t w, uint64_t h, uint16_t bpp) { g_w = w; g_h = h; g_bpp = bpp; }
 
 void print() {

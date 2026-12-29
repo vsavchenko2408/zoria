@@ -31,6 +31,13 @@ int  win_event(struct zevent* ev, int timeout_ms);   /* 1 — є подія, 0 �
 void win_close(void);
 int  win_resizable(int min_w, int min_h);   /* дозволити тягнути за кут; далі чекайте EV_RESIZE */
 int  wifi_network(int index, struct zwifi_net* out);
+
+/* ---- мережа ---- */
+int  net_resolve(const char* name, unsigned char ip[4]);
+int  tcp_connect(const unsigned char ip[4], int port, int timeout_ms);
+long tcp_send(int s, const void* buf, long len);
+long tcp_recv(int s, void* buf, long len, int timeout_ms);   /* 0 — закрито, -5 — нічого за час */
+void tcp_close(int s);
 int  wifi_connect(int index, const char* password);
 int  spawn(const char* path, const char* args);      /* запустити іншу програму окремо */
 

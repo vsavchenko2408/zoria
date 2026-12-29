@@ -118,7 +118,7 @@ void cmd_help() {   // терміналу 57 колонок — кожен ря�
     console.print("Commands:\n");
     console.set_color(kText);
     console.print("  files   ls cd cat pwd mkdir touch rm cp df echo\n")
-           .print("  system  info mem ps kill pci disks usb time uptime\n")
+           .print("  system  info fetch mem ps kill pci disks usb uptime\n")
            .print("  power   battery  cpu [auto|fast|slow]  brightness N\n")
            .print("  screen  clear  sysmon\n")
            .print("  network net  wifi [scan]  ping HOST  dns NAME\n")
@@ -141,6 +141,145 @@ void cmd_time() {
     console.print("  (Denmark, CET/CEST)\nUTC:   ");
     print_datetime(rtc::now());
     console.print("  (hardware clock)\n");
+}
+
+// ---- fetch: логотип і коротко про систему (як neofetch/fastfetch) ---------------------
+uint64_t slen(const char* s) { uint64_t n = 0; while (s[n]) ++n; return n; }
+void count_entry(const vfs::Entry& e, void* ctx) { if (!e.is_dir) ++*static_cast<int*>(ctx); }
+
+void cmd_fetch() {
+    static const char* logo[] = {
+        "      .      ",
+        "     ,O,     ",
+        "'ooooOOOoooo'",
+        "  `OOOOOOO`  ",
+        "   OOO'OOO   ",
+        "  OO'   'OO  ",
+        " O'       'O ",
+    };
+    constexpr int kLogo = 7;
+    const Color c_logo{255, 170, 60}, c_label{255, 140, 60}, c_text{225, 225, 235}, c_dim{140, 140, 170};
+
+    // Рядки праворуч: "мітка" і значення.
+    char lines[14][2][64] = {};
+    int n = 0;
+    auto add = [&](const char* label, const char* a, const char* b = "", const char* c = "") {
+        if (n >= 14) return;
+        int k = 0;
+        for (; label[k] && k < 63; ++k) lines[n][0][k] = label[k];
+        k = 0;
+        const char* parts[3] = {a, b, c};
+        for (const char* part : parts) for (; *part && k < 63; ++part) lines[n][1][k++] = *part;
+        ++n;
+    };
+    auto num = [](uint64_t v, char* out) { char t[21]; int k = 0; do { t[k++] = char('0' + v % 10); v /= 10; } while (v); int i = 0; while (k) out[i++] = t[--k]; out[i] = 0; };
+
+    add("", "you@zoria");
+    add("", "---------");
+    add("OS", "Zoria OS v" ZORIA_VERSION " x86_64");
+    add("Kernel", "Zoria (own, not Linux/Unix)");
+    {
+        const uint64_t sec = timer::ticks() / timer::kHz;
+        char h[24], m[24], buf[64];
+        num(sec / 3600, h); num(sec / 60 % 60, m);
+        int k = 0;
+        for (const char* p = h; *p; ++p) buf[k++] = *p;
+        buf[k++] = 'h'; buf[k++] = ' ';
+        for (const char* p = m; *p; ++p) buf[k++] = *p;
+        buf[k++] = 'm'; buf[k] = 0;
+        add("Uptime", buf);
+    }
+    {
+        int programs = 0;
+        vfs::list("/initrd/bin", count_entry, &programs);
+        char p[24]; num(uint64_t(programs), p);
+        add("Programs", p, " (/initrd/bin)");
+    }
+    add("Shell", "Zoria shell");
+    {
+        uint64_t w, h; sysinfo::screen_size(w, h);
+        char a[24], b[24], sc[24], buf[64];
+        num(w, a); num(h, b); num(uint64_t(gui::desktop.scale()), sc);
+        int k = 0;
+        for (const char* p = a; *p; ++p) buf[k++] = *p;
+        buf[k++] = 'x';
+        for (const char* p = b; *p; ++p) buf[k++] = *p;
+        const char* t = " at ";
+        for (; *t; ++t) buf[k++] = *t;
+        for (const char* p = sc; *p; ++p) buf[k++] = *p;
+        buf[k++] = '%'; buf[k] = 0;
+        add("Display", buf);
+    }
+    add("Desktop", "Zoria desktop");
+    {
+        char cpu[49]; sysinfo::cpu_name(cpu);
+        add("CPU", cpu);
+        const uint32_t mhz = cpufreq::current_mhz();
+        if (mhz) { char m[24]; num(mhz, m); add("CPU speed", m, " MHz"); }
+    }
+    {
+        const uint64_t total = pmm::total_pages() * pmm::kPageSize / (1024 * 1024);
+        const uint64_t used = pmm::used_pages() * pmm::kPageSize / (1024 * 1024);
+        char a[24], b[24]; num(used, a); num(total, b);
+        char buf[64]; int k = 0;
+        for (const char* p = a; *p; ++p) buf[k++] = *p;
+        const char* mid = " MB / ";
+        for (; *mid; ++mid) buf[k++] = *mid;
+        for (const char* p = b; *p; ++p) buf[k++] = *p;
+        buf[k] = 0;
+        add("Memory", buf, " MB");
+    }
+    {
+        acpi::Battery bat;
+        if (acpi::battery(bat) && bat.present) {
+            char p[24]; num(bat.percent, p);
+            add("Battery", p, "%", bat.charging ? " (charging)" : bat.discharging ? " (on battery)" : "");
+        }
+    }
+    {
+        const net::Config c = net::config();
+        if (c.configured) {
+            char ip[16]; net::format_ip(c.ip, ip);
+            if (wifi::connected()) add("Network", wifi::connected_ssid(), "  ", ip);
+            else add("Network", c.driver, "  ", ip);
+        } else {
+            add("Network", wifi::present() ? "Wi-Fi, not connected" : "not connected");
+        }
+    }
+
+    // Довгі значення обрізаємо по ширині терміналу, щоб не ламати картинку.
+    const int width = int(console.columns());
+    for (int i = 0; i < n; ++i) {
+        int room = width - 15 - (lines[i][0][0] ? int(slen(lines[i][0])) + 2 : 0);
+        if (room < 4) room = 4;
+        if (int(slen(lines[i][1])) > room && room < 63) {
+            lines[i][1][room - 2] = '.'; lines[i][1][room - 1] = '.'; lines[i][1][room] = 0;
+        }
+    }
+    const int rows = n > kLogo ? n : kLogo;
+    for (int i = 0; i < rows; ++i) {
+        console.set_color(c_logo);
+        console.print(i < kLogo ? logo[i] : "             ").print("  ");
+        if (i < n) {
+            if (lines[i][0][0]) {
+                console.set_color(c_label);
+                console.print(lines[i][0]).print(": ");
+                console.set_color(c_text);
+                console.print(lines[i][1]);
+            } else {
+                console.set_color(i == 0 ? c_label : c_dim);
+                console.print(lines[i][1]);
+            }
+        }
+        console.print('\n');
+    }
+    // Палітра, як у fastfetch.
+    console.print("               ");
+    const Color pal[8] = {{40, 40, 52}, {230, 70, 60}, {90, 220, 120}, {255, 210, 80},
+                          {80, 140, 255}, {200, 110, 240}, {90, 210, 230}, {230, 230, 240}};
+    for (const Color& c : pal) { console.set_color(c); console.print("###"); }
+    console.set_color(c_text);
+    console.print('\n');
 }
 
 void cmd_uptime() {
@@ -788,6 +927,7 @@ void execute(const char* line) {
     }
     else if (equals(line, "time"))    cmd_time();
     else if (equals(line, "uptime"))  cmd_uptime();
+    else if (equals(line, "fetch") || equals(line, "fastfetch") || equals(line, "neofetch")) cmd_fetch();
     else if ((args = match(line, "echo"))) cmd_echo(args);
     else if ((args = match(line, "ls")))  cmd_ls(args);
     else if ((args = match(line, "cd")))  cmd_cd(args);
@@ -853,7 +993,7 @@ void history_step(bool older) {
 // ---- Автодоповнення (Tab) -------------------------------------------------------
 constexpr const char* kCommands[] = {
     "help", "clear", "info", "sysmon", "mem", "ls", "cd", "cat", "pwd", "disks", "ps", "kill",
-    "time", "uptime", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "wifi", "net", "ping", "dns", "http",
+    "time", "uptime", "fetch", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "wifi", "net", "ping", "dns", "http",
     "mkdir", "touch", "rm", "cp", "df", "format", "install",
 };
 

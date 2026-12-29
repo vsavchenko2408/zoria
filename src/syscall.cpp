@@ -1,3 +1,4 @@
+#include "net.hpp"
 #include "wifi.hpp"
 #include "syscall.hpp"
 #include "process.hpp"
@@ -226,6 +227,53 @@ void dispatch(InterruptFrame* f) {
             out->rssi = nets[a].rssi;
             out->secured = nets[a].secured ? 1 : 0;
             out->saved = wifi::is_saved(nets[a].ssid) ? 1 : 0;
+            r = 0;
+            break;
+        }
+        case SYS_NET_RESOLVE: {
+            char name[128];
+            if (!user_range(a, 1) || !user_range(b, 4)) { r = E_BADPTR; break; }
+            {
+                const char* src = reinterpret_cast<const char*>(a);
+                int n = 0;
+                for (; n < 127 && user_range(a + uint64_t(n), 1) && src[n]; ++n) name[n] = src[n];
+                name[n] = 0;
+            }
+            uint32_t ip;
+            if (!net::resolve(name, ip)) { r = E_FAIL; break; }
+            auto* out = reinterpret_cast<uint8_t*>(b);
+            for (int i = 0; i < 4; ++i) out[i] = uint8_t(ip >> (8 * i));
+            r = 0;
+            break;
+        }
+        case SYS_TCP_CONNECT: {
+            if (!user_range(a, 4)) { r = E_BADPTR; break; }
+            const auto* ipb = reinterpret_cast<const uint8_t*>(a);
+            const uint32_t ip = ipb[0] | (ipb[1] << 8) | (ipb[2] << 16) | (uint32_t(ipb[3]) << 24);
+            uint32_t timeout = uint32_t(c) ? uint32_t(c) : 10000;
+            if (timeout > 60000) timeout = 60000;
+            const int s = net::tcp_connect(ip, uint16_t(b), timeout);
+            if (s < 0) { r = E_FAIL; break; }
+            p->sockets |= 1u << s;
+            r = s;
+            break;
+        }
+        case SYS_TCP_SEND: {
+            if (a >= 32 || !(p->sockets & (1u << a))) { r = E_FAIL; break; }
+            if (!user_range(b, c)) { r = E_BADPTR; break; }
+            r = net::tcp_send(int(a), reinterpret_cast<const void*>(b), c);
+            break;
+        }
+        case SYS_TCP_RECV: {
+            if (a >= 32 || !(p->sockets & (1u << a))) { r = E_FAIL; break; }
+            if (!user_range(b, c)) { r = E_BADPTR; break; }
+            int64_t timeout = int64_t(f->r10);
+            if (timeout < 0 || timeout > 60000) timeout = 60000;
+            r = net::tcp_recv_ex(int(a), reinterpret_cast<void*>(b), c, uint32_t(timeout));
+            break;
+        }
+        case SYS_TCP_CLOSE: {
+            if (a < 32 && (p->sockets & (1u << a))) { net::tcp_close(int(a)); p->sockets &= ~(1u << a); }
             r = 0;
             break;
         }

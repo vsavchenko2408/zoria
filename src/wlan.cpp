@@ -257,6 +257,7 @@ public:
     const char* name() const override { return "Wi-Fi"; }
     void mac(uint8_t out[6]) const override { copy(out, hw_mac(), 6); }
     bool link_up() const override { return g_state == State::Connected; }
+    bool can_block() const override { return true; }
     bool send(const void* frame, uint16_t len) override {
         if (g_state != State::Connected || len < 14) return false;
         const auto* e = static_cast<const uint8_t*>(frame);

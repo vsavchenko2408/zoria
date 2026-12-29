@@ -35,6 +35,13 @@
 #define SYS_WIFI_NETWORK 20  /* (int index, struct zwifi_net* out) -> 0: мережа зі списку пошуку */
 #define SYS_WIFI_CONNECT 21  /* (int index, const char* password) -> 0: почати підключення   */
 
+/* Мережа (TCP-клієнт). IP-адреса — 4 байти a.b.c.d у тому ж порядку. */
+#define SYS_NET_RESOLVE 22   /* (const char* name, unsigned char ip[4]) -> 0          */
+#define SYS_TCP_CONNECT 23   /* (const unsigned char ip[4], int port, int timeout_ms) -> номер з'єднання */
+#define SYS_TCP_SEND    24   /* (int s, const void* buf, long len) -> скільки відправлено */
+#define SYS_TCP_RECV    25   /* (int s, void* buf, long len, int timeout_ms) -> байтів; 0 — сервер закрив; -5 — нічого за час */
+#define SYS_TCP_CLOSE   26   /* (int s)                                                 */
+
 struct zwifi_net {
     char ssid[33];
     int rssi;        /* дБм */

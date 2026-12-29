@@ -1,0 +1,801 @@
+/* web — простий браузер Зорі. HTTP і HTML без JavaScript і CSS: заголовки, абзаци,
+ * списки, посилання, жирний текст, <pre>. Сторінки HTTPS поки відкриваються через
+ * FrogFind (http://frogfind.com) — він сам забирає сторінку і віддає простий HTML.
+ *
+ * Керування: клік по адресі — ввести адресу або пошуковий запит, Enter — перейти;
+ * клік по посиланню — перейти; стрілки ↑↓ і пробіл — прокрутка; Backspace — назад. */
+#include "../include/zgfx.h"
+
+#define BAR 40
+#define STATUS 20
+#define MARGIN 16
+#define LINE_H 14
+#define MAX_PAGE (2 * 1024 * 1024)
+
+static canvas cv;
+#define W (cv.w)
+#define H (cv.h)
+#define VIEW_Y BAR
+#define VIEW_H (H - BAR - STATUS)
+
+static const uint32_t C_BG = RGB(250, 248, 244), C_TEXT = RGB(30, 30, 36), C_LINK = RGB(20, 70, 200),
+                      C_BAR = RGB(46, 42, 66), C_FIELD = RGB(255, 255, 255),
+                      C_ACCENT = RGB(255, 140, 60), C_CODE = RGB(120, 50, 30), C_HEAD = RGB(15, 15, 20);
+
+/* ---------- маленькі допоміжні ---------- */
+static int lower(int c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int starts_ci(const char* s, const char* p) { while (*p) if (lower(*s++) != lower(*p++)) return 0; return 1; }
+static int is_space(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; }
+static int strstr_ci(const char* p, const char* end, const char* needle) {
+    int n = (int)strlen(needle);
+    for (; p + n <= end; ++p) if (starts_ci(p, needle)) return 1;
+    return 0;
+}
+static void memmove_k(char* d, const char* s, int n) {   /* області можуть перекриватись (d <= s) */
+    for (int i = 0; i < n; ++i) d[i] = s[i];
+}
+static char* dupn(const char* s, int n) { char* d = (char*)malloc((size_t)n + 1); memcpy(d, s, (size_t)n); d[n] = 0; return d; }
+
+/* ---------- сторінка: слова з оформленням ---------- */
+enum { ST_BOLD = 1, ST_LINK = 2, ST_PRE = 4, ST_CODE = 8, ST_H1 = 16, ST_H2 = 32, ST_H3 = 64, ST_ITALIC = 128 };
+enum { BR_NONE = 0, BR_LINE = 1, BR_PARA = 2 };
+
+typedef struct {
+    int text;          /* зсув у g_text */
+    int len;
+    int style;
+    int link;          /* номер посилання або -1 */
+    int brk;           /* розрив перед словом */
+    int indent;        /* відступ (списки, цитати) */
+    int space_before;  /* між словами в рядку був пробіл */
+    /* після розкладки */
+    int x, y, w, h;
+} Word;
+
+static Word* g_words = 0;
+static int g_nwords = 0, g_capwords = 0;
+static char* g_text = 0;
+static int g_ntext = 0, g_captext = 0;
+static char** g_links = 0;
+static int g_nlinks = 0, g_caplinks = 0;
+static int g_doc_h = 0, g_scroll = 0;
+static char g_title[128] = "";
+
+static void page_clear(void) {
+    for (int i = 0; i < g_nlinks; ++i) free(g_links[i]);
+    g_nwords = g_ntext = g_nlinks = 0;
+    g_scroll = 0;
+    g_title[0] = 0;
+}
+
+static int add_text(const char* s, int n) {
+    if (g_ntext + n + 1 > g_captext) {
+        int cap = g_captext ? g_captext * 2 : 65536;
+        while (cap < g_ntext + n + 1) cap *= 2;
+        char* t = (char*)malloc((size_t)cap);
+        if (g_text) { memcpy(t, g_text, (size_t)g_ntext); free(g_text); }
+        g_text = t; g_captext = cap;
+    }
+    memcpy(g_text + g_ntext, s, (size_t)n);
+    int at = g_ntext;
+    g_ntext += n;
+    g_text[g_ntext] = 0;
+    return at;
+}
+
+static int pending_brk = BR_PARA, pending_space = 0, cur_indent = 0;
+
+static void add_word(const char* s, int n, int style, int link) {
+    if (n <= 0) return;
+    if (g_nwords == g_capwords) {
+        int cap = g_capwords ? g_capwords * 2 : 4096;
+        Word* w = (Word*)malloc(sizeof(Word) * (size_t)cap);
+        if (g_words) { memcpy(w, g_words, sizeof(Word) * (size_t)g_nwords); free(g_words); }
+        g_words = w; g_capwords = cap;
+    }
+    Word* w = &g_words[g_nwords++];
+    w->text = add_text(s, n);
+    w->len = n; w->style = style; w->link = link;
+    w->brk = pending_brk; w->indent = cur_indent; w->space_before = pending_space;
+    pending_brk = BR_NONE; pending_space = 0;
+}
+
+static void brk(int kind) { if (kind > pending_brk) pending_brk = kind; pending_space = 0; }
+
+static int add_link(const char* href) {
+    if (g_nlinks == g_caplinks) {
+        int cap = g_caplinks ? g_caplinks * 2 : 256;
+        char** l = (char**)malloc(sizeof(char*) * (size_t)cap);
+        if (g_links) { memcpy(l, g_links, sizeof(char*) * (size_t)g_nlinks); free(g_links); }
+        g_links = l; g_caplinks = cap;
+    }
+    g_links[g_nlinks] = dupn(href, (int)strlen(href));
+    return g_nlinks++;
+}
+
+/* ---------- UTF-8 і сутності HTML -> ASCII (шрифт поки лише латинський) ---------- */
+static int decode_utf8(const unsigned char* s, int* cp) {
+    if (s[0] < 0x80) { *cp = s[0]; return 1; }
+    if ((s[0] & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) { *cp = ((s[0] & 0x1F) << 6) | (s[1] & 0x3F); return 2; }
+    if ((s[0] & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+        *cp = ((s[0] & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F); return 3;
+    }
+    if ((s[0] & 0xF8) == 0xF0 && s[1] && s[2] && s[3]) {
+        *cp = ((s[0] & 0x07) << 18) | ((s[1] & 0x3F) << 12) | ((s[2] & 0x3F) << 6) | (s[3] & 0x3F); return 4;
+    }
+    *cp = '?'; return 1;
+}
+
+/* Символ Unicode -> рядок ASCII (наближено). */
+static const char* ascii_for(int cp, char* tmp) {
+    if ((cp >= 32 && cp < 127) || cp == '\n' || cp == '\t' || cp == '\r' || cp == '\f') { tmp[0] = (char)cp; tmp[1] = 0; return tmp; }
+    if (cp < 32) return "";
+    switch (cp) {
+        case 0xA0: return " ";
+        case 0xAD: case 0x200B: case 0x200C: case 0x200D: case 0xFEFF: return "";   /* невидимі */
+        case 0x2018: case 0x2019: case 0x201A: case 0x2032: return "'";
+        case 0x201C: case 0x201D: case 0x201E: case 0xAB: case 0xBB: case 0x2033: return "\"";
+        case 0x2013: case 0x2014: case 0x2212: return "-";
+        case 0x2026: return "...";
+        case 0x2022: case 0xB7: return "*";
+        case 0xA9: return "(c)";
+        case 0xAE: return "(R)";
+        case 0x2122: return "(TM)";
+        case 0x20AC: return "EUR";
+        case 0xA3: return "GBP";
+        case 0xB0: return "deg";
+        case 0xD7: return "x";
+        case 0x2192: return "->";
+        case 0xE6: return "ae"; case 0xC6: return "AE";       /* данські літери */
+        case 0xF8: return "oe"; case 0xD8: return "OE";
+        case 0xE5: return "aa"; case 0xC5: return "AA";
+        case 0xDF: return "ss";
+        case 0x2190: return "<-";
+    }
+    /* Латиниця з діакритикою — без позначок. */
+    if (cp >= 0xC0 && cp <= 0xFF) {
+        static const char* map = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
+        tmp[0] = map[cp - 0xC0]; tmp[1] = 0; return tmp;
+    }
+    /* Кирилиця — транслітерацією (шрифт поки без кирилиці). */
+    if (cp >= 0x410 && cp <= 0x44F) {
+        static const char* cyr[] = {"A","B","V","H","D","E","Zh","Z","Y","Y","K","L","M","N","O","P","R","S","T","U","F","Kh","Ts","Ch","Sh","Shch","","Y","","E","Yu","Ya"};
+        const int i = (cp - 0x410) % 32;
+        const int lowc = cp >= 0x430;
+        const char* t = cyr[i];
+        int k = 0;
+        for (; t[k]; ++k) tmp[k] = lowc ? (char)lower(t[k]) : t[k];
+        tmp[k] = 0;
+        return tmp;
+    }
+    switch (cp) {
+        case 0x404: return "Ye"; case 0x454: return "ie";
+        case 0x406: return "I";  case 0x456: return "i";
+        case 0x407: return "Yi"; case 0x457: return "i";
+        case 0x490: return "G";  case 0x491: return "g";
+        case 0x401: return "Yo"; case 0x451: return "io";
+    }
+    return "?";
+}
+
+static int entity(const char* s, int* cp) {     /* s після '&'; повертає довжину до ';' включно */
+    static const struct { const char* n; int cp; } ents[] = {
+        {"amp", '&'}, {"lt", '<'}, {"gt", '>'}, {"quot", '"'}, {"apos", '\''}, {"nbsp", 0xA0},
+        {"mdash", 0x2014}, {"ndash", 0x2013}, {"hellip", 0x2026}, {"laquo", 0xAB}, {"raquo", 0xBB},
+        {"copy", 0xA9}, {"reg", 0xAE}, {"trade", 0x2122}, {"rsquo", 0x2019}, {"lsquo", 0x2018},
+        {"ldquo", 0x201C}, {"rdquo", 0x201D}, {"bull", 0x2022}, {"middot", 0xB7}, {"euro", 0x20AC},
+        {"times", 0xD7}, {"rarr", 0x2192}, {"larr", 0x2190}, {"deg", 0xB0},
+        {"aelig", 0xE6}, {"AElig", 0xC6}, {"oslash", 0xF8}, {"Oslash", 0xD8}, {"aring", 0xE5}, {"Aring", 0xC5},
+        {"eacute", 0xE9}, {"egrave", 0xE8}, {"aacute", 0xE1}, {"agrave", 0xE0}, {"iacute", 0xED}, {"oacute", 0xF3},
+        {"uacute", 0xFA}, {"auml", 0xE4}, {"ouml", 0xF6}, {"uuml", 0xFC}, {"Auml", 0xC4}, {"Ouml", 0xD6}, {"Uuml", 0xDC},
+        {"szlig", 0xDF}, {"ccedil", 0xE7}, {"ntilde", 0xF1}, {"shy", 0xAD}, {"zwj", 0x200D}, {"zwnj", 0x200C},
+    };
+    if (s[0] == '#') {
+        int v = 0, i = 1, hex = (s[1] == 'x' || s[1] == 'X');
+        if (hex) ++i;
+        for (; s[i] && s[i] != ';' && i < 10; ++i) {
+            int c = lower(s[i]);
+            if (hex && c >= 'a' && c <= 'f') v = v * 16 + c - 'a' + 10;
+            else if (c >= '0' && c <= '9') v = v * (hex ? 16 : 10) + c - '0';
+            else return 0;
+        }
+        if (s[i] != ';') return 0;
+        *cp = v; return i + 1;
+    }
+    for (unsigned k = 0; k < sizeof ents / sizeof ents[0]; ++k) {
+        int n = (int)strlen(ents[k].n);
+        if (!strncmp(s, ents[k].n, (size_t)n) && s[n] == ';') { *cp = ents[k].cp; return n + 1; }
+    }
+    return 0;
+}
+
+/* ---------- розбір HTML ---------- */
+static char word_buf[512];
+static int word_len = 0;
+static int style = 0, cur_link = -1, in_pre = 0, list_depth = 0;
+
+static void flush_word(void) {
+    if (word_len) add_word(word_buf, word_len, style, cur_link);
+    word_len = 0;
+}
+
+static void put_char_text(int cp) {
+    char tmp[8];
+    const char* a = ascii_for(cp, tmp);
+    for (; *a; ++a) {
+        char c = *a;
+        if (in_pre) {
+            if (c == '\n') { flush_word(); brk(BR_LINE); continue; }
+            if (c == '\t') { for (int i = 0; i < 4 && word_len < 500; ++i) word_buf[word_len++] = ' '; continue; }
+            if (word_len < 500) word_buf[word_len++] = c;
+            continue;
+        }
+        if (is_space(c)) { flush_word(); if (pending_brk == BR_NONE) pending_space = 1; continue; }
+        if (word_len < 500) word_buf[word_len++] = c;
+    }
+}
+
+/* Значення атрибута name у тегу (між '<' і '>'). */
+static int attr(const char* tag, int tlen, const char* name, char* out, int cap) {
+    int nl = (int)strlen(name);
+    for (int i = 0; i + nl < tlen; ++i) {
+        if ((i == 0 || is_space(tag[i - 1])) && starts_ci(tag + i, name)) {
+            int j = i + nl;
+            while (j < tlen && is_space(tag[j])) ++j;
+            if (j >= tlen || tag[j] != '=') continue;
+            ++j;
+            while (j < tlen && is_space(tag[j])) ++j;
+            char q = 0;
+            if (tag[j] == '"' || tag[j] == '\'') q = tag[j++];
+            int k = 0;
+            while (j < tlen && (q ? tag[j] != q : !is_space(tag[j]) && tag[j] != '>') && k < cap - 1) {
+                if (tag[j] == '&') { int cp; int el = entity(tag + j + 1, &cp); if (el && cp < 128) { out[k++] = (char)cp; j += el + 1; continue; } }
+                out[k++] = tag[j++];
+            }
+            out[k] = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int is_block(const char* n) {
+    static const char* blocks[] = {"p", "div", "section", "article", "header", "footer", "nav", "main", "aside",
+        "table", "tr", "form", "blockquote", "dl", "dt", "dd", "figure", "figcaption", "center", "address", "fieldset", 0};
+    for (int i = 0; blocks[i]; ++i) if (!strcmp(n, blocks[i])) return 1;
+    return 0;
+}
+
+static void parse_html(const char* s, int n) {
+    style = 0; cur_link = -1; in_pre = 0; list_depth = 0; cur_indent = 0; word_len = 0;
+    pending_brk = BR_PARA; pending_space = 0;
+    int i = 0;
+    while (i < n) {
+        if (s[i] == '<') {
+            if (!strncmp(s + i, "<!--", 4)) {                       /* коментар */
+                const char* e = s + i + 4;
+                while (e < s + n - 2 && strncmp(e, "-->", 3)) ++e;
+                i = (int)(e - s) + 3;
+                continue;
+            }
+            int j = i + 1;
+            while (j < n && s[j] != '>') ++j;
+            const char* tag = s + i + 1;
+            int tlen = j - i - 1;
+            i = j + 1;
+            int closing = tlen > 0 && tag[0] == '/';
+            const char* nm = tag + closing;
+            char name[16]; int k = 0;
+            while (k < 15 && k < tlen - closing && !is_space(nm[k]) && nm[k] != '/' && nm[k] != '>') { name[k] = (char)lower(nm[k]); ++k; }
+            name[k] = 0;
+            if (!name[0] || name[0] == '!' || name[0] == '?') continue;
+            /* Вміст, який не показуємо. */
+            if (!closing && (!strcmp(name, "script") || !strcmp(name, "style") || !strcmp(name, "svg") ||
+                             !strcmp(name, "template") || !strcmp(name, "iframe") || !strcmp(name, "select"))) {
+                char endtag[24]; snprintf(endtag, sizeof endtag, "</%s", name);
+                while (i < n && !starts_ci(s + i, endtag)) ++i;
+                while (i < n && s[i] != '>') ++i;
+                ++i;
+                continue;
+            }
+            if (!strcmp(name, "title") && !closing) {
+                int e = i; while (e < n && !starts_ci(s + e, "</title")) ++e;
+                int t = 0;
+                for (int p = i; p < e && t < 120; ) {
+                    int cp, l = decode_utf8((const unsigned char*)s + p, &cp); p += l;
+                    char tmp[8]; const char* a = ascii_for(is_space(cp) ? ' ' : cp, tmp);
+                    for (; *a && t < 120; ++a) g_title[t++] = *a;
+                }
+                g_title[t] = 0;
+                i = e;
+                continue;
+            }
+            flush_word();
+            if (!strcmp(name, "br")) { brk(BR_LINE); if (pending_brk == BR_LINE && g_nwords == 0) {} continue; }
+            if (name[0] == 'h' && name[1] >= '1' && name[1] <= '6' && !name[2]) {
+                brk(BR_PARA);
+                int lvl = name[1] - '0';
+                int hs = lvl == 1 ? ST_H1 : lvl == 2 ? ST_H2 : ST_H3;
+                if (closing) style &= ~(ST_H1 | ST_H2 | ST_H3 | ST_BOLD); else style |= hs | ST_BOLD;
+                continue;
+            }
+            if (!strcmp(name, "p") || is_block(name)) { brk(!strcmp(name, "p") || !strcmp(name, "table") || !strcmp(name, "blockquote") ? BR_PARA : BR_LINE);
+                if (!strcmp(name, "blockquote")) cur_indent += closing ? -24 : 24;
+                if (cur_indent < 0) cur_indent = 0;
+                continue; }
+            if (!strcmp(name, "ul") || !strcmp(name, "ol")) {
+                brk(list_depth ? BR_LINE : BR_PARA);
+                list_depth += closing ? -1 : 1;
+                if (list_depth < 0) list_depth = 0;
+                cur_indent = list_depth * 20;
+                continue;
+            }
+            if (!strcmp(name, "li") && !closing) {
+                brk(BR_LINE);
+                int saved = style; style = ST_BOLD;
+                add_word("*", 1, style, -1);
+                style = saved;
+                pending_space = 1;
+                continue;
+            }
+            if (!strcmp(name, "td") || !strcmp(name, "th")) { pending_space = 1; continue; }
+            if (!strcmp(name, "hr")) { brk(BR_PARA); add_word("----------------------------------------", 40, 0, -1); brk(BR_PARA); continue; }
+            if (!strcmp(name, "pre")) { brk(BR_PARA); in_pre = !closing; if (closing) style &= ~ST_PRE; else style |= ST_PRE; continue; }
+            if (!strcmp(name, "b") || !strcmp(name, "strong")) { if (closing) style &= ~ST_BOLD; else style |= ST_BOLD; continue; }
+            if (!strcmp(name, "i") || !strcmp(name, "em")) { if (closing) style &= ~ST_ITALIC; else style |= ST_ITALIC; continue; }
+            if (!strcmp(name, "code") || !strcmp(name, "tt") || !strcmp(name, "kbd")) { if (closing) style &= ~ST_CODE; else style |= ST_CODE; continue; }
+            if (!strcmp(name, "a")) {
+                if (closing) { cur_link = -1; style &= ~ST_LINK; continue; }
+                char href[1024];
+                if (attr(tag, tlen, "href", href, sizeof href) && strncmp(href, "javascript:", 11)) {
+                    cur_link = add_link(href);
+                    style |= ST_LINK;
+                }
+                continue;
+            }
+            if (!strcmp(name, "img") && !closing) {
+                char alt[128];
+                if (attr(tag, tlen, "alt", alt, sizeof alt) && alt[0]) {
+                    int saved = style; style |= ST_ITALIC;
+                    char t[140]; snprintf(t, sizeof t, "[%s]", alt);
+                    for (char* p = t; *p; ++p) put_char_text((unsigned char)*p);
+                    flush_word();
+                    style = saved;
+                }
+                continue;
+            }
+            if ((!strcmp(name, "input") || !strcmp(name, "button")) && !closing) {
+                char v[64];
+                if (attr(tag, tlen, "value", v, sizeof v) && v[0]) { add_word("[", 1, style, -1); for (char* p = v; *p; ++p) put_char_text((unsigned char)*p); flush_word(); add_word("]", 1, style, -1); }
+                continue;
+            }
+            continue;
+        }
+        if (s[i] == '&') {
+            int cp, l = entity(s + i + 1, &cp);
+            if (l) { put_char_text(cp); i += l + 1; continue; }
+        }
+        int cp, l = decode_utf8((const unsigned char*)s + i, &cp);
+        put_char_text(cp);
+        i += l;
+    }
+    flush_word();
+}
+
+static void parse_plain(const char* s, int n) {
+    style = ST_PRE; in_pre = 1; cur_link = -1; cur_indent = 0; word_len = 0; pending_brk = BR_PARA;
+    for (int i = 0; i < n;) { int cp, l = decode_utf8((const unsigned char*)s + i, &cp); put_char_text(cp); i += l; }
+    flush_word();
+    in_pre = 0;
+}
+
+/* ---------- розкладка і малювання ---------- */
+static int word_scale(const Word* w) { return (w->style & (ST_H1 | ST_H2)) ? 2 : 1; }
+
+static void layout(void) {
+    int x = MARGIN, y = 10, line_h = LINE_H;
+    const int right = W - MARGIN - 12;
+    for (int i = 0; i < g_nwords; ++i) {
+        Word* w = &g_words[i];
+        int sc = word_scale(w);
+        int ww = w->len * 8 * sc, wh = sc == 2 ? 22 : LINE_H;
+        if (w->style & ST_H3) wh = 18;
+        if (w->brk) {
+            y += line_h + (w->brk == BR_PARA ? 8 : 0);
+            x = MARGIN + w->indent;
+            line_h = wh;
+        } else {
+            int gap = w->space_before ? 8 * sc : 0;
+            if (x + gap + ww > right && x > MARGIN + w->indent) {   /* не влазить — новий рядок */
+                y += line_h; x = MARGIN + w->indent; line_h = wh; gap = 0;
+            }
+            x += gap;
+            if (wh > line_h) line_h = wh;
+        }
+        /* Дуже довге слово (адреса, <pre>) — обрізаємо по краю. */
+        if (x + ww > right && !(w->style & ST_PRE)) ww = right - x > 8 ? right - x : 8;
+        w->x = x; w->y = y; w->w = ww; w->h = wh;
+        x += ww;
+    }
+    g_doc_h = y + line_h + 20;
+}
+
+static char g_url[1024] = "about:home";
+static char g_edit[1024] = "";
+static int g_editing = 0;
+static char g_status[160] = "";
+
+static void draw_bar(void) {
+    gfx_fill_rect(&cv, 0, 0, W, BAR, C_BAR);
+    gfx_fill_rect(&cv, 8, 8, 32, 24, RGB(70, 64, 96));
+    gfx_text(&cv, 16, 16, "<", RGB(255, 255, 255), 1);
+    gfx_text(&cv, 17, 16, "<", RGB(255, 255, 255), 1);
+    int fx = 48, fw = W - fx - 60;
+    gfx_fill_rect(&cv, fx, 8, fw, 24, C_FIELD);
+    if (g_editing) gfx_rect(&cv, fx, 8, fw, 24, C_ACCENT);
+    const char* shown = g_editing ? g_edit : g_url;
+    int maxc = (fw - 12) / 8, len = (int)strlen(shown), start = len > maxc ? len - maxc : 0;
+    char tmp[1024]; int k = 0;
+    for (int i = start; i < len && k < maxc; ++i) tmp[k++] = shown[i];
+    tmp[k] = 0;
+    gfx_text(&cv, fx + 6, 16, tmp, C_TEXT, 1);
+    if (g_editing) gfx_fill_rect(&cv, fx + 6 + k * 8, 14, 2, 12, C_ACCENT);
+    gfx_fill_rect(&cv, W - 52, 8, 44, 24, C_ACCENT);
+    gfx_text(&cv, W - 42, 16, "Go", RGB(255, 255, 255), 1);
+    gfx_show(&cv, 0, 0, W, BAR);
+}
+
+static void draw_status(void) {
+    gfx_fill_rect(&cv, 0, H - STATUS, W, STATUS, C_BAR);
+    gfx_text(&cv, 8, H - STATUS + 6, g_status, RGB(200, 195, 225), 1);
+    gfx_show(&cv, 0, H - STATUS, W, STATUS);
+}
+
+static void draw_page(void) {
+    gfx_fill_rect(&cv, 0, VIEW_Y, W, VIEW_H, C_BG);
+    for (int i = 0; i < g_nwords; ++i) {
+        Word* w = &g_words[i];
+        int y = VIEW_Y + w->y - g_scroll;
+        if (y + w->h < VIEW_Y || y >= VIEW_Y + VIEW_H) continue;
+        int sc = word_scale(w);
+        uint32_t col = (w->style & ST_LINK) ? C_LINK : (w->style & ST_CODE) ? C_CODE
+                     : (w->style & (ST_H1 | ST_H2 | ST_H3)) ? C_HEAD : C_TEXT;
+        char tmp[512];
+        int n = w->len, maxc = w->w / (8 * sc);
+        if (n > maxc && !(w->style & ST_PRE)) n = maxc;
+        if (n > 511) n = 511;
+        memcpy(tmp, g_text + w->text, (size_t)n); tmp[n] = 0;
+        int ty = y + (w->h - 8 * sc) / 2;
+        if (ty < VIEW_Y || ty + 8 * sc > VIEW_Y + VIEW_H) continue;
+        gfx_text(&cv, w->x, ty, tmp, col, sc);
+        if (w->style & ST_BOLD) gfx_text(&cv, w->x + 1, ty, tmp, col, sc);
+        if (w->style & ST_LINK) gfx_fill_rect(&cv, w->x, ty + 8 * sc + 1, n * 8 * sc, 1, col);
+        /* Пробіл між словами одного посилання теж підкреслюємо. */
+        if ((w->style & ST_LINK) && i > 0 && w->space_before && !w->brk && g_words[i - 1].link == w->link)
+            gfx_fill_rect(&cv, w->x - 8 * sc, ty + 8 * sc + 1, 8 * sc, 1, col);
+    }
+    /* Смуга прокрутки. */
+    if (g_doc_h > VIEW_H) {
+        int th = VIEW_H * VIEW_H / g_doc_h; if (th < 20) th = 20;
+        int ty = VIEW_Y + (VIEW_H - th) * g_scroll / (g_doc_h - VIEW_H);
+        gfx_fill_rect(&cv, W - 10, VIEW_Y, 10, VIEW_H, RGB(225, 222, 215));
+        gfx_fill_rect(&cv, W - 9, ty, 8, th, RGB(160, 155, 175));
+    }
+    gfx_show(&cv, 0, VIEW_Y, W, VIEW_H);
+}
+
+static void set_status(const char* s) { snprintf(g_status, sizeof g_status, "%s", s); draw_status(); }
+
+static void scroll_by(int dy) {
+    int max = g_doc_h - VIEW_H; if (max < 0) max = 0;
+    g_scroll += dy;
+    if (g_scroll > max) g_scroll = max;
+    if (g_scroll < 0) g_scroll = 0;
+    draw_page();
+}
+
+/* ---------- адреси ---------- */
+typedef struct { char host[256]; int port; char path[1024]; int https; } Url;
+
+static int parse_url(const char* u, Url* out) {
+    out->https = 0; out->port = 80;
+    if (starts_ci(u, "http://")) u += 7;
+    else if (starts_ci(u, "https://")) { u += 8; out->https = 1; out->port = 443; }
+    else return 0;
+    int i = 0;
+    while (*u && *u != '/' && *u != ':' && *u != '?' && *u != '#' && i < 255) out->host[i++] = *u++;
+    out->host[i] = 0;
+    if (*u == ':') { ++u; out->port = atoi(u); while (*u >= '0' && *u <= '9') ++u; }
+    i = 0;
+    if (*u != '/') out->path[i++] = '/';
+    while (*u && *u != '#' && i < 1023) out->path[i++] = *u++;
+    out->path[i] = 0;
+    return out->host[0] != 0;
+}
+
+/* Посилання відносно поточної сторінки -> повна адреса. */
+static void resolve(const char* base, const char* href, char* out, int cap) {
+    while (is_space(*href)) ++href;
+    if (starts_ci(href, "http://") || starts_ci(href, "https://")) { snprintf(out, (size_t)cap, "%s", href); return; }
+    Url b;
+    if (!parse_url(base, &b)) { snprintf(out, (size_t)cap, "%s", href); return; }
+    const char* scheme = b.https ? "https" : "http";
+    char hostport[300];
+    if ((b.https && b.port != 443) || (!b.https && b.port != 80)) snprintf(hostport, sizeof hostport, "%s:%d", b.host, b.port);
+    else snprintf(hostport, sizeof hostport, "%s", b.host);
+    if (href[0] == '/' && href[1] == '/') { snprintf(out, (size_t)cap, "%s:%s", scheme, href); return; }
+    if (href[0] == '/') { snprintf(out, (size_t)cap, "%s://%s%s", scheme, hostport, href); return; }
+    if (href[0] == '?') {
+        char p[1024]; snprintf(p, sizeof p, "%s", b.path);
+        char* q = strchr(p, '?'); if (q) *q = 0;
+        snprintf(out, (size_t)cap, "%s://%s%s%s", scheme, hostport, p, href); return;
+    }
+    char dir[1024]; snprintf(dir, sizeof dir, "%s", b.path);
+    char* q = strchr(dir, '?'); if (q) *q = 0;
+    int L = (int)strlen(dir);
+    while (L > 0 && dir[L - 1] != '/') --L;
+    dir[L] = 0;
+    /* ../ і ./ */
+    while (!strncmp(href, "./", 2)) href += 2;
+    while (!strncmp(href, "../", 3)) {
+        href += 3;
+        if (L > 1) { dir[--L] = 0; while (L > 0 && dir[L - 1] != '/') --L; dir[L] = 0; }
+    }
+    snprintf(out, (size_t)cap, "%s://%s%s%s", scheme, hostport, dir, href);
+}
+
+static void url_encode(const char* s, char* out, int cap) {
+    const char* hx = "0123456789ABCDEF";
+    int k = 0;
+    for (; *s && k < cap - 4; ++s) {
+        unsigned char c = (unsigned char)*s;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') out[k++] = (char)c;
+        else if (c == ' ') out[k++] = '+';
+        else { out[k++] = '%'; out[k++] = hx[c >> 4]; out[k++] = hx[c & 15]; }
+    }
+    out[k] = 0;
+}
+
+/* ---------- HTTP ---------- */
+static char* g_resp = 0;
+
+/* Завантажити адресу. Повертає довжину тіла; *body — початок тіла в g_resp. */
+static int http_get(const Url* u, char** body, int* status, char* location, char* ctype) {
+    char msg[200];
+    snprintf(msg, sizeof msg, "Looking up %s...", u->host); set_status(msg);
+    unsigned char ip[4];
+    if (net_resolve(u->host, ip) != 0) { set_status("Could not find the address (DNS). Is Wi-Fi connected?"); return -1; }
+    snprintf(msg, sizeof msg, "Connecting to %s (%d.%d.%d.%d)...", u->host, ip[0], ip[1], ip[2], ip[3]); set_status(msg);
+    int s = tcp_connect(ip, u->port, 10000);
+    if (s < 0) { set_status("Could not connect to the server."); return -1; }
+    char req[1600];
+    int rl = snprintf(req, sizeof req,
+        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria/0.25 (web)\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.1\r\n"
+        "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", u->path, u->host);
+    tcp_send(s, req, rl);
+    if (!g_resp) g_resp = (char*)malloc(MAX_PAGE + 1);
+    int got = 0;
+    long t0 = uptime_ms();
+    for (;;) {
+        long r = tcp_recv(s, g_resp + got, MAX_PAGE - got, 15000);
+        if (r <= 0) break;
+        got += (int)r;
+        snprintf(msg, sizeof msg, "Receiving... %d KB", got / 1024); set_status(msg);
+        if (got >= MAX_PAGE) break;
+        if (uptime_ms() - t0 > 60000) break;
+    }
+    tcp_close(s);
+    g_resp[got] = 0;
+    /* Рядок стану і заголовки. */
+    char* hdr_end = 0;
+    for (int i = 0; i + 3 < got; ++i) if (!strncmp(g_resp + i, "\r\n\r\n", 4)) { hdr_end = g_resp + i; break; }
+    if (!hdr_end || strncmp(g_resp, "HTTP/", 5)) { set_status("The server sent something that is not HTTP."); return -1; }
+    *status = atoi(strchr(g_resp, ' ') ? strchr(g_resp, ' ') + 1 : "0");
+    int chunked = 0;
+    location[0] = 0; ctype[0] = 0;
+    for (char* p = strchr(g_resp, '\n') + 1; p < hdr_end; ) {
+        char* e = p; while (e < hdr_end && *e != '\r') ++e;
+        if (starts_ci(p, "location:")) { char* v = p + 9; while (*v == ' ') ++v; int n = (int)(e - v); if (n > 1000) n = 1000; memcpy(location, v, (size_t)n); location[n] = 0; }
+        if (starts_ci(p, "content-type:")) { char* v = p + 13; while (*v == ' ') ++v; int n = (int)(e - v); if (n > 100) n = 100; memcpy(ctype, v, (size_t)n); ctype[n] = 0; }
+        if (starts_ci(p, "transfer-encoding:") && strstr_ci(p, e, "chunked")) chunked = 1;
+        p = e + 2;
+    }
+    char* b = hdr_end + 4;
+    int blen = got - (int)(b - g_resp);
+    if (chunked) {                                   /* зібрати шматки в одне ціле */
+        char* in = b; char* out = b; char* end = b + blen;
+        while (in < end) {
+            int size = 0;
+            while (in < end && *in != '\r') {
+                int c = lower(*in);
+                if (c >= '0' && c <= '9') size = size * 16 + c - '0';
+                else if (c >= 'a' && c <= 'f') size = size * 16 + c - 'a' + 10;
+                else break;
+                ++in;
+            }
+            while (in < end && *in != '\n') ++in;
+            ++in;
+            if (size <= 0 || in + size > end) { if (size > 0) { memmove_k(out, in, (int)(end - in)); out += end - in; } break; }
+            memmove_k(out, in, size); out += size; in += size + 2;
+        }
+        blen = (int)(out - b);
+        b[blen] = 0;
+    }
+    *body = b;
+    return blen;
+}
+
+/* ---------- навігація ---------- */
+static char* g_history[32];
+static int g_hist = 0;
+
+static const char* kHome =
+    "<title>Zoria web</title><h1>Zoria web</h1>"
+    "<p>A simple browser: text, headings, lists and links. No JavaScript, no pictures yet.</p>"
+    "<p>Sites that still work over plain <b>HTTP</b> open directly. <b>HTTPS</b> sites (most of the modern web) "
+    "open through <b>FrogFind</b> for now: it fetches the page and returns simple HTML. "
+    "HTTPS support of its own is the next step for Zoria.</p>"
+    "<p>Type an address (like example.com) or words to search, then press Enter.</p>"
+    "<h3>Try</h3><ul>"
+    "<li><a href=\"http://frogfind.com/\">FrogFind</a> - search the web</li>"
+    "<li><a href=\"http://68k.news/\">68k.news</a> - news headlines</li>"
+    "<li><a href=\"http://info.cern.ch/hypertext/WWW/TheProject.html\">The first web page</a> (CERN, 1991)</li>"
+    "<li><a href=\"http://neverssl.com/\">NeverSSL</a></li>"
+    "<li><a href=\"https://en.wikipedia.org/wiki/Operating_system\">Wikipedia: Operating system</a> (through FrogFind)</li>"
+    "</ul><p>Keys: arrows and Space scroll, Backspace goes back. Click the address bar to type.</p>";
+
+static void show_html(const char* html, int n, int plain) {
+    page_clear();
+    if (plain) parse_plain(html, n); else parse_html(html, n);
+    layout();
+    draw_bar();
+    draw_page();
+}
+
+static void show_message(const char* title, const char* text) {
+    char html[1200];
+    snprintf(html, sizeof html, "<h2>%s</h2><p>%s</p>", title, text);
+    show_html(html, (int)strlen(html), 0);
+}
+
+static void navigate(const char* target, int add_history) {
+    char url[1100];
+    /* Адреса без схеми: схоже на сайт — http://, інакше — пошук у FrogFind. */
+    if (!strcmp(target, "about:home")) {
+        snprintf(g_url, sizeof g_url, "about:home");
+        show_html(kHome, (int)strlen(kHome), 0);
+        set_status("Ready.");
+        if (add_history && g_hist < 32) g_history[g_hist++] = dupn(g_url, (int)strlen(g_url));
+        return;
+    }
+    if (starts_ci(target, "http://") || starts_ci(target, "https://")) snprintf(url, sizeof url, "%s", target);
+    else if (strchr(target, '.') && !strchr(target, ' ')) snprintf(url, sizeof url, "http://%s", target);
+    else { char q[600]; url_encode(target, q, sizeof q); snprintf(url, sizeof url, "http://frogfind.com/?q=%s", q); }
+
+    for (int hop = 0; hop < 6; ++hop) {
+        Url u;
+        if (!parse_url(url, &u)) { show_message("Bad address", url); return; }
+        if (u.https) {
+            /* Свого HTTPS ще немає — просимо FrogFind забрати сторінку. */
+            char enc[1100]; url_encode(url, enc, sizeof enc);
+            snprintf(url, sizeof url, "http://frogfind.com/read.php?a=%s", enc);
+            continue;
+        }
+        snprintf(g_url, sizeof g_url, "%s", url);
+        g_editing = 0;
+        draw_bar();
+        char* body; int status = 0; char location[1024], ctype[128];
+        int n = http_get(&u, &body, &status, location, ctype);
+        if (n < 0) return;
+        if (status >= 300 && status < 400 && location[0]) {
+            char next[1100]; resolve(url, location, next, sizeof next);
+            snprintf(url, sizeof url, "%s", next);
+            continue;
+        }
+        int plain = ctype[0] && starts_ci(ctype, "text/plain");
+        if (ctype[0] && !starts_ci(ctype, "text/")) {
+            char t[300]; snprintf(t, sizeof t, "This is not a web page (%s). Zoria web shows only text and HTML for now.", ctype);
+            show_message("Cannot show this file", t);
+        } else {
+            show_html(body, n, plain);
+        }
+        char st[300];
+        if (status != 200) snprintf(st, sizeof st, "HTTP %d  %s", status, g_title);
+        else snprintf(st, sizeof st, "%s  (%d KB, %d links)", g_title[0] ? g_title : url, n / 1024, g_nlinks);
+        set_status(st);
+        if (add_history && g_hist < 32) g_history[g_hist++] = dupn(g_url, (int)strlen(g_url));
+        return;
+    }
+    show_message("Too many redirects", url);
+}
+
+static void go_back(void) {
+    if (g_hist < 2) return;
+    free(g_history[--g_hist]);
+    char* prev = g_history[g_hist - 1];
+    char tmp[1100]; snprintf(tmp, sizeof tmp, "%s", prev);
+    navigate(tmp, 0);
+}
+
+static void click_page(int x, int y) {
+    int dy = y - VIEW_Y + g_scroll;
+    for (int i = 0; i < g_nwords; ++i) {
+        Word* w = &g_words[i];
+        if (w->link < 0) continue;
+        if (x >= w->x - 4 && x < w->x + w->w + 4 && dy >= w->y && dy < w->y + w->h + 2) {
+            char next[1100];
+            const char* href = g_links[w->link];
+            if (href[0] == '#') return;
+            if (starts_ci(href, "mailto:")) { set_status("E-mail links are not supported."); return; }
+            if (!strncmp(g_url, "about:", 6)) snprintf(next, sizeof next, "%s", href);
+            else resolve(g_url, href, next, sizeof next);
+            navigate(next, 1);
+            return;
+        }
+    }
+}
+
+static void hover(int x, int y) {
+    static int last = -2;
+    int dy = y - VIEW_Y + g_scroll, found = -1;
+    if (y >= VIEW_Y && y < VIEW_Y + VIEW_H)
+        for (int i = 0; i < g_nwords; ++i) {
+            Word* w = &g_words[i];
+            if (w->link >= 0 && x >= w->x && x < w->x + w->w && dy >= w->y && dy < w->y + w->h) { found = w->link; break; }
+        }
+    if (found == last) return;
+    last = found;
+    if (found >= 0) { char t[160]; snprintf(t, sizeof t, "%s", g_links[found]); set_status(t); }
+}
+
+int main(int argc, char** argv) {
+    if (gfx_open(&cv, "Web", 860, 520) != 0) { printf("web: cannot open a window\n"); return 1; }
+    win_resizable(420, 240);
+    navigate(argc > 1 ? argv[1] : "about:home", 1);
+    struct zevent ev;
+    for (;;) {
+        win_event(&ev, -1);
+        if (ev.type == EV_CLOSE) break;
+        if (ev.type == EV_RESIZE) {
+            if (gfx_resize(&cv, ev.x, ev.y) == 0) {
+                layout();
+                scroll_by(0);
+                draw_bar();
+                draw_status();
+            }
+            continue;
+        }
+        if (ev.type == EV_MOUSE_MOVE) { hover(ev.x, ev.y); continue; }
+        if (ev.type == EV_MOUSE_DOWN) {
+            if (ev.y < BAR) {
+                if (ev.x < 44) { go_back(); continue; }
+                if (ev.x >= W - 52) { if (g_editing) { g_editing = 0; navigate(g_edit, 1); } else navigate(g_url, 0); continue; }
+                g_editing = 1;
+                g_edit[0] = 0;
+                draw_bar();
+                continue;
+            }
+            if (g_editing) { g_editing = 0; draw_bar(); }
+            if (ev.x >= W - 12 && ev.y < H - STATUS) { scroll_by(ev.y < VIEW_Y + VIEW_H / 2 ? -(VIEW_H - 40) : VIEW_H - 40); continue; }
+            if (ev.y < H - STATUS) click_page(ev.x, ev.y);
+            continue;
+        }
+        if (ev.type != EV_KEY) continue;
+        int k = ev.key;
+        if (g_editing) {
+            int n = (int)strlen(g_edit);
+            if (k == '\n') { g_editing = 0; if (n) navigate(g_edit, 1); else draw_bar(); }
+            else if (k == 27) { g_editing = 0; draw_bar(); }
+            else if (k == '\b') { if (n) g_edit[n - 1] = 0; draw_bar(); }
+            else if (k >= 32 && k < 127 && n < 1000) { g_edit[n] = (char)k; g_edit[n + 1] = 0; draw_bar(); }
+            continue;
+        }
+        if (k == KEY_DOWN) scroll_by(LINE_H * 3);
+        else if (k == KEY_UP) scroll_by(-LINE_H * 3);
+        else if (k == ' ') scroll_by(VIEW_H - 40);
+        else if (k == '\b') go_back();
+        else if (k == 27) break;
+    }
+    win_close();
+    return 0;
+}

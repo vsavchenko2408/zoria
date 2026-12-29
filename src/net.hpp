@@ -32,5 +32,6 @@ int tcp_connect(uint32_t ip, uint16_t port, uint32_t timeout_ms);
 int64_t tcp_send(int s, const void* data, uint64_t len);       // скільки прийнято до відправки
 int64_t tcp_recv(int s, void* buf, uint64_t len, uint32_t timeout_ms); // 0 — сервер закрив, -1 — немає/помилка
 void tcp_close(int s);
+int64_t tcp_recv_ex(int s, void* buf, uint64_t len, uint32_t timeout_ms);   // як tcp_recv, але час вийшов — -5
 
 } // namespace net

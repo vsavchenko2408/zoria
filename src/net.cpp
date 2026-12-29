@@ -53,6 +53,14 @@ struct ArpEntry { uint32_t ip; uint8_t mac[6]; bool valid; };
 ArpEntry g_arp[16];
 int g_arp_next = 0;
 
+// Черга кадрів, які не можна було відправити одразу (див. Device::can_block).
+struct TxFrame { uint16_t len; uint8_t data[1514]; };
+constexpr int kTxQueue = 32;
+TxFrame g_txq[kTxQueue];
+int g_txq_head = 0, g_txq_tail = 0;
+
+bool irqs_enabled() { uint64_t f; asm volatile("pushfq; popq %0" : "=r"(f)); return f & (1u << 9); }
+
 bool send_eth(const uint8_t dst[6], uint16_t type, const uint8_t* payload, uint16_t len) {
     if (!g_dev || len > 1500) return false;
     uint8_t frame[1514];
@@ -60,7 +68,30 @@ bool send_eth(const uint8_t dst[6], uint16_t type, const uint8_t* payload, uint1
     copy(frame + 6, g_mac, 6);
     put16(frame + 12, type);
     copy(frame + 14, payload, len);
+    if (g_dev->can_block() && !irqs_enabled()) {
+        const int next = (g_txq_head + 1) % kTxQueue;
+        if (next == g_txq_tail) return false;               // черга повна
+        g_txq[g_txq_head].len = uint16_t(14 + len);
+        copy(g_txq[g_txq_head].data, frame, 14 + len);
+        g_txq_head = next;
+        return true;
+    }
     return g_dev->send(frame, uint16_t(14 + len));
+}
+
+void flush_txq() {
+    for (;;) {
+        static uint8_t frame[1514];
+        uint16_t len;
+        {
+            IrqGuard guard;
+            if (g_txq_tail == g_txq_head) return;
+            len = g_txq[g_txq_tail].len;
+            copy(frame, g_txq[g_txq_tail].data, len);
+            g_txq_tail = (g_txq_tail + 1) % kTxQueue;
+        }
+        if (g_dev) g_dev->send(frame, len);
+    }
 }
 
 void arp_learn(uint32_t ip, const uint8_t* mac) {
@@ -463,7 +494,10 @@ void net_thread(void*) {
         while (budget-- && (n = g_dev->receive(frame, sizeof(frame))) > 0) handle_frame(frame, n);
         dhcp_tick();
         for (auto& s : g_sock) if (s.used) { IrqGuard guard; tcp_retransmit(s); }
-        sched::sleep_ms(10);
+        flush_txq();
+        // Є що відправити або прийняти — не спимо довго.
+        if (g_txq_tail != g_txq_head) continue;
+        sched::sleep_ms(g_dev->can_block() ? 1 : 10);
     }
 }
 
@@ -616,6 +650,11 @@ int64_t tcp_send(int id, const void* data, uint64_t len) {
 }
 
 int64_t tcp_recv(int id, void* buf, uint64_t len, uint32_t timeout_ms) {
+    const int64_t r = tcp_recv_ex(id, buf, len, timeout_ms);
+    return r == -5 ? -1 : r;
+}
+
+int64_t tcp_recv_ex(int id, void* buf, uint64_t len, uint32_t timeout_ms) {
     if (id < 0 || id >= kMaxSockets || !g_sock[id].used) return -1;
     Socket& s = g_sock[id];
     const uint64_t start = now_ms();
@@ -635,7 +674,7 @@ int64_t tcp_recv(int id, void* buf, uint64_t len, uint32_t timeout_ms) {
             if (s.peer_fin) return 0;
             if (s.reset || s.state == Tcp::Closed) return -1;
         }
-        if (now_ms() - start >= timeout_ms) return -1;
+        if (now_ms() - start >= timeout_ms) return -5;
         sched::sleep_ms(10);
     }
 }

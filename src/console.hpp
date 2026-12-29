@@ -10,6 +10,7 @@ public:
     void resize();   // поверхня змінила розмір: зберегти текст, підлаштувати сітку
 
     void set_color(Color fg) { fg_ = fg; }
+    uint64_t columns() const { return cols_; }
     void clear();
     void backspace();
     void show_cursor(bool visible);

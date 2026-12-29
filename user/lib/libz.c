@@ -22,6 +22,11 @@ int  win_present(const uint32_t* px, int x, int y, int w, int h) { return (int)s
 int  win_event(struct zevent* ev, int timeout_ms) { return (int)syscall3(SYS_WIN_EVENT, (long)ev, timeout_ms, 0); }
 void win_close(void) { syscall3(SYS_WIN_CLOSE, 0, 0, 0); }
 int  win_resizable(int min_w, int min_h) { return (int)syscall3(SYS_WIN_RESIZABLE, min_w, min_h, 0); }
+int  net_resolve(const char* name, unsigned char ip[4]) { return (int)syscall3(SYS_NET_RESOLVE, (long)name, (long)ip, 0); }
+int  tcp_connect(const unsigned char ip[4], int port, int timeout_ms) { return (int)syscall3(SYS_TCP_CONNECT, (long)ip, port, timeout_ms); }
+long tcp_send(int s, const void* buf, long len) { return syscall3(SYS_TCP_SEND, s, (long)buf, len); }
+long tcp_recv(int s, void* buf, long len, int timeout_ms) { return syscall5(SYS_TCP_RECV, s, (long)buf, len, timeout_ms, 0); }
+void tcp_close(int s) { syscall3(SYS_TCP_CLOSE, s, 0, 0); }
 int  wifi_network(int index, struct zwifi_net* out) { return (int)syscall3(SYS_WIFI_NETWORK, index, (long)out, 0); }
 int  wifi_connect(int index, const char* password) { return (int)syscall3(SYS_WIFI_CONNECT, index, (long)password, 0); }
 int  spawn(const char* path, const char* args) { return (int)syscall3(SYS_SPAWN, (long)path, (long)args, 0); }

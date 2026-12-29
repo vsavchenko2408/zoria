@@ -416,6 +416,7 @@ void menu_terminal() { open_terminal(); }
 void menu_paint()    { shell::launch("paint"); }
 void menu_calc()     { shell::launch("calc"); }
 void menu_files()    { shell::launch("files"); }
+void menu_web()      { shell::launch("web"); }
 void menu_sysmon()   { gui::desktop.show(g_sysmon); }
 void menu_settings() { g_settings->refresh(); gui::desktop.show(g_settings); }
 void menu_reboot()   { shell::reboot(); }
@@ -758,6 +759,7 @@ void start_desktop(Framebuffer* screen) {
 
     gui::desktop.add_menu_item("Terminal", menu_terminal);
     gui::desktop.add_menu_item("Files", menu_files);
+    gui::desktop.add_menu_item("Web", menu_web);
     gui::desktop.add_menu_item("Paint", menu_paint);
     gui::desktop.add_menu_item("Calculator", menu_calc);
     gui::desktop.add_menu_item(nullptr, nullptr);
