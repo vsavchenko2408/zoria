@@ -112,6 +112,8 @@ void Desktop::init(Framebuffer* screen, const char* title) {
     draw_background();
     draw_menu_button();
     draw_clock();
+    draw_taskbar();
+    draw_tray_network();
     mx_ = int64_t(screen->width()) / 2;
     my_ = int64_t(screen->height()) / 2;
     flush_all();
@@ -169,12 +171,12 @@ void Desktop::draw_clock() {
 // ---- Меню "Zoria" -----------------------------------------------------------------
 void Desktop::draw_menu_button() {
     // Фон панелі під кнопкою і підписом версії.
-    const int64_t area = kMenuButtonW + 120;
+    const int64_t area = kTaskStart - 4;
     wallpaper_.gradient_rect(0, 0, area, kTopBarH, {255, 160, 60}, {200, 70, 40});
     // Сама кнопка: темніша плашка з рамкою, при відкритому меню — ще темніша.
     const int64_t bx = 6, by = 4, bw = kMenuButtonW - 12, bh = kTopBarH - 8;
     const Color frame{255, 214, 170};
-    wallpaper_.fill_rect(bx, by, bw, bh, menu_open_ ? Color{90, 28, 16} : Color{150, 52, 28});
+    wallpaper_.fill_rect(bx, by, bw, bh, menu_.open ? Color{90, 28, 16} : Color{150, 52, 28});
     wallpaper_.fill_rect(bx, by, bw, 1, frame);
     wallpaper_.fill_rect(bx, by + bh - 1, bw, 1, frame);
     wallpaper_.fill_rect(bx, by, 1, bh, frame);
@@ -188,57 +190,189 @@ void Desktop::draw_menu_button() {
 }
 
 void Desktop::add_menu_item(const char* label, Action action) {
-    if (menu_count_ < kMaxMenu) menu_[menu_count_++] = {label, action};
+    if (menu_.count >= 16) return;
+    PopupItem& it = menu_.items[menu_.count];
+    it = PopupItem{};
+    it.separator = label == nullptr;
+    it.enabled = label != nullptr;
+    if (label) { int i = 0; for (; label[i] && i < 47; ++i) it.label[i] = label[i]; it.label[i] = 0; }
+    menu_.actions[menu_.count] = action;
+    ++menu_.count;
 }
 
 void Desktop::defer(Action action) {
     IrqGuard guard;
-    if (deferred_count_ < kMaxDeferred) deferred_[deferred_count_++] = action;
+    if (deferred_count_ < kMaxDeferred) deferred_[deferred_count_++] = {action, nullptr, 0};
 }
 
 void Desktop::show(Window* w) {
     IrqGuard guard;
+    w->minimized = false;
     if (!w->visible) toggle(w);
     raise(w);
     set_focus(w);
     invalidate(w->frame());
 }
 
-Rect Desktop::menu_rect() const {
+// ---- Спливні меню ---------------------------------------------------------------------
+namespace {
+int64_t item_height(const Desktop::PopupItem& it) {
+    if (it.separator) return 10;
+    return (it.enabled || it.fn) ? 34 : 22;      // підписи-пояснення нижчі за пункти
+}
+}
+Rect Desktop::popup_rect(const Popup& p) const {
     int64_t h = 8;
-    for (int i = 0; i < menu_count_; ++i) h += menu_[i].label ? kMenuItemH : kMenuSepH;
-    return {8, kTopBarH, kMenuW, h};
+    for (int i = 0; i < p.count; ++i) h += item_height(p.items[i]);
+    return {p.x, kTopBarH, p.w, h};
 }
 
-int Desktop::menu_item_at(int64_t x, int64_t y) const {
-    const Rect m = menu_rect();
+int Desktop::popup_item_at(const Popup& p, int64_t x, int64_t y) const {
+    const Rect m = popup_rect(p);
     if (!m.contains(x, y)) return -1;
     int64_t cy = m.y + 4;
-    for (int i = 0; i < menu_count_; ++i) {
-        const int64_t h = menu_[i].label ? kMenuItemH : kMenuSepH;
-        if (y >= cy && y < cy + h) return menu_[i].label ? i : -1;
+    for (int i = 0; i < p.count; ++i) {
+        const int64_t h = item_height(p.items[i]);
+        if (y >= cy && y < cy + h) return p.items[i].enabled ? i : -1;
         cy += h;
     }
     return -1;
 }
 
-void Desktop::render_menu() {
-    const Rect m = menu_rect();
-    if (menu_buf_.width() != uint64_t(m.w) || menu_buf_.height() != uint64_t(m.h)) menu_buf_ = make_buffer(m.w, m.h);
-    menu_buf_.fill(Color{34, 30, 52});
-    menu_buf_.fill_rect(0, 0, m.w, 2, {255, 140, 60});
+void Desktop::render_popup(Popup& p) {
+    const Rect m = popup_rect(p);
+    if (p.buf.width() != uint64_t(m.w) || p.buf.height() != uint64_t(m.h)) p.buf = make_buffer(m.w, m.h);
+    p.buf.fill(Color{34, 30, 52});
+    p.buf.fill_rect(0, 0, m.w, 2, {255, 140, 60});
     int64_t y = 4;
-    for (int i = 0; i < menu_count_; ++i) {
-        if (!menu_[i].label) {
-            menu_buf_.fill_rect(12, y + kMenuSepH / 2, m.w - 24, 1, {90, 84, 120});
+    for (int i = 0; i < p.count; ++i) {
+        const PopupItem& it = p.items[i];
+        if (it.separator) {
+            p.buf.fill_rect(12, y + kMenuSepH / 2, m.w - 24, 1, {90, 84, 120});
             y += kMenuSepH;
             continue;
         }
-        if (i == menu_hover_) menu_buf_.fill_rect(4, y, m.w - 8, kMenuItemH, {255, 140, 60});
-        menu_buf_.draw_text(16, y + 9, menu_[i].label, {255, 255, 255}, 2);
-        y += kMenuItemH;
+        const int64_t h = item_height(it);
+        if (i == p.hover) p.buf.fill_rect(4, y, m.w - 8, h, {255, 140, 60});
+        // Активні пункти — великим шрифтом, підписи-пояснення — дрібним і тьмяним.
+        if (it.enabled || it.fn) p.buf.draw_text(16, y + 9, it.label, {255, 255, 255}, 2);
+        else p.buf.draw_text(16, y + 7, it.label, {170, 165, 200}, 1);
+        y += h;
     }
     invalidate(m);
+}
+
+void Desktop::close_popup(Popup& p) {
+    if (!p.open) return;
+    p.open = false;
+    invalidate(popup_rect(p));
+    if (&p == &menu_) draw_menu_button();
+}
+
+bool Desktop::popup_mouse(Popup& p, bool pressed) {
+    if (!p.open) return false;
+    const int hover = popup_item_at(p, mx_, my_);
+    if (hover != p.hover) { p.hover = hover; render_popup(p); }
+    if (!pressed) return false;
+    close_popup(p);
+    if (hover >= 0 && deferred_count_ < kMaxDeferred) {
+        const PopupItem& it = p.items[hover];
+        deferred_[deferred_count_++] = {p.actions[hover], it.fn, it.arg};
+    }
+    return hover >= 0 || my_ < kTopBarH;          // клік по пункту або по панелі — з'їдено
+}
+
+void Desktop::open_network_popup() {
+    Popup& p = netpop_;
+    p.count = net_fill_ ? net_fill_(p.items, 16) : 0;
+    for (int i = 0; i < p.count; ++i) p.actions[i] = nullptr;
+    if (!p.count) return;
+    p.w = 340;
+    p.x = tray_left() + kNetIconW - p.w;
+    if (p.x < 0) p.x = 0;
+    p.open = true;
+    p.hover = -1;
+    render_popup(p);
+}
+
+// ---- Панель програм і трей --------------------------------------------------------------
+int64_t Desktop::tray_left() const {
+    const int64_t clock_x = int64_t(wallpaper_.width()) - 8 * 2 * 8 - 16;
+    return clock_x - 150 - kNetIconW - 6;
+}
+
+void Desktop::draw_tray_network() {
+    const int state = net_state_ ? net_state_() : 0;
+    net_state_drawn_ = state;
+    const int64_t x = tray_left();
+    wallpaper_.gradient_rect(x, 0, kNetIconW, kTopBarH, {255, 160, 60}, {200, 70, 40});
+    if (netpop_.open) wallpaper_.fill_rect(x + 2, 3, kNetIconW - 4, kTopBarH - 6, {150, 52, 28});
+    // Значок — чотири стовпчики сигналу; заповнені — скільки є, решта — контуром.
+    for (int i = 0; i < 4; ++i) {
+        const int64_t bh = 4 + 4 * i, bx = x + 6 + i * 6, by = 24 - bh;
+        const bool lit = state >= 2 + i;
+        if (lit) wallpaper_.fill_rect(bx, by, 4, bh, {255, 255, 255});
+        else {
+            wallpaper_.fill_rect(bx, by, 4, 1, {255, 225, 200});
+            wallpaper_.fill_rect(bx, by + bh - 1, 4, 1, {255, 225, 200});
+            wallpaper_.fill_rect(bx, by, 1, bh, {255, 225, 200});
+            wallpaper_.fill_rect(bx + 3, by, 1, bh, {255, 225, 200});
+        }
+    }
+    if (state == 0) {                               // немає мережі — маленький хрестик
+        for (int i = 0; i < 6; ++i) {
+            wallpaper_.fill_rect(x + 26 + i, 6 + i, 2, 1, {255, 255, 255});
+            wallpaper_.fill_rect(x + 31 - i, 6 + i, 2, 1, {255, 255, 255});
+        }
+    }
+    invalidate({x, 0, kNetIconW, kTopBarH});
+}
+
+uint32_t Desktop::taskbar_signature() const {
+    uint32_t h = 2166136261u;
+    auto mix = [&](uint64_t v) { h = (h ^ uint32_t(v)) * 16777619u; h = (h ^ uint32_t(v >> 32)) * 16777619u; };
+    for (int i = 0; i < count_; ++i) {
+        const Window* w = windows_[i];
+        mix(reinterpret_cast<uint64_t>(w));
+        mix(uint64_t(w->visible) | uint64_t(w->minimized) << 1 | uint64_t(w == focused_) << 2);
+    }
+    return h;
+}
+
+void Desktop::draw_taskbar() {
+    task_sig_ = taskbar_signature();
+    const int64_t left = kTaskStart, right = tray_left() - 8;
+    wallpaper_.gradient_rect(left, 0, right - left, kTopBarH, {255, 160, 60}, {200, 70, 40});
+    // Кнопки в порядку відкриття (нижні вікна — першими), лише відкриті або згорнуті.
+    task_count_ = 0;
+    for (int i = 0; i < count_; ++i) {
+        Window* w = windows_[i];
+        if (w->visible || w->minimized) tasks_[task_count_++] = {w, 0, 0};
+    }
+    if (task_count_) {
+        int64_t bw = (right - left) / task_count_;
+        if (bw > 190) bw = 190;
+        for (int i = 0; i < task_count_; ++i) {
+            TaskSlot& t = tasks_[i];
+            t.x = left + i * bw;
+            t.width = bw - 4;
+            const bool active = t.w == focused_ && t.w->visible;
+            const Color bg = active ? Color{110, 36, 20} : t.w->minimized ? Color{214, 110, 60} : Color{168, 62, 34};
+            wallpaper_.fill_rect(t.x, 4, t.width, kTopBarH - 8, bg);
+            if (active) wallpaper_.fill_rect(t.x, kTopBarH - 6, t.width, 2, {255, 214, 170});
+            // Назва вікна, скорочена під ширину кнопки (шрифт 8x8).
+            char label[32];
+            const char* title = t.w->title();
+            int maxc = int((t.width - 12) / 8);
+            if (maxc > 31) maxc = 31;
+            int n = 0;
+            while (title[n] && n < maxc) { label[n] = title[n]; ++n; }
+            if (title[n] && n >= 2) { label[n - 1] = '.'; label[n - 2] = '.'; }
+            label[n] = 0;
+            wallpaper_.draw_text(t.x + 6, 12, label, t.w->minimized ? Color{255, 235, 215} : Color{255, 255, 255}, 1);
+        }
+    }
+    invalidate({left, 0, right - left, kTopBarH});
 }
 
 void Desktop::add(Window* w) {
@@ -314,25 +448,45 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
     const bool left_now = buttons & 1, left_before = buttons_ & 1;
     buttons_ = buttons;
 
-    // Меню: підсвітка під курсором, клік по пункту, клік повз — закрити.
-    if (menu_open_) {
-        const int hover = menu_item_at(mx_, my_);
-        if (hover != menu_hover_) { menu_hover_ = hover; render_menu(); }
-        if (left_now && !left_before) {
-            const bool on_button = mx_ < kMenuButtonW && my_ < kTopBarH;
-            menu_open_ = false;
-            invalidate(menu_rect());
+    // Спливні меню: підсвітка під курсором, клік по пункту, клік повз — закрити.
+    const bool pressed = left_now && !left_before;
+    if (popup_mouse(menu_, pressed)) return;
+    if (popup_mouse(netpop_, pressed)) { draw_tray_network(); return; }
+    if (pressed && my_ < kTopBarH) {
+        if (mx_ < kMenuButtonW && menu_.count) {         // кнопка "Zoria"
+            menu_.x = 8; menu_.w = 264;
+            menu_.open = true;
+            menu_.hover = -1;
             draw_menu_button();
-            if (hover >= 0 && menu_[hover].action && deferred_count_ < kMaxDeferred)
-                deferred_[deferred_count_++] = menu_[hover].action;
-            if (hover >= 0 || on_button) return;   // клік з'їло меню
+            render_popup(menu_);
+            return;
         }
-    } else if (left_now && !left_before && mx_ < kMenuButtonW && my_ < kTopBarH && menu_count_) {
-        menu_open_ = true;
-        menu_hover_ = -1;
-        draw_menu_button();
-        render_menu();
-        return;
+        const int64_t tl = tray_left();
+        if (mx_ >= tl && mx_ < tl + kNetIconW) {         // значок мережі
+            open_network_popup();
+            draw_tray_network();
+            return;
+        }
+        for (int i = 0; i < task_count_; ++i) {          // кнопка програми на панелі
+            TaskSlot& t = tasks_[i];
+            if (mx_ < t.x || mx_ >= t.x + t.width) continue;
+            Window* w = t.w;
+            if (w->visible && w == focused_) {           // активне — згорнути
+                w->visible = false;
+                w->minimized = true;
+                invalidate(w->frame());
+                focused_ = nullptr;
+                for (int k = count_ - 1; k >= 0; --k) if (windows_[k]->visible) { set_focus(windows_[k]); break; }
+            } else {                                     // згорнуте чи позаду — показати і підняти
+                w->minimized = false;
+                w->visible = true;
+                raise(w);
+                set_focus(w);
+                invalidate(w->frame());
+            }
+            return;
+        }
+        return;                                          // клік по порожній панелі
     }
 
     if (left_now && !left_before) {                       // натиснули ліву кнопку
@@ -382,12 +536,13 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
 void Desktop::on_second() {
     IrqGuard guard; // захист від втручання інших потоків
     draw_clock();
+    if (net_state_ && net_state_() != net_state_drawn_) draw_tray_network();
     for (int i = 0; i < count_; ++i) windows_[i]->on_second();
 }
 
 void Desktop::update() {
     // Відкладені дії (пункти меню, кнопки налаштувань) — з увімкненими перериваннями.
-    Action todo[kMaxDeferred];
+    Deferred todo[kMaxDeferred];
     int n = 0;
     {
         IrqGuard guard;
@@ -395,9 +550,13 @@ void Desktop::update() {
         for (int i = 0; i < n; ++i) todo[i] = deferred_[i];
         deferred_count_ = 0;
     }
-    for (int i = 0; i < n; ++i) todo[i]();
+    for (int i = 0; i < n; ++i) {
+        if (todo[i].fn) todo[i].fn(todo[i].arg);
+        else if (todo[i].a) todo[i].a();
+    }
 
     IrqGuard guard; // захист від втручання інших потоків
+    if (taskbar_signature() != task_sig_) draw_taskbar();   // вікна відкрились/закрились/згорнулись
     // Зібрати зміни всередині вікон.
     for (int i = 0; i < count_; ++i) {
         Window* w = windows_[i];
@@ -437,13 +596,15 @@ void Desktop::compose(const Rect& area) {
             copy_pixels(back_.row(y) + part.x, w->buffer().row(y - f.y) + (part.x - f.x), part.w);
     }
 
-    // 3. Меню — над вікнами.
-    if (menu_open_) {
-        const Rect m = menu_rect();
+    // 3. Спливні меню — над вікнами.
+    const Popup* pops[2] = {&menu_, &netpop_};
+    for (const Popup* pp : pops) {
+        if (!pp->open) continue;
+        const Rect m = popup_rect(*pp);
         const Rect part = m.intersect(r);
         if (!part.empty())
             for (int64_t y = part.y; y < part.y + part.h; ++y)
-                copy_pixels(back_.row(y) + part.x, menu_buf_.row(y - m.y) + (part.x - m.x), part.w);
+                copy_pixels(back_.row(y) + part.x, pp->buf.row(y - m.y) + (part.x - m.x), part.w);
     }
 
     // 4. Курсор поверх усього.

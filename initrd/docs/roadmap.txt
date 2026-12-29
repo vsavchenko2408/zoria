@@ -19,8 +19,11 @@ done  v0.15 FPU/SSE for programs, math library, calculator
 done  v0.16 Zoria menu and Settings window
 done  v0.17 file manager, autostart settings
 done  v0.18 network stack (tested in QEMU), /home
+done  v0.19 taskbar of open programs, network icon and menu
 
 next  object shell: commands pass tables, not text
 next  sandbox: programs see only what they are given
 next  port C/C++ programs
-next  network: Wi-Fi (Intel 5100), browser, C++ compiler
+next  USB 2.0, USB Wi-Fi (RTL8188EU), WPA2, browser
+next  SD card reader (SDXC, exFAT)
+next  C++ compiler

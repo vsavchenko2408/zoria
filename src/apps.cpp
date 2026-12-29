@@ -12,6 +12,7 @@
 #include "acpi.hpp"
 #include "shell.hpp"
 #include "vfs.hpp"
+#include "net.hpp"
 
 namespace apps {
 
@@ -376,6 +377,56 @@ void menu_poweroff() { acpi::poweroff(); }
 
 } // namespace
 
+// ---- Мережа в треї ------------------------------------------------------------------
+namespace {
+
+void copy_label(char* dst, const char* a, const char* b = "", const char* c = "") {
+    int n = 0;
+    const char* parts[3] = {a, b, c};
+    for (const char* s : parts) for (; *s && n < 47; ++s) dst[n++] = *s;
+    dst[n] = 0;
+}
+
+gui::Desktop::PopupItem info(const char* a, const char* b = "", const char* c = "") {
+    gui::Desktop::PopupItem it{};
+    copy_label(it.label, a, b, c);
+    return it;
+}
+
+int network_popup(gui::Desktop::PopupItem* items, int max) {
+    int n = 0;
+    auto put = [&](const gui::Desktop::PopupItem& it) { if (n < max) items[n++] = it; };
+    auto sep = [&]() { gui::Desktop::PopupItem s{}; s.separator = true; put(s); };
+
+    put(info("Wi-Fi"));
+    put(info("  adapter not found (driver coming soon)"));
+    sep();
+    const net::Config c = net::config();
+    put(info("Wired"));
+    if (!c.device) {
+        put(info("  no supported network card"));
+    } else if (!c.link) {
+        put(info("  ", c.driver, ": cable unplugged"));
+    } else if (!c.configured) {
+        put(info("  ", c.driver, ": waiting for an address..."));
+    } else {
+        char ip[16], gw[16];
+        net::format_ip(c.ip, ip);
+        net::format_ip(c.gateway, gw);
+        put(info("  connected, address ", ip));
+        put(info("  gateway ", gw));
+    }
+    return n;
+}
+
+int network_state() {
+    const net::Config c = net::config();
+    if (!c.device) return 0;
+    return c.configured ? 5 : 1;
+}
+
+} // namespace
+
 // ---- Запуск робочого столу ---------------------------------------------------------
 void start_desktop(Framebuffer* screen) {
     gui::desktop.init(screen, "v" ZORIA_VERSION);
@@ -401,6 +452,8 @@ void start_desktop(Framebuffer* screen) {
     gui::desktop.add_menu_item(nullptr, nullptr);
     gui::desktop.add_menu_item("Restart", menu_reboot);
     gui::desktop.add_menu_item("Power off", menu_poweroff);
+    gui::desktop.set_network_popup(network_popup);
+    gui::desktop.set_network_state(network_state);
 
     // Системний журнал більше не малює на екран (там тепер робочий стіл).
     g_log_surface = Framebuffer(new uint32_t[912 * 640], 912, 640, 912 * 4);

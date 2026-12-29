@@ -58,6 +58,7 @@ public:
     virtual bool on_close() { return false; }          // true — вікно саме обробило закриття
 
     bool visible = true;
+    bool minimized = false;   // згорнуте кнопкою на панелі (не закрите)
 
 protected:
     void mark_dirty(Rect r);
@@ -88,9 +89,17 @@ public:
     // Меню "Zoria" у лівому куті верхньої панелі. Дії виконуються поза перериваннями
     // (з update()), тож їм можна звертатися до ACPI, дисків тощо.
     using Action = void (*)();
+    using ActionArg = void (*)(int);
     void add_menu_item(const char* label, Action action);   // label == nullptr — роздільник
     void defer(Action action);                              // виконати пізніше з update()
     void show(Window* w);                                   // показати (якщо сховане) і підняти
+
+    // Значок мережі в треї: його меню наповнює модуль apps (Wi-Fi, дротова мережа).
+    struct PopupItem { char label[48]; ActionArg fn; int arg; bool enabled; bool separator; };
+    using PopupFill = int (*)(PopupItem* items, int max);
+    void set_network_popup(PopupFill fill) { net_fill_ = fill; }
+    using TrayState = int (*)();   // 0 — немає мережі, 1 — є пристрій без з'єднання, 2..5 — сила сигналу
+    void set_network_state(TrayState f) { net_state_ = f; }
 
     void on_mouse(int dx, int dy, uint8_t buttons);
     void on_second();          // годинник і вікна, що оновлюються щосекунди
@@ -104,9 +113,29 @@ private:
     void invalidate(const Rect& r);
     void compose(const Rect& r);
     void draw_menu_button();
-    void render_menu();
-    Rect menu_rect() const;
-    int menu_item_at(int64_t x, int64_t y) const;
+
+    // Спливне меню (і "Zoria", і мережа в треї).
+    struct Popup {
+        PopupItem items[16];
+        Action actions[16];
+        int count = 0;
+        bool open = false;
+        int hover = -1;
+        int64_t x = 8, w = 264;
+        Framebuffer buf;
+    };
+    Rect popup_rect(const Popup& p) const;
+    int popup_item_at(const Popup& p, int64_t x, int64_t y) const;
+    void render_popup(Popup& p);
+    void close_popup(Popup& p);
+    bool popup_mouse(Popup& p, bool pressed);   // true — подію з'їло меню
+    void open_network_popup();
+
+    // Панель запущених програм і трей.
+    void draw_taskbar();
+    void draw_tray_network();
+    int64_t tray_left() const;          // де починається трей (значок мережі)
+    uint32_t taskbar_signature() const;
     void draw_background();
     void draw_clock();
     Window* window_at(int64_t x, int64_t y);
@@ -114,17 +143,20 @@ private:
 
     Framebuffer* screen_ = nullptr;
     Framebuffer back_;         // задній буфер
-    struct MenuItem { const char* label; Action action; };
-    static constexpr int kMaxMenu = 16;
-    static constexpr int64_t kMenuButtonW = 136, kMenuW = 264, kMenuItemH = 34, kMenuSepH = 10;
-    MenuItem menu_[kMaxMenu] = {};
-    int menu_count_ = 0;
-    bool menu_open_ = false;
-    int menu_hover_ = -1;
-    Framebuffer menu_buf_;
+    static constexpr int64_t kMenuButtonW = 136, kMenuItemH = 34, kMenuSepH = 10;
+    static constexpr int64_t kTaskStart = 196, kNetIconW = 36;
+    Popup menu_, netpop_;
+    PopupFill net_fill_ = nullptr;
+    TrayState net_state_ = nullptr;
+    int net_state_drawn_ = -1;
+    struct TaskSlot { Window* w; int64_t x, width; };
+    TaskSlot tasks_[kMaxWindows] = {};
+    int task_count_ = 0;
+    uint32_t task_sig_ = 0;
     const char* title_ = "";
+    struct Deferred { Action a; ActionArg fn; int arg; };
     static constexpr int kMaxDeferred = 8;
-    Action deferred_[kMaxDeferred] = {};
+    Deferred deferred_[kMaxDeferred] = {};
     int deferred_count_ = 0;
     Framebuffer wallpaper_;    // фон + верхня панель
     Window* windows_[kMaxWindows] = {};  // знизу вгору
