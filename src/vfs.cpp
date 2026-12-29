@@ -157,4 +157,33 @@ int64_t write(const char* path, uint64_t offset, const void* buf, uint64_t len) 
     return on_fs(path, int64_t(-1), [&](FileSystem* fs, const char* r) { return fs->write(r, offset, buf, len); });
 }
 
+FileSystem* mounted(const char* name) {
+    for (int m = 0; m < g_mount_count; ++m) if (same(g_mounts[m].name, name)) return g_mounts[m].fs;
+    return nullptr;
+}
+
+SubdirFs::SubdirFs(FileSystem* base, const char* dir) : base_(base) {
+    int i = 0;
+    for (; dir[i] && i < 31; ++i) dir_[i] = dir[i];
+    dir_[i] = 0;
+}
+
+const char* SubdirFs::full(const char* p) {
+    int n = 0;
+    for (int i = 0; dir_[i] && n < kMaxPath - 1; ++i) buf_[n++] = dir_[i];
+    if (p[0] && n < kMaxPath - 1) buf_[n++] = '/';
+    for (int i = 0; p[i] && n < kMaxPath - 1; ++i) buf_[n++] = p[i];
+    buf_[n] = 0;
+    return buf_;
+}
+
+bool SubdirFs::stat(const char* p, Entry& out) { return base_->stat(full(p), out); }
+bool SubdirFs::list(const char* p, ListFn fn, void* ctx) { return base_->list(full(p), fn, ctx); }
+int64_t SubdirFs::read(const char* p, uint64_t off, void* b, uint64_t len) { return base_->read(full(p), off, b, len); }
+bool SubdirFs::create(const char* p) { return base_->create(full(p)); }
+bool SubdirFs::mkdir(const char* p) { return base_->mkdir(full(p)); }
+int64_t SubdirFs::write(const char* p, uint64_t off, const void* b, uint64_t len) { return base_->write(full(p), off, b, len); }
+bool SubdirFs::truncate(const char* p) { return base_->truncate(full(p)); }
+bool SubdirFs::remove(const char* p) { return base_->remove(full(p)); }
+
 } // namespace vfs

@@ -217,15 +217,37 @@ bool write_gpt(ahci::Disk* d) {
 
 } // namespace
 
+// /home — тека "home" на першому розділі, куди можна писати (на SL500 це /hd0p2/home).
+// Усередині — Documents і Pictures. Створюється сама при першому старті.
+void setup_home() {
+    vfs::unmount_prefix("home");
+    for (int i = 0; i < vfs::mount_count(); ++i) {
+        const char* m = vfs::mount_name(i);
+        if (m[0] != 'h' || m[1] != 'd') continue;
+        vfs::FileSystem* fs = vfs::mounted(m);
+        if (!fs || !fs->writable()) continue;
+        vfs::Entry e;
+        if (!fs->stat("home", e)) fs->mkdir("home");
+        if (!fs->stat("home", e) || !e.is_dir) continue;
+        if (!fs->stat("home/Documents", e)) fs->mkdir("home/Documents");
+        if (!fs->stat("home/Pictures", e)) fs->mkdir("home/Pictures");
+        vfs::mount("home", new vfs::SubdirFs(fs, "home"));
+        return;
+    }
+}
+
 void init() {
     g_controller = ahci::init();
     for (int i = 0; i < ahci::disk_count(); ++i) scan_disk(i);
+    setup_home();
 }
 
 void rescan() {
+    vfs::unmount_prefix("home");
     vfs::unmount_prefix("hd");   // старі об'єкти ФС свідомо не звільняємо: операція рідкісна
     g_part_count = 0;
     for (int i = 0; i < ahci::disk_count(); ++i) scan_disk(i);
+    setup_home();
 }
 
 int disk_count() { return ahci::disk_count(); }
@@ -235,6 +257,7 @@ uint64_t disk_sectors(int index) { return ahci::disk(index)->sector_count(); }
 bool format_disk(int index, void (*progress)(unsigned percent)) {
     ahci::Disk* d = ahci::disk(index);
     if (!d) return false;
+    vfs::unmount_prefix("home");
     vfs::unmount_prefix("hd");
     if (!write_gpt(d)) { rescan(); return false; }
     const uint64_t data_start = kBootStart + kBootSectors;

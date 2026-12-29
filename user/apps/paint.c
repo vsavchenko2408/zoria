@@ -1,6 +1,6 @@
 /* paint — малювалка: перша віконна програма Zoria.
  * Миша малює, зверху — кольори, товщина пензля, CLEAR і SAVE.
- * Клавіші: 1/2/3 — товщина, c — очистити, s — зберегти в /hd0p2/paint.bmp, Esc — вихід. */
+ * Клавіші: 1/2/3 — товщина, c — очистити, s — зберегти в /home/Pictures, Esc — вихід. */
 #include "../include/zgfx.h"
 
 #define W 640
@@ -43,6 +43,15 @@ static void draw_bar(void) {
     gfx_text(&cv, 510, 17, "SAVE", RGB(30, 30, 30), 1);
     gfx_text(&cv, 560, 13, status, RGB(80, 60, 100), 1);
     gfx_show(&cv, 0, 0, W, BAR);
+}
+
+/* Куди зберігати: /home/Pictures, якщо є, інакше корінь SSD. Ім'я — з часом, щоб не перезаписувати. */
+static const char* save_path(void) {
+    static char path[96];
+    unsigned long sz; int d;
+    const char* dir = (stat_file("/home/Pictures", &sz, &d) == 0 && d) ? "/home/Pictures" : "/hd0p2";
+    snprintf(path, sizeof path, "%s/paint-%ld.bmp", dir, time());
+    return path;
 }
 
 static void set_status(const char* s) {
@@ -105,7 +114,7 @@ int main(void) {
             if (ev.key == 27) break;
             if (ev.key >= '1' && ev.key <= '3') { size_i = ev.key - '1'; draw_bar(); }
             if (ev.key == 'c') clear_canvas();
-            if (ev.key == 's') save_bmp("/hd0p2/paint.bmp");
+            if (ev.key == 's') save_bmp(save_path());
             continue;
         }
         if (ev.type == EV_MOUSE_DOWN) {
@@ -115,7 +124,7 @@ int main(void) {
                 for (int i = 0; i < 3; ++i)
                     if (in_rect(ev.x, ev.y, 320 + i * 34, 6, 30, 30)) { size_i = i; draw_bar(); }
                 if (in_rect(ev.x, ev.y, 432, 8, 60, 26)) clear_canvas();
-                if (in_rect(ev.x, ev.y, 500, 8, 52, 26)) save_bmp("/hd0p2/paint.bmp");
+                if (in_rect(ev.x, ev.y, 500, 8, 52, 26)) save_bmp(save_path());
                 continue;
             }
             drawing = 1; lx = ev.x; ly = ev.y;

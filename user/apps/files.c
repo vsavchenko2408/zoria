@@ -458,6 +458,8 @@ static void click(int x, int y) {
 }
 
 int main(int argc, char** argv) {
+    unsigned long hs; int hd;
+    if (stat_file("/home", &hs, &hd) == 0 && hd) strcpy(cwd, "/home");   /* домашня тека, якщо є диск */
     if (argc > 1 && argv[1][0] == '/' && strlen(argv[1]) < sizeof cwd) strcpy(cwd, argv[1]);
     if (gfx_open(&cv, "Files", W, H) != 0) { printf("files: cannot open a window\n"); return 1; }
     load_dir();

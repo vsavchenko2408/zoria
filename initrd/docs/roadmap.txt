@@ -18,6 +18,7 @@ done  v0.14 USB mouse, brightness keys
 done  v0.15 FPU/SSE for programs, math library, calculator
 done  v0.16 Zoria menu and Settings window
 done  v0.17 file manager, autostart settings
+done  v0.18 network stack (tested in QEMU), /home
 
 next  object shell: commands pass tables, not text
 next  sandbox: programs see only what they are given

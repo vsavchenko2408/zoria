@@ -337,6 +337,7 @@ bool install(int index, void (*log)(const char*)) {
     const bool have_old = old_k && old_i;
     log(have_old ? "Keeping the installed version as 'previous'.\n" : "No previous version on disk.\n");
 
+    vfs::unmount_prefix("home");
     vfs::unmount_prefix("hd");
     Partition part(d, kBootStart, kBootSectors);
     char* conf = new char[2048];

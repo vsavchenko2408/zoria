@@ -21,6 +21,7 @@
 #include "process.hpp"
 #include "acpi.hpp"
 #include "installer.hpp"
+#include "net.hpp"
 #include "usb.hpp"
 #include "cpufreq.hpp"
 #include "power.hpp"
@@ -119,6 +120,7 @@ void cmd_help() {   // терміналу 57 колонок — кожен ря�
            .print("  system  info mem ps kill pci disks usb time uptime\n")
            .print("  power   battery  cpu [auto|fast|slow]  brightness N\n")
            .print("  screen  clear  sysmon\n")
+           .print("  network net  ping HOST  dns NAME  http HOST [PATH]\n")
            .print("  disk    format hd0 (ERASES it)  install hd0\n")
            .print("  off     reboot  poweroff\n")
            .print("echo TEXT > FILE writes a file, >> appends.\n")
@@ -643,6 +645,90 @@ void cmd_battery() {
            .print(" ms), capacity reads ").dec(st.capacity_reads).print(" (last ").dec(st.last_capacity_ms).print(" ms)\n");
 }
 
+// ---- Мережа ---------------------------------------------------------------------------
+void print_ip(uint32_t ip) { char b[16]; net::format_ip(ip, b); console.print(b); }
+
+void cmd_net() {
+    const net::Config c = net::config();
+    if (!c.device) { console.print("Network: no supported network device found.\n"); return; }
+    console.print("Network device: ").print(c.driver).print("  MAC ");
+    for (int i = 0; i < 6; ++i) { console.hex(c.mac[i], 2); if (i < 5) console.print(':'); }
+    console.print("\n  link: ").print(c.link ? "up" : "down").print('\n');
+    if (!c.configured) { console.print("  waiting for an address from DHCP...\n"); return; }
+    console.print("  address "); print_ip(c.ip);
+    console.print("  mask "); print_ip(c.mask);
+    console.print("\n  gateway "); print_ip(c.gateway);
+    console.print("  DNS "); print_ip(c.dns);
+    console.print('\n');
+}
+
+void cmd_ping(const char* arg) {
+    if (!arg[0]) { console.print("Usage: ping HOST\n"); return; }
+    uint32_t ip;
+    if (!net::resolve(arg, ip)) { console.print("ping: cannot find ").print(arg).print('\n'); return; }
+    console.print("PING ").print(arg).print(" (");
+    print_ip(ip);
+    console.print(")\n");
+    int ok = 0;
+    for (uint16_t seq = 1; seq <= 4; ++seq) {
+        uint32_t rtt = 0;
+        if (net::ping(ip, seq, rtt, 2000)) { ++ok; console.print("  reply seq=").dec(seq).print(" time=").dec(rtt).print(" ms\n"); }
+        else console.print("  seq=").dec(seq).print(": no reply\n");
+        console.flush();
+        if (seq < 4) sched::sleep_ms(500);
+    }
+    console.print("  ").dec(uint64_t(ok)).print(" of 4 replies\n");
+}
+
+void cmd_dns(const char* arg) {
+    if (!arg[0]) { console.print("Usage: dns NAME\n"); return; }
+    uint32_t ip;
+    if (!net::resolve(arg, ip)) { console.print("dns: no answer for ").print(arg).print('\n'); return; }
+    console.print(arg).print(" = ");
+    print_ip(ip);
+    console.print('\n');
+}
+
+// http HOST [PATH] [PORT] — завантажити сторінку і показати початок відповіді.
+void cmd_http(const char* arg) {
+    char host[128], path[128] = "/";
+    uint16_t port = 80;
+    int i = 0;
+    while (arg[i] && arg[i] != ' ' && i < 127) { host[i] = arg[i]; ++i; }
+    host[i] = 0;
+    if (!host[0]) { console.print("Usage: http HOST [PATH] [PORT]\n"); return; }
+    while (arg[i] == ' ') ++i;
+    if (arg[i] == '/') { int k = 0; while (arg[i] && arg[i] != ' ' && k < 127) path[k++] = arg[i++]; path[k] = 0; }
+    while (arg[i] == ' ') ++i;
+    if (arg[i] >= '0' && arg[i] <= '9') { unsigned v = 0; while (arg[i] >= '0' && arg[i] <= '9') v = v * 10 + unsigned(arg[i++] - '0'); port = uint16_t(v); }
+
+    uint32_t ip;
+    if (!net::resolve(host, ip)) { console.print("http: cannot find ").print(host).print('\n'); return; }
+    console.print("Connecting to "); print_ip(ip); console.print(':').dec(port).print("...\n");
+    console.flush();
+    const int s = net::tcp_connect(ip, port, 5000);
+    if (s < 0) { console.print("http: connection failed\n"); return; }
+    char req[400];
+    int n = 0;
+    auto add = [&](const char* t) { while (*t && n < 399) req[n++] = *t++; };
+    add("GET "); add(path); add(" HTTP/1.0\r\nHost: "); add(host);
+    add("\r\nUser-Agent: Zoria/" ZORIA_VERSION "\r\nConnection: close\r\n\r\n");
+    net::tcp_send(s, req, uint64_t(n));
+    char buf[512];
+    uint64_t total = 0, shown = 0;
+    for (;;) {
+        const int64_t got = net::tcp_recv(s, buf, sizeof(buf), 8000);
+        if (got <= 0) break;
+        for (int64_t k = 0; k < got && shown < 1200; ++k, ++shown) {
+            const char c = buf[k];
+            if (c == '\n' || (c >= ' ' && c <= '~')) console.print(c);
+        }
+        total += uint64_t(got);
+    }
+    net::tcp_close(s);
+    console.print("\n[received ").dec(total).print(" bytes]\n");
+}
+
 void cmd_cpu(const char* arg) {
     if (equals(arg, "auto")) cpufreq::set_mode(cpufreq::Mode::Auto);
     else if (equals(arg, "fast")) cpufreq::set_mode(cpufreq::Mode::Fast);
@@ -722,6 +808,10 @@ void execute(const char* line) {
     else if (equals(line, "battery")) cmd_battery();
     else if ((args = match(line, "cpu"))) cmd_cpu(args);
     else if (equals(line, "usb"))     usb::print_status();
+    else if (equals(line, "net"))     cmd_net();
+    else if ((args = match(line, "ping"))) cmd_ping(args);
+    else if ((args = match(line, "dns")))  cmd_dns(args);
+    else if ((args = match(line, "http"))) cmd_http(args);
     else if ((args = match(line, "brightness"))) cmd_brightness(args);
     else if (run_program(line)) {}
     else {
@@ -759,7 +849,7 @@ void history_step(bool older) {
 // ---- Автодоповнення (Tab) -------------------------------------------------------
 constexpr const char* kCommands[] = {
     "help", "clear", "info", "sysmon", "mem", "ls", "cd", "cat", "pwd", "disks", "ps", "kill",
-    "time", "uptime", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb",
+    "time", "uptime", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "net", "ping", "dns", "http",
     "mkdir", "touch", "rm", "cp", "df", "format", "install",
 };
 
@@ -979,6 +1069,8 @@ State* g_shells[kMaxShells] = {};
 void open(Console* con, void* window) {
     State* st = new State{};
     st->con = con;
+    vfs::Entry home;
+    if (vfs::stat("/home", home) && home.is_dir) { const char* h = "/home"; for (int i = 0; i < 6; ++i) st->cwd[i] = h[i]; }
     st->window = window;
     {
         IrqGuard guard;

@@ -42,6 +42,30 @@ public:
 };
 
 void mount(const char* name, FileSystem* fs);
+FileSystem* mounted(const char* name);   // ФС, змонтована під цим іменем (або nullptr)
+
+// Тека однієї ФС, видима як окрема точка монтування (так зроблено /home).
+class SubdirFs : public FileSystem {
+public:
+    SubdirFs(FileSystem* base, const char* dir);
+    const char* type() const override { return base_->type(); }
+    bool stat(const char* p, Entry& out) override;
+    bool list(const char* p, ListFn fn, void* ctx) override;
+    int64_t read(const char* p, uint64_t off, void* buf, uint64_t len) override;
+    bool writable() const override { return base_->writable(); }
+    bool create(const char* p) override;
+    bool mkdir(const char* p) override;
+    int64_t write(const char* p, uint64_t off, const void* buf, uint64_t len) override;
+    bool truncate(const char* p) override;
+    bool remove(const char* p) override;
+    void sync() override { base_->sync(); }
+    bool space(uint64_t& total, uint64_t& free) override { return base_->space(total, free); }
+private:
+    const char* full(const char* p);     // "dir/" + p
+    FileSystem* base_;
+    char dir_[32];
+    char buf_[kMaxPath];
+};
 void unmount_prefix(const char* prefix);
 int mount_count();
 const char* mount_name(int i);
