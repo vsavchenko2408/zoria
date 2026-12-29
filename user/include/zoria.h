@@ -12,15 +12,15 @@
 void   exit(int code) __attribute__((noreturn));
 long   write(int fd, const void* buf, size_t len);
 long   read(int fd, void* buf, size_t len);
-int    open(const char* path, int mode);
+int    open(const char* path, int mode, ...);   /* OPEN_* або прапорці O_* з <fcntl.h> */
 int    close(int fd);
 void*  sbrk(long increment);
-long   time(void);
+long   time(long* t);                           /* секунд від 1970 року (UTC) */
 void   sleep_ms(unsigned ms);
 long   uptime_ms(void);
 int    getpid(void);
 long   listdir(const char* path, char* buf, size_t len);
-int    mkdir(const char* path);
+int    mkdir(const char* path, ...);
 int    remove(const char* path);
 int    stat_file(const char* path, unsigned long* size, int* is_dir);
 
@@ -80,6 +80,7 @@ double atof(const char* s);
 /* ---- динамічна пам'ять ---- */
 void*  malloc(size_t size);
 void   free(void* ptr);
+void*  realloc(void* ptr, size_t size);
 void*  calloc(size_t n, size_t size);
 
 /* ---- введення / виведення ---- */

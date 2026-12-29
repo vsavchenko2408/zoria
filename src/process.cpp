@@ -128,11 +128,19 @@ Process* spawn(const char* path, const char* args, const char* cwd, const char*&
 
         for (uint64_t page = s.vaddr & ~(kPage - 1); page < s.vaddr + s.memsz; page += kPage) {
             uint8_t* mem;
+            // Сторінка може належати двом сегментам (zcc кладе їх щільно): права — об'єднання прав усіх.
+            uint64_t pflags = flags;
+            for (int j = 0; j < h->phnum; ++j) {
+                const Elf64Phdr& o = ph[j];
+                if (o.type != PT_LOAD || !o.memsz || o.vaddr >= page + kPage || o.vaddr + o.memsz <= page) continue;
+                if (o.flags & PF_W) pflags |= vmm::Writable;
+                if (o.flags & PF_X) pflags &= ~vmm::NoExecute;
+            }
             const uint64_t existing = vmm::translate_in(space, page);
             if (existing) {
                 mem = pmm::phys_to_virt<uint8_t>(existing & ~(kPage - 1)); // сторінку вже спільно використовує інший сегмент
-                vmm::map_user(space, page, existing & ~(kPage - 1), flags | vmm::Writable);
-            } else if (!map_zeroed(space, page, flags, mem)) {
+                vmm::map_user(space, page, existing & ~(kPage - 1), pflags);
+            } else if (!map_zeroed(space, page, pflags, mem)) {
                 return fail("out of memory");
             }
             // Яка частина файлу потрапляє на цю сторінку.

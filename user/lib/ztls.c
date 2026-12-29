@@ -53,7 +53,7 @@ static void load_roots(void) {
     close(fd);
     if (got != size || zx509_roots_set(buf, (long)size) < 0) free(buf);
 }
-static long current_time(void) { return time(); }
+static long current_time(void) { return time(0); }
 #endif
 
 /* ---- транспорт ---- */
@@ -442,7 +442,7 @@ static void z_random(void* c, unsigned char* out, int n) {
             sha256_update(&h, &d, sizeof d);
             sha256_update(&h, &b, sizeof b);
         }
-        long tm = time();
+        long tm = time(0);
         ++counter;
         sha256_update(&h, &tm, sizeof tm);
         sha256_update(&h, &counter, sizeof counter);

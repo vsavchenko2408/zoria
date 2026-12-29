@@ -50,7 +50,7 @@ static const char* save_path(void) {
     static char path[96];
     unsigned long sz; int d;
     const char* dir = (stat_file("/home/Pictures", &sz, &d) == 0 && d) ? "/home/Pictures" : "/hd0p2";
-    snprintf(path, sizeof path, "%s/paint-%ld.bmp", dir, time());
+    snprintf(path, sizeof path, "%s/paint-%ld.bmp", dir, time(0));
     return path;
 }
 

@@ -52,11 +52,12 @@ $(LIMINE)/limine:
 	$(MAKE) -C $(LIMINE)
 
 # Initrd: усе з теки initrd/ пакується в tar-архів, який Limine завантажить у пам'ять.
-build/initrd.tar: $(shell find initrd -type f 2>/dev/null) $(USER_APPS)
+build/initrd.tar: $(shell find initrd -type f 2>/dev/null) $(USER_APPS) build/bin/zcc build/zcc-rt.stamp
 	rm -rf build/initrd_root
 	mkdir -p build/initrd_root/bin
 	cp -r initrd/. build/initrd_root/
-	cp $(USER_APPS) build/initrd_root/bin/
+	cp $(USER_APPS) build/bin/zcc build/initrd_root/bin/
+	cp -r build/zcc-rt/. build/initrd_root/
 	mkdir -p build/initrd_root/boot
 	cp $(LIMINE)/limine-bios.sys build/initrd_root/boot/
 	tar --format=ustar --owner=0 --group=0 -cf $@ -C build/initrd_root .

@@ -41,6 +41,8 @@
 #define SYS_TCP_SEND    24   /* (int s, const void* buf, long len) -> скільки відправлено */
 #define SYS_TCP_RECV    25   /* (int s, void* buf, long len, int timeout_ms) -> байтів; 0 — сервер закрив; -5 — нічого за час */
 #define SYS_TCP_CLOSE   26   /* (int s)                                                 */
+#define SYS_SEEK        27   /* (int fd, long offset, int whence) -> нове місце у файлі */
+#define SYS_GETCWD      28   /* (char* buf, size_t len) -> довжина; поточна тека програми */
 
 struct zwifi_net {
     char ssid[33];

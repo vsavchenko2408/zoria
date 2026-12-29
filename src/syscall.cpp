@@ -312,6 +312,28 @@ void dispatch(InterruptFrame* f) {
             for (int i = 0; i < 64; ++i) pass[i] = 0;        // пароль у пам'яті ядра не лишаємо
             break;
         }
+        case SYS_SEEK: {                                  // whence: 0 — від початку, 1 — від поточного, 2 — від кінця
+            if (a < 3 || a >= uint64_t(proc::kMaxFds) || !p->files[a].used) { r = E_BADFD; break; }
+            proc::OpenFile& of = p->files[a];
+            int64_t base = 0;
+            if (c == 1) base = int64_t(of.offset);
+            else if (c == 2) { vfs::Entry e; if (!vfs::stat(of.path, e)) { r = E_FAIL; break; } base = int64_t(e.size); }
+            else if (c != 0) { r = E_FAIL; break; }
+            const int64_t pos = base + int64_t(b);
+            if (pos < 0) { r = E_FAIL; break; }
+            of.offset = uint64_t(pos);
+            r = pos;
+            break;
+        }
+        case SYS_GETCWD: {
+            uint64_t n = 0;
+            while (n < uint64_t(vfs::kMaxPath) && p->cwd[n]) ++n;
+            if (!user_range(a, n + 1) || b < n + 1) { r = E_BADPTR; break; }
+            char* out = reinterpret_cast<char*>(a);
+            for (uint64_t i = 0; i <= n; ++i) out[i] = p->cwd[i];
+            r = int64_t(n);
+            break;
+        }
         default: break;
     }
     asm volatile("cli");

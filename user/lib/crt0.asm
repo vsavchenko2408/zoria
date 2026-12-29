@@ -1,6 +1,6 @@
 ; Точка входу кожної програми. Ядро кладе argc у rdi, argv у rsi.
 bits 64
-section .text.start
+section .text.start progbits alloc exec nowrite align=16
 global _start
 extern main
 extern exit

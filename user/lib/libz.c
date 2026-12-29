@@ -31,18 +31,32 @@ int  wifi_network(int index, struct zwifi_net* out) { return (int)syscall3(SYS_W
 int  wifi_connect(int index, const char* password) { return (int)syscall3(SYS_WIFI_CONNECT, index, (long)password, 0); }
 int  spawn(const char* path, const char* args) { return (int)syscall3(SYS_SPAWN, (long)path, (long)args, 0); }
 
-void exit(int code) { syscall3(SYS_EXIT, code, 0, 0); for (;;) {} }
+void zoria_before_exit(void);                       /* libc.c: atexit і буфери файлів */
+void exit(int code) { zoria_before_exit(); syscall3(SYS_EXIT, code, 0, 0); for (;;) {} }
 long write(int fd, const void* buf, size_t len) { return syscall3(SYS_WRITE, fd, (long)buf, (long)len); }
 long read(int fd, void* buf, size_t len) { return syscall3(SYS_READ, fd, (long)buf, (long)len); }
-int open(const char* path, int mode) { return (int)syscall3(SYS_OPEN, (long)path, mode, 0); }
+/* Старі режими Zoria (OPEN_READ / OPEN_WRITE / OPEN_APPEND) або прапорці O_* з <fcntl.h> (з бітом 0x100000). */
+int open(const char* path, int mode, ...) {
+    if (!(mode & 0x100000)) return (int)syscall3(SYS_OPEN, (long)path, mode, 0);
+    const int acc = mode & 3;
+    if (acc == 0) return (int)syscall3(SYS_OPEN, (long)path, OPEN_READ, 0);
+    if (mode & 0x400) return (int)syscall3(SYS_OPEN, (long)path, OPEN_APPEND, 0);   /* O_APPEND */
+    if (mode & 0x200) return (int)syscall3(SYS_OPEN, (long)path, OPEN_WRITE, 0);    /* O_TRUNC  */
+    if (!(mode & 0x40) && stat_file(path, 0, 0) != 0) return -2;                     /* без O_CREAT — має існувати */
+    int fd = (int)syscall3(SYS_OPEN, (long)path, OPEN_APPEND, 0);                   /* писати, не обрізаючи */
+    if (fd >= 0) syscall3(SYS_SEEK, fd, 0, 0);
+    return fd;
+}
+long lseek(int fd, long off, int whence) { return syscall3(SYS_SEEK, fd, off, whence); }
+long zoria_getcwd(char* buf, size_t len) { return syscall3(SYS_GETCWD, (long)buf, (long)len, 0); }
 int close(int fd) { return (int)syscall3(SYS_CLOSE, fd, 0, 0); }
 void* sbrk(long inc) { long r = syscall3(SYS_SBRK, inc, 0, 0); return r < 0 ? (void*)-1 : (void*)r; }
-long time(void) { return syscall3(SYS_TIME, 0, 0, 0); }
+long time(long* t) { long v = syscall3(SYS_TIME, 0, 0, 0); if (t) *t = v; return v; }
 void sleep_ms(unsigned ms) { syscall3(SYS_SLEEP, ms, 0, 0); }
 long uptime_ms(void) { return syscall3(SYS_UPTIME, 0, 0, 0); }
 int getpid(void) { return (int)syscall3(SYS_GETPID, 0, 0, 0); }
 long listdir(const char* path, char* buf, size_t len) { return syscall3(SYS_LISTDIR, (long)path, (long)buf, (long)len); }
-int mkdir(const char* path) { return (int)syscall3(SYS_MKDIR, (long)path, 0, 0); }
+int mkdir(const char* path, ...) { return (int)syscall3(SYS_MKDIR, (long)path, 0, 0); }
 int remove(const char* path) { return (int)syscall3(SYS_REMOVE, (long)path, 0, 0); }
 int stat_file(const char* path, unsigned long* size, int* is_dir) {
     unsigned long out[2];
@@ -76,30 +90,6 @@ char* strchr(const char* s, int c) {
     }
 }
 
-double strtod(const char* s, char** end) {
-    while (*s == ' ' || *s == '\t') ++s;
-    int neg = 0;
-    if (*s == '-' || *s == '+') neg = *s++ == '-';
-    double v = 0;
-    int any = 0;
-    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s++ - '0'); any = 1; }
-    if (*s == '.') {
-        ++s;
-        double scale = 0.1;
-        while (*s >= '0' && *s <= '9') { v += (*s++ - '0') * scale; scale /= 10; any = 1; }
-    }
-    if (any && (*s == 'e' || *s == 'E')) {
-        const char* save = s++;
-        int eneg = 0, e = 0, digits = 0;
-        if (*s == '-' || *s == '+') eneg = *s++ == '-';
-        while (*s >= '0' && *s <= '9') { e = e * 10 + (*s++ - '0'); ++digits; }
-        if (!digits) s = save;
-        else while (e--) v = eneg ? v / 10 : v * 10;
-    }
-    if (end) *end = (char*)s;
-    return neg ? -v : v;
-}
-
 double atof(const char* s) { return strtod(s, 0); }
 
 int atoi(const char* s) {
@@ -110,43 +100,91 @@ int atoi(const char* s) {
     return sign * v;
 }
 
-/* ================= malloc: список блоків поверх sbrk ================= */
-typedef struct Block { size_t size; int free; struct Block* next; } Block;
-static Block* heap_head = 0;
+/* ================= malloc =================
+ * Малі блоки (до 32 КБ) — окремі списки вільних за розміром, тож malloc і free не перебирають купу.
+ * Великі — список вільних, перший, що підходить. Пам'ять у ядра беремо шматками через sbrk. */
+typedef struct Hdr { size_t size; size_t cls; } Hdr;           /* 16 байт: вирівнювання даних не псується */
+typedef struct FreeB { struct FreeB* next; } FreeB;
+#define NCLS 24
+#define BIG ((size_t)-1)
+static FreeB* free_cls[NCLS];
+typedef struct BigB { size_t size; struct BigB* next; } BigB;
+static BigB* free_big;
+static char* arena; static size_t arena_left;
+
+static int size_class(size_t n, size_t* real) {
+    if (n <= 256) { int c = (int)((n + 15) / 16); if (!c) c = 1; *real = (size_t)c * 16; return c; }
+    size_t r = 512; int c = 17;
+    while (r < n) { r <<= 1; ++c; }
+    *real = r;
+    return c;
+}
+
+static void* carve(size_t n) {                     /* n кратне 16 */
+    if (arena_left < n) {
+        size_t want = n > 256 * 1024 ? n : 256 * 1024;
+        char* p = sbrk((long)want);
+        if (p == (void*)-1) return 0;
+        if (arena + arena_left != p) { arena = p; arena_left = 0; }   /* залишок старого шматка пропадає — дрібниця */
+        arena_left += want;
+        if (arena_left == want) arena = p;
+    }
+    void* r = arena; arena += n; arena_left -= n;
+    return r;
+}
 
 void* malloc(size_t size) {
-    size = (size + 15) & ~(size_t)15;
-    for (Block* b = heap_head; b; b = b->next) {
-        if (b->free && b->size >= size) {
-            if (b->size >= size + sizeof(Block) + 32) {       /* відрізати залишок */
-                Block* rest = (Block*)((char*)(b + 1) + size);
-                rest->size = b->size - size - sizeof(Block);
-                rest->free = 1;
-                rest->next = b->next;
-                b->next = rest;
-                b->size = size;
-            }
-            b->free = 0;
-            return b + 1;
-        }
+    if (size <= 32768) {
+        size_t real;
+        int c = size_class(size, &real);
+        Hdr* h;
+        if (free_cls[c]) { h = (Hdr*)free_cls[c] - 1; free_cls[c] = free_cls[c]->next; }
+        else { h = carve(sizeof(Hdr) + real); if (!h) return 0; h->size = real; h->cls = (size_t)c; }
+        return h + 1;
     }
-    Block* b = sbrk((long)(sizeof(Block) + size));
-    if (b == (void*)-1) return 0;
-    b->size = size; b->free = 0; b->next = 0;
-    if (!heap_head) heap_head = b;
-    else { Block* t = heap_head; while (t->next) t = t->next; t->next = b; }
-    return b + 1;
+    size_t real = (size + 4095) & ~(size_t)4095;
+    for (BigB** pp = &free_big; *pp; pp = &(*pp)->next) {
+        BigB* b = *pp;
+        if (b->size < real) continue;
+        *pp = b->next;
+        Hdr* h = (Hdr*)b;
+        if (b->size >= real + 65536) {             /* відрізати й повернути решту */
+            BigB* rest = (BigB*)((char*)(h + 1) + real);
+            rest->size = b->size - real - sizeof(Hdr);
+            rest->next = free_big; free_big = rest;
+            h->size = real;
+        } else h->size = b->size;
+        h->cls = BIG;
+        return h + 1;
+    }
+    Hdr* h = carve(sizeof(Hdr) + real);
+    if (!h) return 0;
+    h->size = real; h->cls = BIG;
+    return h + 1;
 }
 
 void free(void* p) {
     if (!p) return;
-    Block* b = (Block*)p - 1;
-    b->free = 1;
-    for (Block* t = heap_head; t; t = t->next)                /* злити сусідні вільні */
-        while (t->free && t->next && t->next->free && (char*)(t + 1) + t->size == (char*)t->next) {
-            t->size += sizeof(Block) + t->next->size;
-            t->next = t->next->next;
-        }
+    Hdr* h = (Hdr*)p - 1;
+    if (h->cls == BIG) {
+        BigB* b = (BigB*)h;                            /* size лишається на тому ж місці */
+        b->next = free_big; free_big = b;
+        return;
+    }
+    if (h->cls == 0 || h->cls >= NCLS) return;         /* зіпсований або чужий вказівник */
+    FreeB* f = p; f->next = free_cls[h->cls]; free_cls[h->cls] = f;
+}
+
+void* realloc(void* p, size_t size) {
+    if (!p) return malloc(size);
+    if (!size) { free(p); return 0; }
+    Hdr* h = (Hdr*)p - 1;
+    if (size <= h->size) return p;
+    void* n = malloc(size);
+    if (!n) return 0;
+    memcpy(n, p, h->size);
+    free(p);
+    return n;
 }
 
 void* calloc(size_t n, size_t size) { void* p = malloc(n * size); if (p) memset(p, 0, n * size); return p; }
@@ -154,65 +192,100 @@ void* calloc(size_t n, size_t size) { void* p = malloc(n * size); if (p) memset(
 /* ================= printf ================= */
 typedef struct { char* buf; size_t size, len; } Out;
 static void out_ch(Out* o, char c) { if (o->len + 1 < o->size) o->buf[o->len] = c; o->len++; }
-static void out_num(Out* o, unsigned long v, int base, int width, char pad, int neg) {
-    char tmp[24]; int n = 0;
-    do { tmp[n++] = "0123456789abcdef"[v % base]; v /= base; } while (v);
-    if (neg) tmp[n++] = '-';
-    while (n < width) tmp[n++] = pad;
-    while (n) out_ch(o, tmp[--n]);
+static void out_rep(Out* o, char c, int n) { while (n-- > 0) out_ch(o, c); }
+
+/* Вивести готовий текст тіла з префіксом (знак, 0x) за правилами ширини й прапорців. */
+static void out_field(Out* o, const char* pre, const char* body, int blen, int zeros, int width, int left, int zero_pad) {
+    int plen = (int)strlen(pre);
+    int total = plen + zeros + blen;
+    if (!left && !zero_pad) out_rep(o, ' ', width - total);
+    for (int i = 0; i < plen; ++i) out_ch(o, pre[i]);
+    if (!left && zero_pad) out_rep(o, '0', width - total);
+    out_rep(o, '0', zeros);
+    for (int i = 0; i < blen; ++i) out_ch(o, body[i]);
+    if (left) out_rep(o, ' ', width - total);
 }
 
-/* Дробове число з prec знаками після коми (без експоненти: для дуже великих — "inf"). */
-static void out_double(Out* o, double v, int width, int prec, char pad, int left) {
-    char tmp[64]; int n = 0;
-    if (v != v) { tmp[n++] = 'n'; tmp[n++] = 'a'; tmp[n++] = 'n'; }
-    else {
-        int neg = v < 0 || (v == 0 && 1 / v < 0);
-        if (neg) v = -v;
-        if (v > 1e18) { if (neg) tmp[n++] = '-'; tmp[n++] = 'i'; tmp[n++] = 'n'; tmp[n++] = 'f'; }
-        else {
-            double r = 0.5;
-            for (int i = 0; i < prec; ++i) r /= 10;
-            v += r;                                         /* округлення */
-            unsigned long ip = (unsigned long)v;
-            double frac = v - (double)ip;
-            char digits[24]; int d = 0;
-            do { digits[d++] = (char)('0' + ip % 10); ip /= 10; } while (ip);
-            if (neg) tmp[n++] = '-';
-            while (d) tmp[n++] = digits[--d];
-            if (prec > 0) {
-                tmp[n++] = '.';
-                for (int i = 0; i < prec && n < 62; ++i) {
-                    frac *= 10;
-                    int dig = (int)frac;
-                    tmp[n++] = (char)('0' + dig);
-                    frac -= dig;
-                }
-            }
+/* Цифри числа v (основа 8/10/16) у кінець tmp; повертає кількість. */
+static int fmt_digits(char* tmp, unsigned long long v, int base, int upper) {
+    const char* dig = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    char r[24]; int n = 0;
+    do { r[n++] = dig[v % (unsigned)base]; v /= (unsigned)base; } while (v);
+    for (int i = 0; i < n; ++i) tmp[i] = r[n - 1 - i];
+    return n;
+}
+
+/* Десяткові цифри дробового числа: m (0..9.99) і порядок e так, що v = m * 10^e. */
+static int split10(double v, int* e) {
+    *e = 0;
+    if (v == 0) return 0;
+    while (v >= 10) { v /= 10; ++*e; }
+    while (v < 1) { v *= 10; --*e; }
+    return 0;
+}
+
+/* %f у tmp: prec знаків після коми. */
+static int fmt_fixed(char* tmp, int cap, double v, int prec, int alt) {
+    int n = 0;
+    if (v >= 1e19) {                                     /* велике: цифри через порядок */
+        int e; split10(v, &e);
+        double m = v; for (int i = 0; i < e; ++i) m /= 10;
+        for (int i = 0; i <= e && n < cap - 2; ++i) {
+            int d = (int)m; if (d > 9) d = 9;
+            tmp[n++] = (char)('0' + (i < 17 ? d : 0));
+            m = (m - d) * 10;
         }
+    } else {
+        double r = 0.5;
+        for (int i = 0; i < prec; ++i) r /= 10;
+        v += r;
+        unsigned long long ip = (unsigned long long)v;
+        double frac = v - (double)ip;
+        n = fmt_digits(tmp, ip, 10, 0);
+        if (prec > 0 || alt) tmp[n++] = '.';
+        for (int i = 0; i < prec && n < cap - 1; ++i) {
+            frac *= 10;
+            int d = (int)frac; if (d > 9) d = 9;
+            tmp[n++] = (char)('0' + d);
+            frac -= d;
+        }
+        return n;
     }
-    if (!left) for (int i = n; i < width; ++i) out_ch(o, (pad == '0' && n && tmp[0] != '-') ? '0' : ' ');
-    for (int i = 0; i < n; ++i) out_ch(o, tmp[i]);
-    if (left) for (int i = n; i < width; ++i) out_ch(o, ' ');
+    if (prec > 0 || alt) tmp[n++] = '.';
+    for (int i = 0; i < prec && n < cap - 1; ++i) tmp[n++] = '0';
+    return n;
 }
 
-/* %g: найкоротший запис без зайвих нулів у кінці. */
-static void out_general(Out* o, double v, int width, int left) {
-    char tmp[64];
-    Out t = {tmp, sizeof tmp, 0};
-    out_double(&t, v, 0, 10, ' ', 0);
-    tmp[t.len < sizeof tmp ? t.len : sizeof tmp - 1] = 0;
-    int len = (int)strlen(tmp);
-    int has_dot = 0;
-    for (int i = 0; i < len; ++i) if (tmp[i] == '.') has_dot = 1;
-    if (has_dot) {
-        while (len > 0 && tmp[len - 1] == '0') tmp[--len] = 0;
-        if (len > 0 && tmp[len - 1] == '.') tmp[--len] = 0;
-    }
-    if (len == 2 && tmp[0] == '-' && tmp[1] == '0') { tmp[0] = '0'; tmp[1] = 0; len = 1; }
-    if (!left) for (int i = len; i < width; ++i) out_ch(o, ' ');
-    for (int i = 0; i < len; ++i) out_ch(o, tmp[i]);
-    if (left) for (int i = len; i < width; ++i) out_ch(o, ' ');
+/* %e у tmp. */
+static int fmt_exp(char* tmp, int cap, double v, int prec, int upper, int alt) {
+    int e; split10(v, &e);
+    double m = v;
+    if (v != 0) { if (e > 0) for (int i = 0; i < e; ++i) m /= 10; else for (int i = 0; i < -e; ++i) m *= 10; }
+    double r = 0.5; for (int i = 0; i < prec; ++i) r /= 10;
+    m += r;
+    if (m >= 10) { m /= 10; ++e; }
+    int n = 0;
+    int d = (int)m; tmp[n++] = (char)('0' + d); m -= d;
+    if (prec > 0 || alt) tmp[n++] = '.';
+    for (int i = 0; i < prec && n < cap - 6; ++i) { m *= 10; d = (int)m; if (d > 9) d = 9; tmp[n++] = (char)('0' + d); m -= d; }
+    tmp[n++] = upper ? 'E' : 'e';
+    tmp[n++] = e < 0 ? '-' : '+';
+    if (e < 0) e = -e;
+    if (e < 10) tmp[n++] = '0';
+    n += fmt_digits(tmp + n, (unsigned)e, 10, 0);
+    return n;
+}
+
+static int strip_zeros(char* tmp, int n) {           /* для %g: прибрати нулі після коми */
+    int dot = -1, epos = n;
+    for (int i = 0; i < n; ++i) { if (tmp[i] == '.') dot = i; if (tmp[i] == 'e' || tmp[i] == 'E') { epos = i; break; } }
+    if (dot < 0) return n;
+    int end = epos;
+    while (end > dot + 1 && tmp[end - 1] == '0') --end;
+    if (end == dot + 1) end = dot;
+    int k = end;
+    for (int i = epos; i < n; ++i) tmp[k++] = tmp[i];
+    return k;
 }
 
 int vsnprintf(char* buf, size_t size, const char* f, va_list ap) {
@@ -220,37 +293,92 @@ int vsnprintf(char* buf, size_t size, const char* f, va_list ap) {
     for (; *f; ++f) {
         if (*f != '%') { out_ch(&o, *f); continue; }
         ++f;
-        char pad = ' '; int width = 0, is_long = 0, left = 0;
-        if (*f == '-') { left = 1; ++f; }
-        if (*f == '0') { pad = '0'; ++f; }
-        while (*f >= '0' && *f <= '9') width = width * 10 + (*f++ - '0');
-        int prec = 6;
-        if (*f == '.') { ++f; prec = 0; while (*f >= '0' && *f <= '9') prec = prec * 10 + (*f++ - '0'); }
-        if (prec > 15) prec = 15;
-        while (*f == 'l') { is_long = 1; ++f; }
-        switch (*f) {
+        int left = 0, plus = 0, space = 0, alt = 0, zero = 0;
+        for (;; ++f) {
+            if (*f == '-') left = 1; else if (*f == '+') plus = 1; else if (*f == ' ') space = 1;
+            else if (*f == '#') alt = 1; else if (*f == '0') zero = 1; else break;
+        }
+        int width = 0, prec = -1;
+        if (*f == '*') { width = va_arg(ap, int); if (width < 0) { left = 1; width = -width; } ++f; }
+        else while (*f >= '0' && *f <= '9') width = width * 10 + (*f++ - '0');
+        if (*f == '.') {
+            ++f; prec = 0;
+            if (*f == '*') { prec = va_arg(ap, int); if (prec < 0) prec = -1; ++f; }
+            else while (*f >= '0' && *f <= '9') prec = prec * 10 + (*f++ - '0');
+        }
+        int len = 0;                                     /* 1 h, 2 hh, 3 l, 4 ll/j/z/t, 5 L */
+        for (;; ++f) {
+            if (*f == 'h') len = len == 1 ? 2 : 1;
+            else if (*f == 'l') len = len == 3 ? 4 : 3;
+            else if (*f == 'j' || *f == 'z' || *f == 't' || *f == 'q') len = 4;
+            else if (*f == 'L') len = 5;
+            else break;
+        }
+        char tmp[352]; int n = 0;
+        const char* pre = "";
+        char c = *f;
+        if (!c) break;
+        switch (c) {
             case 'd': case 'i': {
-                long v = is_long ? va_arg(ap, long) : va_arg(ap, int);
-                out_num(&o, v < 0 ? (unsigned long)-v : (unsigned long)v, 10, width, pad, v < 0);
+                long long v = len >= 3 && len <= 4 ? va_arg(ap, long long) : va_arg(ap, int);
+                if (len == 1) v = (short)v; else if (len == 2) v = (signed char)v;
+                unsigned long long u = v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v;
+                pre = v < 0 ? "-" : plus ? "+" : space ? " " : "";
+                n = (prec == 0 && u == 0) ? 0 : fmt_digits(tmp, u, 10, 0);
+                out_field(&o, pre, tmp, n, prec > n ? prec - n : 0, width, left, zero && prec < 0);
                 break;
             }
-            case 'u': out_num(&o, is_long ? va_arg(ap, unsigned long) : va_arg(ap, unsigned), 10, width, pad, 0); break;
-            case 'x': out_num(&o, is_long ? va_arg(ap, unsigned long) : va_arg(ap, unsigned), 16, width, pad, 0); break;
-            case 'p': out_ch(&o, '0'); out_ch(&o, 'x'); out_num(&o, (unsigned long)va_arg(ap, void*), 16, 0, ' ', 0); break;
-            case 'c': out_ch(&o, (char)va_arg(ap, int)); break;
+            case 'u': case 'x': case 'X': case 'o': {
+                unsigned long long u = len >= 3 && len <= 4 ? va_arg(ap, unsigned long long) : va_arg(ap, unsigned);
+                if (len == 1) u = (unsigned short)u; else if (len == 2) u = (unsigned char)u;
+                const int base = c == 'o' ? 8 : c == 'u' ? 10 : 16;
+                n = (prec == 0 && u == 0) ? 0 : fmt_digits(tmp, u, base, c == 'X');
+                if (alt && u && base == 16) pre = c == 'X' ? "0X" : "0x";
+                if (alt && base == 8 && (n == 0 || tmp[0] != '0')) pre = "0";
+                out_field(&o, pre, tmp, n, prec > n ? prec - n : 0, width, left, zero && prec < 0);
+                break;
+            }
+            case 'p': {
+                n = fmt_digits(tmp, (unsigned long long)(unsigned long)va_arg(ap, void*), 16, 0);
+                out_field(&o, "0x", tmp, n, 0, width, left, 0);
+                break;
+            }
+            case 'c': tmp[0] = (char)va_arg(ap, int); out_field(&o, "", tmp, 1, 0, width, left, 0); break;
             case 's': {
                 const char* s = va_arg(ap, const char*);
                 if (!s) s = "(null)";
-                int len = (int)strlen(s);
-                if (!left) for (int i = len; i < width; ++i) out_ch(&o, ' ');
-                while (*s) out_ch(&o, *s++);
-                if (left) for (int i = len; i < width; ++i) out_ch(&o, ' ');
+                int l = 0; while (s[l] && (prec < 0 || l < prec)) ++l;
+                out_field(&o, "", s, l, 0, width, left, 0);
                 break;
             }
-            case 'f': out_double(&o, va_arg(ap, double), width, prec, pad, left); break;
-            case 'g': out_general(&o, va_arg(ap, double), width, left); break;
+            case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
+                double v = len == 5 ? (double)va_arg(ap, long double) : va_arg(ap, double);
+                if (prec < 0) prec = 6;
+                if (prec > 300) prec = 300;
+                int neg = v < 0 || (v == 0 && 1 / v < 0);
+                if (neg) v = -v;
+                pre = neg ? "-" : plus ? "+" : space ? " " : "";
+                if (v != v) { memcpy(tmp, c < 'a' ? "NAN" : "nan", 3); out_field(&o, pre, tmp, 3, 0, width, left, 0); break; }
+                if (v > 1.7976931348623157e308) { memcpy(tmp, c < 'a' ? "INF" : "inf", 3); out_field(&o, pre, tmp, 3, 0, width, left, 0); break; }
+                if (c == 'f' || c == 'F') n = fmt_fixed(tmp, sizeof tmp, v, prec, alt);
+                else if (c == 'e' || c == 'E' || c == 'a' || c == 'A') n = fmt_exp(tmp, sizeof tmp, v, prec, c == 'E' || c == 'A', alt);
+                else {
+                    int p = prec ? prec : 1;
+                    int e; split10(v, &e);
+                    /* після округлення порядок міг зрости (9.99 -> 10.0) */
+                    double r = 0.5; for (int i = 0; i < p - 1; ++i) r /= 10;
+                    double m = v; if (e > 0) for (int i = 0; i < e; ++i) m /= 10; else for (int i = 0; i < -e; ++i) m *= 10;
+                    if (v != 0 && m + r >= 10) ++e;
+                    if (e < -4 || e >= p) n = fmt_exp(tmp, sizeof tmp, v, p - 1, c == 'G', alt);
+                    else n = fmt_fixed(tmp, sizeof tmp, v, p - 1 - e, alt);
+                    if (!alt) n = strip_zeros(tmp, n);
+                }
+                out_field(&o, pre, tmp, n, 0, width, left, zero);
+                break;
+            }
+            case 'n': { int* pn = va_arg(ap, int*); if (pn) *pn = (int)o.len; break; }
             case '%': out_ch(&o, '%'); break;
-            default: out_ch(&o, '%'); out_ch(&o, *f); break;
+            default: out_ch(&o, '%'); out_ch(&o, c); break;
         }
     }
     if (size) buf[o.len < size ? o.len : size - 1] = '\0';
@@ -266,8 +394,15 @@ int snprintf(char* buf, size_t size, const char* fmt, ...) {
 
 static int vfdprintf(int fd, const char* fmt, va_list ap) {
     char buf[1024];
+    va_list ap2; va_copy(ap2, ap);
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
-    write(fd, buf, n < (int)sizeof(buf) ? (size_t)n : sizeof(buf) - 1);
+    if (n < (int)sizeof(buf)) write(fd, buf, (size_t)n);
+    else {                                               /* довгий текст — у купу */
+        char* big = malloc((size_t)n + 1);
+        if (big) { vsnprintf(big, (size_t)n + 1, fmt, ap2); write(fd, big, (size_t)n); free(big); }
+        else write(fd, buf, sizeof(buf) - 1);
+    }
+    va_end(ap2);
     return n;
 }
 
