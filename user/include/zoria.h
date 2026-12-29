@@ -45,6 +45,10 @@ int  run(const char* path, const char* args, const char* out);
 /* Чекати завершення до timeout_ms: код виходу (-1 — програма впала) або RUN_STILL. */
 int  run_wait(int job, int timeout_ms);
 
+/* ---- звук: 48 кГц, 16 біт, стерео (пари семплів: лівий, правий) ---- */
+long audio_write(const void* pcm, long len);   /* чекає, поки є місце; E_BUSY — грає інша програма */
+int  audio_volume(int volume);                 /* 0..100, -1 — лише дізнатись */
+
 /* ---- математика (zmath.c): x87 і SSE2 процесора ---- */
 #define M_PI 3.14159265358979323846
 #define M_E  2.71828182845904523536

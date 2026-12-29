@@ -1,5 +1,6 @@
 #include "net.hpp"
 #include "lock.hpp"
+#include "hda.hpp"
 #include "wifi.hpp"
 #include "syscall.hpp"
 #include "process.hpp"
@@ -382,6 +383,15 @@ void dispatch(InterruptFrame* f) {
             break;
         }
         case SYS_RUN:      r = sys_run(p, a, b, c); break;
+        case SYS_AUDIO_WRITE:
+            if (!user_range(a, b)) { r = E_BADPTR; break; }
+            r = hda::write(reinterpret_cast<const void*>(a), b, p->thread->id);
+            if (r == -1) r = E_FAIL;
+            break;
+        case SYS_AUDIO_VOLUME:
+            if (int64_t(a) >= 0) hda::set_volume(int(a));
+            r = hda::volume();
+            break;
         case SYS_RUN_WAIT: r = sys_run_wait(p, a, b); break;
         case SYS_GETCWD: {
             uint64_t n = 0;

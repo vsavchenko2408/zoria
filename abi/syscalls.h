@@ -47,6 +47,10 @@
                                 запустити програму, її вивід (stdout і stderr) писати у файл out */
 #define SYS_RUN_WAIT    30   /* (int job, int timeout_ms) -> код виходу або RUN_STILL (ще працює) */
 #define RUN_STILL     -100
+#define SYS_AUDIO_WRITE 31   /* (const void* pcm, long len) -> байтів: 48 кГц, 16 біт, стерео (L, R, L, R...);
+                                чекає, поки звільниться місце; E_BUSY — грає інша програма; E_FAIL — звуку немає */
+#define SYS_AUDIO_VOLUME 32  /* (int volume 0..100 або -1) -> поточна гучність */
+#define E_BUSY -7
 
 struct zwifi_net {
     char ssid[33];

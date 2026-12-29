@@ -32,6 +32,8 @@ int  wifi_connect(int index, const char* password) { return (int)syscall3(SYS_WI
 int  spawn(const char* path, const char* args) { return (int)syscall3(SYS_SPAWN, (long)path, (long)args, 0); }
 int  run(const char* path, const char* args, const char* out) { return (int)syscall3(SYS_RUN, (long)path, (long)args, (long)out); }
 int  run_wait(int job, int timeout_ms) { return (int)syscall3(SYS_RUN_WAIT, job, timeout_ms, 0); }
+long audio_write(const void* pcm, long len) { return syscall3(SYS_AUDIO_WRITE, (long)pcm, len, 0); }
+int  audio_volume(int volume) { return (int)syscall3(SYS_AUDIO_VOLUME, volume, 0, 0); }
 
 void zoria_before_exit(void);                       /* libc.c: atexit і буфери файлів */
 void exit(int code) { zoria_before_exit(); syscall3(SYS_EXIT, code, 0, 0); for (;;) {} }

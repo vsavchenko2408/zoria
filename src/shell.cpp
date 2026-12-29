@@ -23,6 +23,7 @@
 #include "acpi.hpp"
 #include "installer.hpp"
 #include "net.hpp"
+#include "hda.hpp"
 #include "usb.hpp"
 #include "cpufreq.hpp"
 #include "power.hpp"
@@ -122,6 +123,7 @@ void cmd_help() {   // терміналу 57 колонок — кожен ря�
            .print("  system  info fetch mem ps perms kill pci disks usb uptime\n")
            .print("  power   battery  cpu [auto|fast|slow]  brightness N\n")
            .print("  screen  clear  sysmon\n")
+           .print("  sound   sound  volume N  beep [HZ [MS]]  play FILE.wav\n")
            .print("  network net  wifi [scan]  ping HOST  dns NAME\n")
            .print("          http HOST [PATH]\n")
            .print("  disk    format hd0 (ERASES it)  install hd0\n")
@@ -130,7 +132,7 @@ void cmd_help() {   // терміналу 57 колонок — кожен ря�
            .print("  | first 5 | last 5 | select name,size | count | save f.csv\n")
            .print("  off     reboot  poweroff\n")
            .print("echo TEXT > FILE writes a file, >> appends.\n")
-           .print("Programs: files, web, get URL, paint, calc, notes, sysinfo. Ctrl+C stops.\n")
+           .print("Programs: files, web, get URL, edit, zcc, play, paint, calc, notes, sysinfo.\n")
            .print("Up/Down: history.  Tab: completes names.\n");
 }
 
@@ -917,6 +919,49 @@ void cmd_net() {
     console.print('\n');
 }
 
+void cmd_sound() {
+    const hda::Info i = hda::info();
+    if (!i.controller) { console.print("Sound: no HD Audio controller found.\n"); return; }
+    console.print("Sound: HD Audio controller ").hex(i.pci_id & 0xFFFF, 4).print(':').hex(i.pci_id >> 16, 4);
+    if (i.codec_id) {
+        console.print(", codec ").hex(i.codec_id >> 16, 4).print(':').hex(i.codec_id & 0xFFFF, 4);
+        if ((i.codec_id >> 16) == 0x14F1) console.print(" (Conexant)");
+        else if ((i.codec_id >> 16) == 0x10EC) console.print(" (Realtek)");
+        else if ((i.codec_id >> 16) == 0x1AF4) console.print(" (QEMU)");
+    }
+    console.print('\n');
+    if (!i.ready) { console.print("  not working: ").print(i.problem ? i.problem : "?").print('\n'); return; }
+    console.print("  outputs: ").print(i.out_desc).print("\n  volume ").dec(uint64_t(hda::volume())).print("%  (volume N to change, beep to test)\n");
+}
+
+void cmd_volume(const char* arg) {
+    if (arg[0]) {
+        bool ok = false;
+        const unsigned v = unsigned(parse_number(arg, ok));
+        if (!ok || v > 100) { console.print("Usage: volume 0..100\n"); return; }
+        hda::set_volume(int(v));
+    }
+    console.print("Volume: ").dec(uint64_t(hda::volume())).print("%\n");
+}
+
+void cmd_beep(const char* arg) {
+    if (!hda::ready()) { console.print("No sound (see 'sound').\n"); return; }
+    int hz = 440, ms = 400;
+    if (arg[0]) {
+        char first[16]; int n = 0;
+        while (arg[n] && arg[n] != ' ' && n < 15) { first[n] = arg[n]; ++n; }
+        first[n] = 0;
+        bool ok = false;
+        hz = int(parse_number(first, ok));
+        const char* sp = arg + n;
+        while (*sp == ' ') ++sp;
+        if (*sp) { bool ok2 = false; ms = int(parse_number(sp, ok2)); if (!ok2) ms = 400; }
+        if (!ok || hz < 20 || hz > 20000) { console.print("Usage: beep [HZ [MS]]\n"); return; }
+        if (ms > 5000) ms = 5000;
+    }
+    hda::beep(hz, ms);
+}
+
 void cmd_ping(const char* arg) {
     if (!arg[0]) { console.print("Usage: ping HOST\n"); return; }
     uint32_t ip;
@@ -1071,6 +1116,11 @@ void execute(const char* line) {
     else if (equals(line, "wifi"))    wifi::print_log();
     else if (equals(line, "wifi scan")) { wifi::request_scan(); console.print("Scanning... run 'wifi' in a few seconds.\n"); }
     else if (equals(line, "net"))     cmd_net();
+    else if (equals(line, "sound"))   cmd_sound();
+    else if (equals(line, "volume"))  cmd_volume("");
+    else if ((args = match(line, "volume"))) cmd_volume(args);
+    else if (equals(line, "beep"))    cmd_beep("");
+    else if ((args = match(line, "beep"))) cmd_beep(args);
     else if (equals(line, "net chaos")) console.print(net::toggle_chaos() ? "TCP test: losing ~4% and reordering ~8% of segments.\n" : "TCP test off.\n");
     else if ((args = match(line, "ping"))) cmd_ping(args);
     else if ((args = match(line, "dns")))  cmd_dns(args);
@@ -1112,7 +1162,7 @@ void history_step(bool older) {
 // ---- Автодоповнення (Tab) -------------------------------------------------------
 constexpr const char* kCommands[] = {
     "help", "clear", "info", "sysmon", "mem", "ls", "cd", "cat", "pwd", "disks", "ps", "kill",
-    "time", "uptime", "fetch", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "wifi", "net", "ping", "dns", "http",
+    "time", "uptime", "fetch", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "wifi", "net", "ping", "dns", "http", "sound", "volume", "beep",
     "mkdir", "touch", "rm", "cp", "df", "format", "install",
 };
 
