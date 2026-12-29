@@ -40,8 +40,8 @@ done  v0.32 sandbox: each program gets explicit permissions (network, folders);
       Zoria asks you when a program wants more
 done  v0.33 signed updates (Ed25519): update, update key, tools/zoria-update.py
 next  fuzzing of network parsers (HTML, TLS, TCP, Wi-Fi)
-next  object shell: commands pass tables of objects, not text
-      (files /home | where size > 1MB | sort date)
+done  v0.34 object shell: commands pass tables of objects, not text
+      (ls /home | where size > 1MB | sort -size | first 5)
 Later:
 next  SD card reader (SDXC, exFAT)
 next  port C/C++ programs, C++ compiler

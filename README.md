@@ -1,4 +1,4 @@
-# Zoria OS v0.33
+# Zoria OS v0.34
 
 Власна операційна система з нуля на C++ (не Linux, не Unix).
 
@@ -42,6 +42,10 @@
 - v0.12.1: програма, що відкрила вікно, сама переходить у фон (без &)
 - v0.12: вікна для програм (SYS_WIN_*), події миші й клавіатури, бібліотека zgfx;
   програми paint (малювалка, зберігає BMP) і life (гра «Життя»); запуск у фоні через &
+- v0.34: об'єктна оболонка (src/oshell.cpp): команди передають через "|" таблиці, а не текст.
+  Джерела: ls [тека], ps, nets (мережі Wi-Fi), mounts. Кроки: where COL OP VALUE (= != < > <= >= ~),
+  sort COL / sort -COL, first N, last N, select a,b, count, save файл.csv. Розміри: 500KB, 1.5MB, 2GB.
+  Приклад: ls /home | where size > 1MB | sort -size | first 5
 - v0.33: підписані оновлення. Команда update ставить нову версію з флешки (kernel, initrd.tar, update.sig)
   лише якщо підпис Ed25519 зроблено вашим ключем; update key — один раз узяти відкритий ключ
   (zoria-update.pub) з флешки. Ключ і підпис робить tools/zoria-update.py на Mac (keygen / sign / verify,

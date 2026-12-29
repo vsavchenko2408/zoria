@@ -28,6 +28,7 @@
 #include "power.hpp"
 #include "version.hpp"
 #include "crypto.hpp"
+#include "oshell.hpp"
 
 namespace shell {
 
@@ -126,6 +127,8 @@ void cmd_help() {   // терміналу 57 колонок — кожен ря�
            .print("          http HOST [PATH]\n")
            .print("  disk    format hd0 (ERASES it)  install hd0\n")
            .print("  update  update (signed, from USB stick)  update key\n")
+           .print("Tables: ls|ps|nets|mounts | where size > 1MB | sort -size\n")
+           .print("  | first 5 | last 5 | select name,size | count | save f.csv\n")
            .print("  off     reboot  poweroff\n")
            .print("echo TEXT > FILE writes a file, >> appends.\n")
            .print("Programs: files, web, get URL, paint, calc, notes, sysinfo. Ctrl+C stops.\n")
@@ -1128,6 +1131,7 @@ void cmd_brightness(const char* arg) {
 void execute(const char* line) {
     while (*line == ' ' || *line == '\t') ++line;   // пробіли на початку не заважають
     if (line[0] == '\0') return;
+    if (oshell::handles(line)) { oshell::run(line, g_cwd); return; }   // таблиці об'єктів через "|"
     const char* args;
     if (equals(line, "help"))         cmd_help();
     else if (equals(line, "clear"))   console.clear();
