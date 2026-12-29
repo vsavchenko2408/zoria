@@ -209,6 +209,15 @@ static const char* ascii_for(int cp, char* tmp) {
         case 0x2192: return "->";
         case 0x2190: return "<-";
     }
+    /* Особливі пробіли (тонкий, вузький нерозривний — роздільник тисяч у французькій тощо). */
+    if ((cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000) return " ";
+    if (cp == 0x2010 || cp == 0x2011 || cp == 0x2012) return "-";
+    /* Розширена латиниця (польська, чеська, турецька, балтійські...) — базовою літерою. */
+    if (cp >= 0x100 && cp <= 0x17F) {
+        static const char* ext = "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiJjJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs";
+        int i = cp - 0x100;
+        if (i < (int)strlen(ext)) { tmp[0] = ext[i]; tmp[1] = 0; return tmp; }
+    }
     /* Латиниця з діакритикою — без позначок. */
     if (cp >= 0xC0 && cp <= 0xFF) {
         static const char* map = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
