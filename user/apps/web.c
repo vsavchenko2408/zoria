@@ -252,6 +252,12 @@ static void put_char_text(int cp) {
     }
 }
 
+/* Рядок UTF-8 (наприклад, значення атрибута) — у текст сторінки, з розкодуванням літер. */
+static void put_text_utf8(const char* t) {
+    const unsigned char* p = (const unsigned char*)t;
+    while (*p) { int cp; p += decode_utf8(p, &cp); put_char_text(cp); }
+}
+
 /* Значення атрибута name у тегу (між '<' і '>'). */
 static int attr(const char* tag, int tlen, const char* name, char* out, int cap) {
     int nl = (int)strlen(name);
@@ -375,7 +381,7 @@ static void parse_html(const char* s, int n) {
                 if (attr(tag, tlen, "alt", alt, sizeof alt) && alt[0]) {
                     int saved = style; style |= ST_ITALIC;
                     char t[140]; snprintf(t, sizeof t, "[%s]", alt);
-                    for (char* p = t; *p; ++p) put_char_text((unsigned char)*p);
+                    put_text_utf8(t);
                     flush_word();
                     style = saved;
                 }
@@ -386,7 +392,7 @@ static void parse_html(const char* s, int n) {
                 attr(tag, tlen, "type", type, sizeof type);
                 /* Показуємо лише кнопки; приховані й текстові поля — ні (форм поки немає). */
                 int is_button = !strcmp(name, "button") || starts_ci(type, "submit") || starts_ci(type, "button");
-                if (is_button && attr(tag, tlen, "value", v, sizeof v) && v[0]) { add_word("[", 1, style, -1); for (char* p = v; *p; ++p) put_char_text((unsigned char)*p); flush_word(); add_word("]", 1, style, -1); }
+                if (is_button && attr(tag, tlen, "value", v, sizeof v) && v[0]) { add_word("[", 1, style, -1); put_text_utf8(v); flush_word(); add_word("]", 1, style, -1); }
                 continue;
             }
             continue;
@@ -445,6 +451,8 @@ static char g_edit[1024] = "";
 static int g_editing = 0;
 static char g_status[160] = "";
 
+static int hexdig(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+
 static void draw_bar(void) {
     gfx_fill_rect(&cv, 0, 0, W, BAR, C_BAR);
     gfx_fill_rect(&cv, 8, 8, 32, 24, RGB(70, 64, 96));
@@ -454,10 +462,21 @@ static void draw_bar(void) {
     gfx_fill_rect(&cv, fx, 8, fw, 24, C_FIELD);
     if (g_editing) gfx_rect(&cv, fx, 8, fw, 24, C_ACCENT);
     const char* shown = g_editing ? g_edit : g_url;
-    int maxc = (fw - 12) / 8, len = (int)strlen(shown), start = len > maxc ? len - maxc : 0;
-    char tmp[1024]; int k = 0;
-    for (int i = start; i < len && k < maxc; ++i) tmp[k++] = shown[i];
-    tmp[k] = 0;
+    /* Адресу показуємо по-людськи: %D0%9F... -> літери (лише байти 0x80+, решта як є). */
+    char dec[1100]; int dl = 0;
+    for (int i = 0; shown[i] && dl < 1090; ++i) {
+        int h1, h2;
+        if (!g_editing && shown[i] == '%' && (h1 = hexdig(shown[i + 1])) >= 0 && (h2 = hexdig(shown[i + 2])) >= 0 && h1 >= 8) {
+            dec[dl++] = (char)(h1 * 16 + h2); i += 2;
+        } else dec[dl++] = shown[i];
+    }
+    dec[dl] = 0;
+    /* Якщо не влазить — показуємо кінець (по літерах, не по байтах). */
+    int maxc = (fw - 12) / 8, chars = 0;
+    for (const char* q = dec; *q; ) { gfx_utf8_next(&q); ++chars; }
+    const char* tmp = dec;
+    for (int skip = chars - maxc; skip > 0; --skip) gfx_utf8_next(&tmp);
+    int k = chars < maxc ? chars : maxc;
     gfx_text(&cv, fx + 6, 16, tmp, C_TEXT, 1);
     if (g_editing) gfx_fill_rect(&cv, fx + 6 + k * 8, 14, 2, 12, C_ACCENT);
     gfx_fill_rect(&cv, W - 52, 8, 44, 24, C_ACCENT);
