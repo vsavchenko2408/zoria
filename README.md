@@ -45,7 +45,10 @@
 - v0.34: об'єктна оболонка (src/oshell.cpp): команди передають через "|" таблиці, а не текст.
   Джерела: ls [тека], ps, nets (мережі Wi-Fi), mounts. Кроки: where COL OP VALUE (= != < > <= >= ~),
   sort COL / sort -COL, first N, last N, select a,b, count, save файл.csv. Розміри: 500KB, 1.5MB, 2GB.
-  Приклад: ls /home | where size > 1MB | sort -size | first 5
+  Приклад: ls /home | where size > 1MB | sort -size | first 5.
+  Підписані оновлення з v0.33 прибрано (ключі й підписи — забагато клопоту): знову працює пункт
+  меню "update from USB stick", а також нова команда update — поставити версію з флешки
+  (kernel + initrd.tar), не перезавантажуючись
 - v0.33: підписані оновлення. Команда update ставить нову версію з флешки (kernel, initrd.tar, update.sig)
   лише якщо підпис Ed25519 зроблено вашим ключем; update key — один раз узяти відкритий ключ
   (zoria-update.pub) з флешки. Ключ і підпис робить tools/zoria-update.py на Mac (keygen / sign / verify,

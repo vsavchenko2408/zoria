@@ -27,7 +27,6 @@
 #include "cpufreq.hpp"
 #include "power.hpp"
 #include "version.hpp"
-#include "crypto.hpp"
 #include "oshell.hpp"
 
 namespace shell {
@@ -126,7 +125,7 @@ void cmd_help() {   // терміналу 57 колонок — кожен ря�
            .print("  network net  wifi [scan]  ping HOST  dns NAME\n")
            .print("          http HOST [PATH]\n")
            .print("  disk    format hd0 (ERASES it)  install hd0\n")
-           .print("  update  update (signed, from USB stick)  update key\n")
+           .print("  update  install the version from a USB stick\n")
            .print("Tables: ls|ps|nets|mounts | where size > 1MB | sort -size\n")
            .print("  | first 5 | last 5 | select name,size | count | save f.csv\n")
            .print("  off     reboot  poweroff\n")
@@ -378,10 +377,10 @@ void cmd_perms(const char* arg) {
     console.print("Built-in programs: /initrd/etc/permissions.  perms forget NAME — take back.\n");
 }
 
-void run_install(int index);
-// ---- update: оновлення з флешки з перевіркою підпису Ed25519 ----------------------
-// На флешці: kernel, initrd.tar, update.sig (підписує tools/zoria-update.py на Mac).
-// Відкритий ключ — у теці налаштувань (<config>/update-key), куди програми не мають доступу.
+void run_install(int index, const char* version = ZORIA_VERSION);
+// ---- update: поставити нову версію з флешки, не перезавантажуючись -----------------
+// На флешці (FAT32) мають бути файли kernel і initrd.tar — ті самі, що й для пункту меню
+// "update from USB stick". Ваші файли й налаштування на диску лишаються.
 uint8_t* read_whole(const char* path, uint64_t& size, uint64_t max) {
     vfs::Entry e;
     if (!vfs::stat(path, e) || e.is_dir || e.size == 0 || e.size > max) return nullptr;
@@ -389,23 +388,6 @@ uint8_t* read_whole(const char* path, uint64_t& size, uint64_t max) {
     if (vfs::read(path, 0, buf, e.size) != int64_t(e.size)) { delete[] buf; return nullptr; }
     size = e.size;
     return buf;
-}
-
-int hexv(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
-
-// Прочитати n байтів, записаних у файлі шістнадцятково (перше слово файлу).
-bool read_hex_file(const char* path, uint8_t* out, int n) {
-    char text[300];
-    vfs::Entry e;
-    if (!vfs::stat(path, e) || e.is_dir || e.size < uint64_t(2 * n)) return false;
-    const int64_t got = vfs::read(path, 0, text, sizeof(text) - 1);
-    if (got < 2 * n) return false;
-    for (int i = 0; i < n; ++i) {
-        const int hi = hexv(text[2 * i]), lo = hexv(text[2 * i + 1]);
-        if (hi < 0 || lo < 0) return false;
-        out[i] = uint8_t(hi * 16 + lo);
-    }
-    return true;
 }
 
 // Флешка (/usbN...), на якій є файл name. root — "/usb0p1".
@@ -436,61 +418,12 @@ void join(char* out, const char* a, const char* b) {
     out[n] = 0;
 }
 
-void print_fingerprint(const uint8_t key[32]) {
-    for (int i = 0; i < 8; ++i) console.hex(key[i], 2);
-}
-
 void cmd_update(const char* arg) {
     while (*arg == ' ') ++arg;
-    const char* cfg = apps::config_dir();
-    char keypath[vfs::kMaxPath];
-    if (cfg[0]) join(keypath, cfg, "update-key"); else keypath[0] = 0;
-    uint8_t key[32];
-    const bool have_key = keypath[0] && read_hex_file(keypath, key, 32);
-    char root[32], path[vfs::kMaxPath];
-
-    if (arg[0] == 'k' && arg[1] == 'e' && arg[2] == 'y') {           // update key [replace]
-        const bool replace = equals(arg, "key replace");
-        if (!cfg[0]) { console.print("Zoria is not installed on a disk: nowhere to keep the key.\n"); return; }
-        if (!find_on_stick("zoria-update.pub", root)) { console.print("No zoria-update.pub on a USB stick. Make it on the Mac: tools/zoria-update.py keygen\n"); return; }
-        join(path, root, "zoria-update.pub");
-        uint8_t nk[32];
-        if (!read_hex_file(path, nk, 32)) { console.print("zoria-update.pub is damaged.\n"); return; }
-        bool same = have_key;
-        for (int i = 0; i < 32 && same; ++i) if (nk[i] != key[i]) same = false;
-        if (same) { console.print("This key is already trusted (").print(""); print_fingerprint(key); console.print(").\n"); return; }
-        if (have_key && !replace) {
-            console.set_color({255, 140, 120});
-            console.print("A different update key is already trusted. To change it: update key replace\n");
-            console.set_color(kText);
-            return;
-        }
-        vfs::mkdir(cfg);
-        if (!vfs::create(keypath)) { console.print("Cannot write the key file.\n"); return; }
-        vfs::truncate(keypath);
-        char hexs[66];
-        const char* hx = "0123456789abcdef";
-        for (int i = 0; i < 32; ++i) { hexs[2 * i] = hx[nk[i] >> 4]; hexs[2 * i + 1] = hx[nk[i] & 15]; }
-        hexs[64] = '\n'; hexs[65] = 0;
-        vfs::write(keypath, 0, hexs, 65);
-        console.set_color({90, 220, 120});
-        console.print("Update key saved (fingerprint ");
-        print_fingerprint(nk);
-        console.print("). From now on only updates signed with it are installed.\n");
-        console.set_color(kText);
-        return;
-    }
-
-    const bool unsigned_ok = equals(arg, "unsigned");
-    if (arg[0] && !unsigned_ok) { console.print("usage: update | update key | update key replace | update unsigned\n"); return; }
+    if (arg[0]) { console.print("usage: update   (USB stick with kernel and initrd.tar)\n"); return; }
     if (storage::disk_count() == 0) { console.print("No SATA disk found.\n"); return; }
-    if (!find_on_stick("kernel", root)) { console.print("No update on a USB stick (need kernel, initrd.tar, update.sig).\n"); return; }
-    if (!have_key && !unsigned_ok) {
-        console.print("No update key yet. Once: put zoria-update.pub on the stick (tools/zoria-update.py keygen)\n"
-                      "and type: update key.  To install without any check: update unsigned\n");
-        return;
-    }
-    if (have_key && unsigned_ok) { console.print("An update key is set: unsigned updates are not allowed.\n"); return; }
+    char root[32], path[vfs::kMaxPath];
+    if (!find_on_stick("kernel", root)) { console.print("No update on a USB stick (need kernel and initrd.tar).\n"); return; }
     console.print("Reading the update from ").print(root).print("...\n");
     console.flush();
     uint64_t ks = 0, is = 0;
@@ -499,7 +432,6 @@ void cmd_update(const char* arg) {
     join(path, root, "initrd.tar");
     uint8_t* initrd = read_whole(path, is, 128ull * 1024 * 1024);
     if (!kernel || !initrd) { console.print("Cannot read kernel / initrd.tar from ").print(root).print("\n"); delete[] kernel; delete[] initrd; return; }
-
     // Версія — з рядка привітання всередині нового ядра.
     char ver[16] = "?";
     const char* pat = "Zoria OS v";
@@ -513,40 +445,9 @@ void cmd_update(const char* arg) {
         ver[n] = 0;
         if (n) break;
     }
-    console.print("Found Zoria v").print(ver).print(" on ").print(root).print("\n");
-
-    if (have_key) {
-        uint8_t sig[64];
-        join(path, root, "update.sig");
-        if (!read_hex_file(path, sig, 64)) {
-            console.set_color({255, 140, 120});
-            console.print("No update.sig — the update is not signed. Not installing.\n");
-            console.set_color(kText);
-            delete[] kernel; delete[] initrd; return;
-        }
-        uint8_t msg[14 + 64];
-        const char* tag = "ZORIA-UPDATE-1";
-        for (int i = 0; i < 14; ++i) msg[i] = uint8_t(tag[i]);
-        crypto::sha256(kernel, ks, msg + 14);
-        crypto::sha256(initrd, is, msg + 46);
-        if (!crypto::ed25519_verify(sig, msg, sizeof msg, key)) {
-            console.set_color({255, 90, 80});
-            console.print("SIGNATURE IS WRONG: these files were changed or signed with another key. Not installing.\n");
-            console.set_color(kText);
-            delete[] kernel; delete[] initrd; return;
-        }
-        console.set_color({90, 220, 120});
-        console.print("Signature OK (key ");
-        print_fingerprint(key);
-        console.print(").\n");
-        console.set_color(kText);
-    } else {
-        console.set_color({255, 190, 80});
-        console.print("Installing WITHOUT checking a signature.\n");
-        console.set_color(kText);
-    }
+    console.print("Found Zoria v").print(ver).print(", installing...\n");
     installer::set_boot_files(kernel, ks, initrd, is, nullptr);   // файли лишаються в пам'яті до перезапуску
-    run_install(0);
+    run_install(0, ver);
 }
 
 void cmd_ps() {
@@ -835,12 +736,12 @@ void cmd_install(const char* arg) {
     g_confirm_install = true;
 }
 
-void run_install(int index) {
+void run_install(int index, const char* version) {
     const uint64_t start = timer::ticks();
     const bool ok = installer::install(index, install_log);
     if (!ok) return;
     console.set_color({90, 220, 120});
-    console.print("Zoria v" ZORIA_VERSION " is on hd").dec(index).print(" (").dec((timer::ticks() - start) / timer::kHz)
+    console.print("Zoria v").print(version).print(" is on hd").dec(index).print(" (").dec((timer::ticks() - start) / timer::kHz)
            .print(" s). Remove the USB stick and type 'reboot'.\n");
     console.set_color(kText);
     vfs::Entry e;
@@ -1405,16 +1306,6 @@ void shell_thread(void* arg) {
         console.set_color(kText);
         if (storage::disk_count() > 0) run_install(0);
         else console.print("No SATA disk found.\n");
-        prompt();
-    }
-    static bool recovery_note = false;
-    if (!recovery_note && installer::recovery_mode()) {
-        recovery_note = true;
-        console.show_cursor(false);
-        console.set_color(kAccent);
-        console.print("\nRecovery: Zoria v" ZORIA_VERSION " runs from the USB stick. Nothing was installed.\n");
-        console.set_color(kText);
-        console.print("To put this version on the disk: install hd0 (keeps your files).\n");
         prompt();
     }
     for (;;) {
