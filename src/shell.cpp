@@ -122,7 +122,7 @@ void cmd_help() {   // терміналу 57 колонок — кожен ря�
            .print("  disk    format hd0 (ERASES it)  install hd0\n")
            .print("  off     reboot  poweroff\n")
            .print("echo TEXT > FILE writes a file, >> appends.\n")
-           .print("Programs: paint, calc, notes, sysinfo. Ctrl+C stops one.\n")
+           .print("Programs: files, paint, calc, notes, sysinfo. Ctrl+C stops.\n")
            .print("Up/Down: history.  Tab: completes names.\n");
 }
 
@@ -505,7 +505,7 @@ bool find_program(const char* name, char out[vfs::kMaxPath]) {
     vfs::Entry e;
     bool has_slash = false;
     for (const char* p = name; *p; ++p) if (*p == '/') has_slash = true;
-    vfs::resolve(g_cwd, name, out);
+    vfs::resolve(cur() ? g_cwd : "/initrd", name, out);   // з меню (без оболонки) — від /initrd
     if (vfs::stat(out, e) && !e.is_dir) return true;
     if (has_slash) return false;
     char bin[vfs::kMaxPath] = "/initrd/bin/";
@@ -1011,14 +1011,23 @@ void close(void* window) {
 
 void reboot() { cmd_reboot(); }
 
+bool spawn_detached(const char* path, const char* args, const char* cwd) {
+    const char* error = nullptr;
+    proc::Process* p = proc::spawn(path, args, cwd, error);
+    if (!p) return false;
+    {
+        IrqGuard guard;   // без терміналу: друкувати в журнал, клавіатура — лише через вікно
+        p->thread->con = nullptr;
+        p->thread->terminal = nullptr;
+    }
+    adopt_orphan(p);
+    return true;
+}
+
 bool launch(const char* name) {
     char path[vfs::kMaxPath];
     if (!find_program(name, path)) return false;
-    const char* error = nullptr;
-    proc::Process* p = proc::spawn(path, name, "/initrd", error);
-    if (!p) return false;
-    adopt_orphan(p);
-    return true;
+    return spawn_detached(path, name, "/initrd");
 }
 
 void reap_orphans() {

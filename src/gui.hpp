@@ -116,7 +116,7 @@ private:
     Framebuffer back_;         // задній буфер
     struct MenuItem { const char* label; Action action; };
     static constexpr int kMaxMenu = 16;
-    static constexpr int64_t kMenuButtonW = 260, kMenuW = 264, kMenuItemH = 34, kMenuSepH = 10;
+    static constexpr int64_t kMenuButtonW = 136, kMenuW = 264, kMenuItemH = 34, kMenuSepH = 10;
     MenuItem menu_[kMaxMenu] = {};
     int menu_count_ = 0;
     bool menu_open_ = false;

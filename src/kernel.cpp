@@ -195,6 +195,7 @@ extern "C" [[noreturn]] void kmain() {
     usb::start();    // USB-миша — теж у фоновому потоці
     // Робочий стіл без терміналу; лише оновлення з флешки одразу показує термінал з ходом роботи.
     if (installer::update_requested()) apps::open_terminal();
+    else apps::run_autostart();
     gui::desktop.update();
 
     // Головний цикл: спимо (hlt), доки переривання не принесе натискання клавіші.

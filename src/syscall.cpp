@@ -1,6 +1,7 @@
 #include "syscall.hpp"
 #include "process.hpp"
 #include "userwin.hpp"
+#include "shell.hpp"
 #include "gui.hpp"
 #include "console.hpp"
 #include "keyboard.hpp"
@@ -192,6 +193,21 @@ void dispatch(InterruptFrame* f) {
             out[0] = e.size;
             out[1] = e.is_dir ? 1 : 0;
             r = 0;
+            break;
+        }
+        case SYS_SPAWN: {
+            char path[vfs::kMaxPath], args[256];
+            if (!user_path(p, a, path)) { r = E_BADPTR; break; }
+            // Аргументи: копіюємо обережно (до 255 символів), за замовчуванням — сам шлях.
+            int n = 0;
+            if (b && user_range(b, 1)) {
+                const char* s = reinterpret_cast<const char*>(b);
+                for (; n < 255 && user_range(b + uint64_t(n), 1) && s[n]; ++n) args[n] = s[n];
+            } else {
+                for (; n < 255 && path[n]; ++n) args[n] = path[n];
+            }
+            args[n] = 0;
+            r = shell::spawn_detached(path, args, p->cwd) ? 0 : E_FAIL;
             break;
         }
         case SYS_WIN_CREATE:  r = userwin::create(p, a, b, c); break;

@@ -29,6 +29,7 @@ int  win_create(const char* title, int w, int h);
 int  win_present(const uint32_t* pixels, int x, int y, int w, int h);
 int  win_event(struct zevent* ev, int timeout_ms);   /* 1 — є подія, 0 — минув час */
 void win_close(void);
+int  spawn(const char* path, const char* args);      /* запустити іншу програму окремо */
 
 /* ---- математика (zmath.c): x87 і SSE2 процесора ---- */
 #define M_PI 3.14159265358979323846
@@ -62,6 +63,7 @@ void*  memcpy(void* dst, const void* src, size_t n);
 void*  memset(void* dst, int c, size_t n);
 int    memcmp(const void* a, const void* b, size_t n);
 int    atoi(const char* s);
+char*  strchr(const char* s, int c);
 double strtod(const char* s, char** end);
 double atof(const char* s);
 

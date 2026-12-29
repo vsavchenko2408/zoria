@@ -17,8 +17,8 @@ done  v0.13 power saving: CPU speed (SpeedStep), backlight, dimming
 done  v0.14 USB mouse, brightness keys
 done  v0.15 FPU/SSE for programs, math library, calculator
 done  v0.16 Zoria menu and Settings window
+done  v0.17 file manager, autostart settings
 
-next  file manager
 next  object shell: commands pass tables, not text
 next  sandbox: programs see only what they are given
 next  port C/C++ programs

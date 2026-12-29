@@ -21,6 +21,7 @@ private:
 };
 
 void open_terminal();
+void run_autostart();     // після старту: відкрити вибране в Settings -> Start at boot
 
 // Системний монітор: час, час роботи, пам'ять. Оновлюється щосекунди.
 class SysMonWindow : public gui::Window {

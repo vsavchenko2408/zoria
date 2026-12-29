@@ -168,13 +168,23 @@ void Desktop::draw_clock() {
 
 // ---- Меню "Zoria" -----------------------------------------------------------------
 void Desktop::draw_menu_button() {
-    const Color top = menu_open_ ? Color{150, 50, 30} : Color{255, 160, 60};
-    const Color bottom = menu_open_ ? Color{110, 30, 20} : Color{200, 70, 40};
-    wallpaper_.gradient_rect(0, 0, kMenuButtonW, kTopBarH, top, bottom);
-    wallpaper_.draw_text(16, 8, title_, {255, 255, 255}, 2);
-    // Маленький трикутник "вниз" — тут є меню.
-    for (int64_t i = 0; i < 5; ++i) wallpaper_.fill_rect(kMenuButtonW - 22 + i, 13 + i, 11 - 2 * i, 1, {255, 255, 255});
-    invalidate({0, 0, kMenuButtonW, kTopBarH});
+    // Фон панелі під кнопкою і підписом версії.
+    const int64_t area = kMenuButtonW + 120;
+    wallpaper_.gradient_rect(0, 0, area, kTopBarH, {255, 160, 60}, {200, 70, 40});
+    // Сама кнопка: темніша плашка з рамкою, при відкритому меню — ще темніша.
+    const int64_t bx = 6, by = 4, bw = kMenuButtonW - 12, bh = kTopBarH - 8;
+    const Color frame{255, 214, 170};
+    wallpaper_.fill_rect(bx, by, bw, bh, menu_open_ ? Color{90, 28, 16} : Color{150, 52, 28});
+    wallpaper_.fill_rect(bx, by, bw, 1, frame);
+    wallpaper_.fill_rect(bx, by + bh - 1, bw, 1, frame);
+    wallpaper_.fill_rect(bx, by, 1, bh, frame);
+    wallpaper_.fill_rect(bx + bw - 1, by, 1, bh, frame);
+    wallpaper_.draw_text(bx + 10, by + 4, "Zoria", {255, 255, 255}, 2);
+    // Трикутник "вниз" — натисни, тут меню.
+    for (int64_t i = 0; i < 5; ++i) wallpaper_.fill_rect(bx + bw - 22 + i, by + 9 + i, 11 - 2 * i, 1, {255, 255, 255});
+    // Версія — окремо, дрібніше, поза кнопкою.
+    wallpaper_.draw_text(kMenuButtonW + 6, 12, title_, {255, 240, 220}, 1);
+    invalidate({0, 0, area, kTopBarH});
 }
 
 void Desktop::add_menu_item(const char* label, Action action) {

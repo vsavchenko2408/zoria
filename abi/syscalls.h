@@ -28,6 +28,8 @@
 #define SYS_WIN_EVENT   16  /* (struct zevent* out, int timeout_ms) -> 1 подія, 0 немає;
                                timeout -1 — чекати скільки завгодно                  */
 #define SYS_WIN_CLOSE   17  /* ()                                                     */
+#define SYS_SPAWN       18  /* (const char* path, const char* args) -> 0: запустити програму
+                               окремо (без терміналу), як з меню                     */
 
 /* Події вікна */
 #define EV_MOUSE_MOVE 1

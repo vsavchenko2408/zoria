@@ -11,6 +11,7 @@
 #include "lock.hpp"
 #include "acpi.hpp"
 #include "shell.hpp"
+#include "vfs.hpp"
 
 namespace apps {
 
@@ -153,12 +154,94 @@ bool SysMonWindow::take_dirty(gui::Rect& r) {
     return true;
 }
 
+// ---- Автозапуск ------------------------------------------------------------------------
+// Що відкривати після старту. Зберігається в /hdXpY/zoria/autostart (по назві на рядок).
+namespace {
+
+struct AutoItem { const char* key; const char* label; bool on; };
+AutoItem g_auto[] = {
+    {"monitor", "Monitor", true},
+    {"terminal", "Terminal", false},
+    {"files", "Files", false},
+    {"paint", "Paint", false},
+    {"calc", "Calc", false},
+};
+constexpr int kAutoCount = int(sizeof(g_auto) / sizeof(g_auto[0]));
+char g_config_dir[32] = "";   // перший диск, куди можна писати ("/hd0p2/zoria")
+
+void find_config_dir() {
+    for (int i = 0; i < vfs::mount_count(); ++i) {
+        const char* m = vfs::mount_name(i);
+        if (m[0] != 'h' || m[1] != 'd') continue;
+        char root[24] = "/";
+        int n = 1;
+        for (int k = 0; m[k] && n < 22; ++k) root[n++] = m[k];
+        root[n] = 0;
+        if (!vfs::writable(root)) continue;
+        const char* sub = "/zoria";
+        for (int k = 0; sub[k] && n < 31; ++k) root[n++] = sub[k];
+        root[n] = 0;
+        for (int k = 0; k <= n; ++k) g_config_dir[k] = root[k];
+        return;
+    }
+}
+
+void config_path(char out[64]) {
+    int n = 0;
+    for (; g_config_dir[n]; ++n) out[n] = g_config_dir[n];
+    const char* f = "/autostart";
+    for (int k = 0; f[k]; ++k) out[n++] = f[k];
+    out[n] = 0;
+}
+
+bool same(const char* a, const char* b, int len) {
+    for (int i = 0; i < len; ++i) if (a[i] != b[i]) return false;
+    return b[len] == 0;
+}
+
+void load_autostart() {
+    find_config_dir();
+    if (!g_config_dir[0]) return;
+    char path[64];
+    config_path(path);
+    char buf[256];
+    const int64_t n = vfs::read(path, 0, buf, sizeof(buf) - 1);
+    if (n < 0) return;                  // файлу ще немає — лишаємо типові налаштування
+    buf[n] = 0;
+    for (auto& it : g_auto) it.on = false;
+    for (int64_t i = 0; i < n;) {
+        int64_t j = i;
+        while (j < n && buf[j] != '\n' && buf[j] != '\r') ++j;
+        for (auto& it : g_auto) if (same(buf + i, it.key, int(j - i))) it.on = true;
+        i = j + 1;
+    }
+}
+
+bool save_autostart() {
+    if (!g_config_dir[0]) return false;
+    vfs::mkdir(g_config_dir);           // якщо вже є — нічого страшного
+    char path[64], text[128];
+    config_path(path);
+    int n = 0;
+    for (const auto& it : g_auto) {
+        if (!it.on) continue;
+        for (int k = 0; it.key[k]; ++k) text[n++] = it.key[k];
+        text[n++] = '\n';
+    }
+    vfs::Entry e;
+    if (!vfs::stat(path, e)) { if (!vfs::create(path)) return false; }
+    else vfs::truncate(path);
+    return n == 0 || vfs::write(path, 0, text, uint64_t(n)) == n;
+}
+
+} // namespace
+
 // ---- Налаштування --------------------------------------------------------------------
 namespace {
 
 class SettingsWindow : public gui::Window {
 public:
-    static constexpr int64_t kW = 440, kH = 260;
+    static constexpr int64_t kW = 440, kH = 330;
     SettingsWindow(int64_t x, int64_t y) : Window("Settings", x, y, kW, kH, true) { refresh(); }
 
     void refresh();
@@ -185,6 +268,11 @@ void cpu_auto()    { cpufreq::set_mode(cpufreq::Mode::Auto); settings_changed();
 void cpu_fast()    { cpufreq::set_mode(cpufreq::Mode::Fast); settings_changed(); }
 void cpu_slow()    { cpufreq::set_mode(cpufreq::Mode::Slow); settings_changed(); }
 void dim_toggle()  { power::set_dim_enabled(!power::dim_enabled()); settings_changed(); }
+template <int I> void auto_toggle() {
+    g_auto[I].on = !g_auto[I].on;
+    save_autostart();
+    settings_changed();
+}
 
 const struct { int64_t x, y, w, h; const char* label; void (*action)(); } kButtons[] = {
     {200, 14, 40, 32, "-", bright_down},
@@ -193,6 +281,11 @@ const struct { int64_t x, y, w, h; const char* label; void (*action)(); } kButto
     {276, 76, 72, 32, "Fast", cpu_fast},
     {352, 76, 72, 32, "Slow", cpu_slow},
     {200, 150, 64, 32, "On", dim_toggle},
+    {16, 236, 80, 28, "", auto_toggle<0>},
+    {100, 236, 80, 28, "", auto_toggle<1>},
+    {184, 236, 80, 28, "", auto_toggle<2>},
+    {268, 236, 80, 28, "", auto_toggle<3>},
+    {352, 236, 80, 28, "", auto_toggle<4>},
 };
 
 void SettingsWindow::button(const Button& b, bool active) {
@@ -242,14 +335,25 @@ void SettingsWindow::refresh() {
     c.draw_text(276, 154, "after 1 min idle", dim, 1);
     c.draw_text(276, 166, "on battery", dim, 1);
 
+    // Автозапуск: кожна кнопка вмикає/вимикає програму після старту.
+    c.draw_text(16, 206, "Start at boot", label, 2);
+    c.draw_text(232, 210, g_config_dir[0] ? "(saved on disk)" : "(no disk: not saved)", dim, 1);
+    for (int i = 0; i < kAutoCount; ++i) {
+        const int64_t x = 16 + i * 84;
+        c.fill_rect(x, 236, 80, 28, g_auto[i].on ? Color{255, 140, 60} : Color{70, 64, 96});
+        uint64_t n = 0;
+        while (g_auto[i].label[n]) ++n;
+        c.draw_text(x + (80 - int64_t(n) * 8) / 2, 246, g_auto[i].label, {255, 255, 255}, 1);
+    }
+
     // Відомості.
-    c.fill_rect(16, 200, kW - 32, 1, {70, 64, 96});
+    c.fill_rect(16, 276, kW - 32, 1, {70, 64, 96});
     Text v; v << "Zoria OS v" << ZORIA_VERSION;
-    c.draw_text(16, 212, v.c_str(), label, 1);
+    c.draw_text(16, 288, v.c_str(), label, 1);
     acpi::Battery b;
     if (acpi::battery(b) && b.design && b.full <= b.design) {
         Text h; h << "Battery health " << uint64_t(b.full) * 100 / b.design << "% of design";
-        c.draw_text(16, 230, h.c_str(), dim, 1);
+        c.draw_text(16, 306, h.c_str(), dim, 1);
     }
     mark_dirty({0, 0, kW, kH});
 }
@@ -264,6 +368,7 @@ void SettingsWindow::on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint
 void menu_terminal() { open_terminal(); }
 void menu_paint()    { shell::launch("paint"); }
 void menu_calc()     { shell::launch("calc"); }
+void menu_files()    { shell::launch("files"); }
 void menu_sysmon()   { gui::desktop.show(g_sysmon); }
 void menu_settings() { g_settings->refresh(); gui::desktop.show(g_settings); }
 void menu_reboot()   { shell::reboot(); }
@@ -273,7 +378,7 @@ void menu_poweroff() { acpi::poweroff(); }
 
 // ---- Запуск робочого столу ---------------------------------------------------------
 void start_desktop(Framebuffer* screen) {
-    gui::desktop.init(screen, "ZORIA OS  v" ZORIA_VERSION);
+    gui::desktop.init(screen, "v" ZORIA_VERSION);
     const int64_t sw = int64_t(screen->width()), sh = int64_t(screen->height());
 
     // Робочий стіл стартує без терміналу: його відкривають з меню (скільки завгодно).
@@ -287,6 +392,7 @@ void start_desktop(Framebuffer* screen) {
     gui::desktop.add(g_sysmon);
 
     gui::desktop.add_menu_item("Terminal", menu_terminal);
+    gui::desktop.add_menu_item("Files", menu_files);
     gui::desktop.add_menu_item("Paint", menu_paint);
     gui::desktop.add_menu_item("Calculator", menu_calc);
     gui::desktop.add_menu_item(nullptr, nullptr);
@@ -300,6 +406,17 @@ void start_desktop(Framebuffer* screen) {
     g_log_surface = Framebuffer(new uint32_t[912 * 640], 912, 640, 912 * 4);
     g_log_console.init(&g_log_surface, 0, 2);
     g_log_console.flush_hook = nullptr;
+}
+
+// Після старту планувальника: відкрити те, що вибрано в "Start at boot".
+void run_autostart() {
+    load_autostart();
+    for (const auto& it : g_auto) {
+        if (it.key[0] == 'm') { if (!it.on && g_sysmon->visible) gui::desktop.toggle(g_sysmon); }
+        else if (!it.on) continue;
+        else if (it.key[0] == 't') open_terminal();
+        else shell::launch(it.key);
+    }
 }
 
 SysMonWindow* sysmon() { return g_sysmon; }

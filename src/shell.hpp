@@ -11,6 +11,7 @@ void close(void* window);                // закрили вікно: зупи�
 void on_key(int key);                    // обробити одну клавішу (у потоці оболонки)
 
 bool launch(const char* name);           // запустити програму з /initrd/bin без терміналу (меню)
+bool spawn_detached(const char* path, const char* args, const char* cwd);   // те саме за шляхом
 void reap_orphans();                     // прибрати завершені програми без терміналу
 [[noreturn]] void reboot();
 
