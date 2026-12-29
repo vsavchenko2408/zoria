@@ -117,19 +117,63 @@ void mount_name(char* out, int slot, int part) {
     out[n] = 0;
 }
 
+uint64_t get64(const uint8_t* p) { return get32(p) | (uint64_t(get32(p + 4)) << 32); }
+
+int g_mounted = 0;          // скільки розділів підмонтовано під час останнього probe
+bool g_exfat = false, g_ntfs = false;
+
 bool try_mount(BlockDevice* part, int slot, int number) {
     vfs::FileSystem* fs = FatFs::try_mount(part);
     if (!fs) fs = Ext2Fs::try_mount(part);
-    if (!fs) return false;
+    if (!fs) {
+        // Чого не вміємо — запам'ятати, щоб сказати людині, а не мовчати.
+        uint8_t b[512];
+        if (part->read(0, 1, b)) {
+            if (b[3] == 'E' && b[4] == 'X' && b[5] == 'F' && b[6] == 'A' && b[7] == 'T') g_exfat = true;
+            if (b[3] == 'N' && b[4] == 'T' && b[5] == 'F' && b[6] == 'S') g_ntfs = true;
+        }
+        return false;
+    }
     char name[8];
     mount_name(name, slot, number);
     vfs::mount(name, fs);
+    ++g_mounted;
+    return true;
+}
+
+// Таблиця розділів GPT (так розмічає флешки, наприклад, Дискова утиліта на Mac).
+bool mount_gpt(Stick* s) {
+    uint8_t hdr[512];
+    if (!s->read(1, 1, hdr)) return false;
+    const char sig[] = "EFI PART";
+    for (int i = 0; i < 8; ++i) if (hdr[i] != uint8_t(sig[i])) return false;
+    const uint64_t entries_lba = get64(hdr + 72);
+    const uint32_t entries = get32(hdr + 80), entry_size = get32(hdr + 84);
+    if (entry_size < 128 || entry_size > 512 || 512 % entry_size) return true;
+    uint8_t sector[512];
+    int number = 0;
+    for (uint32_t i = 0; i < entries && i < 128; ++i) {
+        const uint64_t byte = uint64_t(i) * entry_size;
+        if (byte % 512 == 0 && !s->read(entries_lba + byte / 512, 1, sector)) break;
+        const uint8_t* e = sector + byte % 512;
+        bool empty = true;
+        for (int k = 0; k < 16; ++k) if (e[k]) empty = false;
+        ++number;
+        if (empty || number > 9) continue;
+        const uint64_t first = get64(e + 32), last = get64(e + 40);
+        if (last < first || last >= s->sectors) continue;
+        auto* part = new Partition(s, first, last - first + 1);
+        if (!try_mount(part, s->slot, number)) delete part;
+    }
     return true;
 }
 
 void mount_partitions(Stick* s) {
+    g_mounted = 0;
+    g_exfat = g_ntfs = false;
     uint8_t mbr[512];
     if (!s->read(0, 1, mbr)) return;
+    if (mount_gpt(s)) return;
     // Файлова система на всю флешку (без таблиці розділів)?
     if (try_mount(s, s->slot, 0)) return;
     if (mbr[510] != 0x55 || mbr[511] != 0xAA) return;
@@ -192,7 +236,7 @@ bool probe(usb::Device* d) {
     mount_partitions(s);
 
     // Підпис: "flash drive usb0, 7633 MB"
-    char note[48];
+    char note[64];
     int n = 0;
     const char* a = "flash drive usb";
     for (; *a; ++a) note[n++] = *a;
@@ -203,6 +247,9 @@ bool probe(usb::Device* d) {
     do { digits[k++] = char('0' + mb % 10); mb /= 10; } while (mb && k < 20);
     while (k && n < 40) note[n++] = digits[--k];
     note[n++] = ' '; note[n++] = 'M'; note[n++] = 'B';
+    const char* tail = g_mounted ? "" : g_exfat ? ", exFAT: not yet" : g_ntfs ? ", NTFS: not supported"
+                                 : ", no FAT32/ext2 found";
+    for (; *tail && n < 62; ++tail) note[n++] = *tail;
     note[n] = 0;
     usb::set_note(d, note);
     return true;

@@ -82,7 +82,7 @@ struct Device {
     int ep_count;
     uint8_t config[512];
     uint16_t config_len;
-    char note[48];
+    char note[64];
 };
 }  // namespace usb
 
@@ -359,7 +359,7 @@ void enumerate(Controller& c, uint32_t port) {
     d->port = uint8_t(port);
     d->maxp0 = 64;
     d->info.port = uint8_t(port);
-    copy_str(d->note, "", 48);
+    copy_str(d->note, "", 64);
     lock(c);
     d->ep0 = new_qh(c, 0 | QH_HIGH_SPEED | QH_TOGGLE_CTL | (64u << 16), 1u << 30);
     unlock(c);
@@ -632,6 +632,6 @@ bool clear_halt(Device* d, uint8_t ep) {
     return r >= 0;
 }
 
-void set_note(Device* d, const char* note) { ehci::copy_str(d->note, note, 48); }
+void set_note(Device* d, const char* note) { ehci::copy_str(d->note, note, 64); }
 
 }  // namespace usb
