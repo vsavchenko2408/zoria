@@ -7,6 +7,7 @@
 #include "timer.hpp"
 #include "console.hpp"
 #include "mouse.hpp"
+#include "ehci.hpp"
 
 // Регістри і біти звірені з Linux: drivers/usb/host/uhci-hcd.h, pci-quirks.c,
 // include/linux/usb/ehci_def.h. Запити USB — зі специфікації USB 2.0, розділ 9.
@@ -71,7 +72,6 @@ struct Uhci {
 constexpr int kMaxUhci = 8;
 Uhci g_uhci[kMaxUhci];
 int g_uhci_count = 0;
-int g_ehci_count = 0;
 uint8_t g_next_addr = 1;
 
 uint32_t phys_of(const Uhci& c, const volatile void* p) {
@@ -82,53 +82,6 @@ void copy_note(char* dst, const char* s) {
     int i = 0;
     for (; s[i] && i < 39; ++i) dst[i] = s[i];
     dst[i] = 0;
-}
-
-// ---- EHCI: забрати в BIOS, зупинити і віддати всі порти компаньйонам UHCI -------------
-constexpr uint64_t kEhciVirt = 0xFFFFD00000800000ull;
-
-void take_ehci(uint8_t bus, uint8_t dev, uint8_t fn) {
-    const uint64_t bar = pci::read32(bus, dev, fn, 0x10) & ~0xFull;
-    if (!bar) return;
-    pci::write32(bus, dev, fn, 0x04, pci::read32(bus, dev, fn, 0x04) | 0x06);
-    const uint64_t virt = kEhciVirt + uint64_t(g_ehci_count) * 0x2000;
-    vmm::map_page(virt, bar & ~0xFFFull, vmm::Writable | vmm::NoCache | vmm::WriteThrough | vmm::NoExecute);
-    vmm::map_page(virt + 0x1000, (bar & ~0xFFFull) + 0x1000, vmm::Writable | vmm::NoCache | vmm::WriteThrough | vmm::NoExecute);
-    auto* base = reinterpret_cast<volatile uint8_t*>(virt + (bar & 0xFFF));
-    ++g_ehci_count;
-
-    const uint8_t caplen = base[0];
-    auto* op = reinterpret_cast<volatile uint32_t*>(base + caplen);
-    const uint32_t hcc = *reinterpret_cast<volatile uint32_t*>(base + 8);
-
-    // Розширені можливості: запис 1 — "USB Legacy Support" (семафори BIOS/ОС).
-    uint8_t off = uint8_t((hcc >> 8) & 0xFF);
-    for (int guard = 0; off && guard < 64; ++guard) {
-        uint32_t cap = pci::read32(bus, dev, fn, off);
-        if ((cap & 0xFF) == 1) {
-            if (cap & (1u << 16)) {                                   // BIOS тримає контролер
-                pci::write32(bus, dev, fn, off, cap | (1u << 24));    // просимо віддати (OS semaphore)
-                for (int ms = 0; ms < 1000 && (pci::read32(bus, dev, fn, off) & (1u << 16)); ms += 10)
-                    sched::sleep_ms(10);
-                cap = pci::read32(bus, dev, fn, off);
-                if (cap & (1u << 16)) pci::write32(bus, dev, fn, off, cap & ~(1u << 16));  // не віддав — забираємо
-            }
-            pci::write32(bus, dev, fn, off + 4, 0);                   // жодних SMI від EHCI
-        }
-        off = uint8_t((cap >> 8) & 0xFF);
-    }
-
-    op[0] = op[0] & ~1u;                                              // USBCMD.Run = 0
-    for (int i = 0; i < 20 && !(op[1] & (1u << 12)); ++i) sched::sleep_ms(1);   // USBSTS.HCHalted
-    op[2] = 0;                                                        // USBINTR
-    op[1] = 0x3F;                                                     // скинути статус
-    op[0x40 / 4] = 0;                                                 // CONFIGFLAG=0: порти — до UHCI
-    // І явно для кожного порту: PORT_OWNER=1 (компаньйон), не чіпаючи бітів "запис 1 — скинути".
-    const uint32_t nports = *reinterpret_cast<volatile uint32_t*>(base + 4) & 0xF;   // HCSPARAMS.N_PORTS
-    for (uint32_t i = 0; i < nports; ++i) {
-        volatile uint32_t& portsc = op[0x44 / 4 + i];
-        portsc = (portsc & ~0x2Au) | (1u << 13) | (1u << 12);         // RWC: CSC|PEC|OCC = 0x2A
-    }
 }
 
 // ---- Передачі -------------------------------------------------------------------------
@@ -346,7 +299,9 @@ void usb_thread(void*) {
     for (int i = 0; i < g_uhci_count; ++i)
         for (int p = 0; p < 2; ++p)
             if (io::inw(port_reg(g_uhci[i], p)) & PORT_CCS) attach(g_uhci[i], p);
+    print_status();                                     // у системний журнал
     for (unsigned tick = 0;; ++tick) {
+        if (tick % 50 == 0) ehci::poll();               // флешки, Wi-Fi: підключили/відключили?
         for (int i = 0; i < g_uhci_count; ++i) {
             Uhci& c = g_uhci[i];
             for (int p = 0; p < 2; ++p) poll_mouse(c, p);
@@ -374,7 +329,7 @@ void scan_controllers() {
                     const uint32_t id = pci::read32(uint8_t(bus), dev, fn, 0);
                     if ((id & 0xFFFF) == 0xFFFF) { if (fn == 0) break; continue; }
                     const uint32_t cls = pci::read32(uint8_t(bus), dev, fn, 0x08) >> 8;
-                    if (pass == 0 && cls == 0x0C0320) take_ehci(uint8_t(bus), dev, fn);
+                    if (pass == 0 && cls == 0x0C0320) ehci::init(uint8_t(bus), dev, fn);
                     if (pass == 1 && cls == 0x0C0300 && g_uhci_count < kMaxUhci) {
                         Uhci& c = g_uhci[g_uhci_count];
                         c = Uhci{};
@@ -391,8 +346,9 @@ void scan_controllers() {
 void start() { sched::spawn("usb", usb_thread, nullptr, true); }
 
 void print_status() {
-    console.print("USB: ").dec(uint64_t(g_uhci_count)).print(" UHCI controllers, ")
-           .dec(uint64_t(g_ehci_count)).print(" EHCI (ports given to UHCI)\n");
+    console.print("USB: ").dec(uint64_t(ehci::count())).print(" EHCI (USB 2.0), ")
+           .dec(uint64_t(g_uhci_count)).print(" UHCI (USB 1.1)\n");
+    ehci::print_status();
     for (int i = 0; i < g_uhci_count; ++i) {
         const Uhci& c = g_uhci[i];
         for (int p = 0; p < 2; ++p) {

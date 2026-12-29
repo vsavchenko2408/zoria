@@ -20,10 +20,11 @@ done  v0.16 Zoria menu and Settings window
 done  v0.17 file manager, autostart settings
 done  v0.18 network stack (tested in QEMU), /home
 done  v0.19 taskbar of open programs, network icon and menu
+done  v0.20 USB 2.0 (EHCI), USB flash drives (read FAT32/ext2)
 
 next  object shell: commands pass tables, not text
 next  sandbox: programs see only what they are given
 next  port C/C++ programs
-next  USB 2.0, USB Wi-Fi (RTL8188EU), WPA2, browser
+next  USB Wi-Fi (RTL8188EU), WPA2, browser
 next  SD card reader (SDXC, exFAT)
 next  C++ compiler

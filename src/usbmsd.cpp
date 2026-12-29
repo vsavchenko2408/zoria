@@ -1,0 +1,224 @@
+// USB Mass Storage, Bulk-Only Transport (специфікація USB MSC BOT 1.0) з командами SCSI:
+// INQUIRY, TEST UNIT READY, REQUEST SENSE, READ CAPACITY(10), READ(10), WRITE(10).
+#include "usbmsd.hpp"
+#include "usbdev.hpp"
+#include "block.hpp"
+#include "fatfs.hpp"
+#include "ext2fs.hpp"
+#include "vfs.hpp"
+#include "scheduler.hpp"
+#include "console.hpp"
+
+namespace usbmsd {
+
+namespace {
+
+constexpr uint32_t kCbwSig = 0x43425355, kCswSig = 0x53425355;   // "USBC", "USBS"
+
+void put32(uint8_t* p, uint32_t v) { p[0] = uint8_t(v); p[1] = uint8_t(v >> 8); p[2] = uint8_t(v >> 16); p[3] = uint8_t(v >> 24); }
+uint32_t get32(const uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (uint32_t(p[3]) << 24); }
+uint32_t be32(const uint8_t* p) { return (uint32_t(p[0]) << 24) | (p[1] << 16) | (p[2] << 8) | p[3]; }
+
+class Stick : public BlockDevice {
+public:
+    usb::Device* dev = nullptr;
+    uint8_t ep_in = 0, ep_out = 0, iface = 0;
+    uint32_t tag = 1;
+    uint64_t sectors = 0;
+    int slot = -1;
+    char vendor[9] = {}, product[17] = {};
+
+    // Одна команда SCSI. dir_in — дані від пристрою. Повертає true, якщо статус "добре".
+    bool command(const uint8_t* cb, uint8_t cb_len, void* data, uint32_t len, bool dir_in, uint32_t timeout_ms = 5000) {
+        if (usb::gone(dev)) return false;
+        uint8_t cbw[31] = {};
+        put32(cbw, kCbwSig);
+        put32(cbw + 4, tag);
+        put32(cbw + 8, len);
+        cbw[12] = dir_in ? 0x80 : 0x00;
+        cbw[13] = 0;                     // LUN 0
+        cbw[14] = cb_len;
+        for (int i = 0; i < cb_len; ++i) cbw[15 + i] = cb[i];
+        if (usb::bulk(dev, ep_out, cbw, 31, 1000) != 31) { recover(); return false; }
+
+        if (len) {
+            const int r = usb::bulk(dev, dir_in ? ep_in : ep_out, data, len, timeout_ms);
+            if (r == usb::kStall) usb::clear_halt(dev, dir_in ? ep_in : ep_out);   // далі все одно читаємо CSW
+            else if (r < 0) { recover(); return false; }
+        }
+
+        uint8_t csw[13];
+        int r = usb::bulk(dev, ep_in, csw, 13, 2000);
+        if (r == usb::kStall) { usb::clear_halt(dev, ep_in); r = usb::bulk(dev, ep_in, csw, 13, 2000); }
+        if (r != 13 || get32(csw) != kCswSig || get32(csw + 4) != tag) { recover(); ++tag; return false; }
+        ++tag;
+        if (csw[12] == 2) { recover(); return false; }       // phase error
+        return csw[12] == 0;
+    }
+
+    // Reset Recovery (BOT 5.3.4): скидання класу і зняття STALL з обох ендпоінтів.
+    void recover() {
+        usb::control(dev, 0x21, 0xFF, 0, iface, nullptr, 0, 1000);
+        usb::clear_halt(dev, ep_in);
+        usb::clear_halt(dev, ep_out);
+    }
+
+    bool read(uint64_t lba, uint32_t count, void* buf) override {
+        auto* p = static_cast<uint8_t*>(buf);
+        while (count) {
+            const uint32_t n = count > 32 ? 32 : count;      // 16 КБ за команду
+            uint8_t cb[10] = {0x28, 0, uint8_t(lba >> 24), uint8_t(lba >> 16), uint8_t(lba >> 8), uint8_t(lba),
+                              0, uint8_t(n >> 8), uint8_t(n), 0};
+            if (lba + n > sectors || !retry(cb, p, n * 512, true)) return false;
+            p += n * 512; lba += n; count -= n;
+        }
+        return true;
+    }
+
+    bool write(uint64_t lba, uint32_t count, const void* buf) override {
+        auto* p = static_cast<const uint8_t*>(buf);
+        while (count) {
+            const uint32_t n = count > 32 ? 32 : count;
+            uint8_t cb[10] = {0x2A, 0, uint8_t(lba >> 24), uint8_t(lba >> 16), uint8_t(lba >> 8), uint8_t(lba),
+                              0, uint8_t(n >> 8), uint8_t(n), 0};
+            if (lba + n > sectors || !retry(cb, const_cast<uint8_t*>(p), n * 512, false)) return false;
+            p += n * 512; lba += n; count -= n;
+        }
+        return true;
+    }
+
+    uint64_t sector_count() const override { return sectors; }
+
+private:
+    bool retry(const uint8_t* cb, void* data, uint32_t len, bool in) {
+        for (int i = 0; i < 3; ++i) {
+            if (command(cb, 10, data, len, in)) return true;
+            if (usb::gone(dev)) return false;
+            sense();
+        }
+        return false;
+    }
+
+public:
+    void sense() {
+        uint8_t cb[6] = {0x03, 0, 0, 0, 18, 0}, buf[18];
+        command(cb, 6, buf, 18, true);
+    }
+};
+
+constexpr int kMaxSticks = 4;
+Stick* g_sticks[kMaxSticks] = {};
+
+void mount_name(char* out, int slot, int part) {
+    // usb0 або usb0p1
+    int n = 0;
+    out[n++] = 'u'; out[n++] = 's'; out[n++] = 'b'; out[n++] = char('0' + slot);
+    if (part > 0) { out[n++] = 'p'; out[n++] = char('0' + part); }
+    out[n] = 0;
+}
+
+bool try_mount(BlockDevice* part, int slot, int number) {
+    vfs::FileSystem* fs = FatFs::try_mount(part);
+    if (!fs) fs = Ext2Fs::try_mount(part);
+    if (!fs) return false;
+    char name[8];
+    mount_name(name, slot, number);
+    vfs::mount(name, fs);
+    return true;
+}
+
+void mount_partitions(Stick* s) {
+    uint8_t mbr[512];
+    if (!s->read(0, 1, mbr)) return;
+    // Файлова система на всю флешку (без таблиці розділів)?
+    if (try_mount(s, s->slot, 0)) return;
+    if (mbr[510] != 0x55 || mbr[511] != 0xAA) return;
+    for (int i = 0; i < 4; ++i) {
+        const uint8_t* e = mbr + 446 + i * 16;
+        const uint32_t first = get32(e + 8), count = get32(e + 12);
+        if (!e[4] || !count || e[4] == 0xEE) continue;       // порожній або GPT-захисний
+        auto* part = new Partition(s, first, count);
+        if (!try_mount(part, s->slot, i + 1)) delete part;
+    }
+}
+
+} // namespace
+
+bool probe(usb::Device* d) {
+    // Інтерфейс класу 8 (Mass Storage), підклас 6 (SCSI), протокол 0x50 (Bulk-Only).
+    uint16_t len = 0;
+    const uint8_t* cfg = usb::config(d, len);
+    int iface = -1;
+    uint8_t ep_in = 0, ep_out = 0;
+    bool ours = false;
+    for (int i = 0; i + 1 < len && cfg[i] >= 2; i += cfg[i]) {
+        if (cfg[i + 1] == 4 && i + 8 < len) {
+            ours = cfg[i + 5] == 8 && cfg[i + 6] == 6 && cfg[i + 7] == 0x50;
+            if (ours && iface < 0) iface = cfg[i + 2];
+        } else if (cfg[i + 1] == 5 && ours && i + 3 < len && (cfg[i + 3] & 3) == 2) {   // bulk
+            if (cfg[i + 2] & 0x80) { if (!ep_in) ep_in = cfg[i + 2]; }
+            else if (!ep_out) ep_out = cfg[i + 2];
+        }
+    }
+    if (iface < 0 || !ep_in || !ep_out) return false;
+
+    int slot = -1;
+    for (int i = 0; i < kMaxSticks; ++i) if (!g_sticks[i]) { slot = i; break; }
+    if (slot < 0) { usb::set_note(d, "flash drive (too many)"); return false; }
+
+    auto* s = new Stick;
+    s->dev = d; s->ep_in = ep_in; s->ep_out = ep_out; s->iface = uint8_t(iface); s->slot = slot;
+    usb::set_note(d, "flash drive: starting");
+
+    uint8_t inq[36] = {};
+    const uint8_t inquiry[6] = {0x12, 0, 0, 0, 36, 0};
+    if (!s->command(inquiry, 6, inq, 36, true)) { usb::set_note(d, "flash drive: INQUIRY failed"); delete s; return true; }
+    for (int i = 0; i < 8; ++i) s->vendor[i] = char(inq[8 + i]);
+    for (int i = 0; i < 16; ++i) s->product[i] = char(inq[16 + i]);
+
+    // Готовність: деякі флешки перші секунди відповідають "не готова".
+    const uint8_t tur[6] = {0, 0, 0, 0, 0, 0};
+    for (int i = 0; i < 20 && !s->command(tur, 6, nullptr, 0, false); ++i) { s->sense(); sched::sleep_ms(100); }
+
+    uint8_t cap[8] = {};
+    const uint8_t read_cap[10] = {0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    bool got = false;
+    for (int i = 0; i < 3 && !got; ++i) { got = s->command(read_cap, 10, cap, 8, true); if (!got) s->sense(); }
+    if (!got) { usb::set_note(d, "flash drive: no capacity"); delete s; return true; }
+    if (be32(cap + 4) != 512) { usb::set_note(d, "flash drive: sector size not 512"); delete s; return true; }
+    s->sectors = uint64_t(be32(cap)) + 1;
+
+    g_sticks[slot] = s;
+    mount_partitions(s);
+
+    // Підпис: "flash drive usb0, 7633 MB"
+    char note[48];
+    int n = 0;
+    const char* a = "flash drive usb";
+    for (; *a; ++a) note[n++] = *a;
+    note[n++] = char('0' + slot);
+    note[n++] = ','; note[n++] = ' ';
+    uint64_t mb = s->sectors / 2048;
+    char digits[20]; int k = 0;
+    do { digits[k++] = char('0' + mb % 10); mb /= 10; } while (mb && k < 20);
+    while (k && n < 40) note[n++] = digits[--k];
+    note[n++] = ' '; note[n++] = 'M'; note[n++] = 'B';
+    note[n] = 0;
+    usb::set_note(d, note);
+    return true;
+}
+
+void detach(usb::Device* d) {
+    for (int i = 0; i < kMaxSticks; ++i) {
+        Stick* s = g_sticks[i];
+        if (!s || s->dev != d) continue;
+        char name[8];
+        mount_name(name, i, 0);
+        vfs::unmount_prefix(name);
+        // Файлові системи можуть ще тримати вказівник на флешку: об'єкт не знищуємо,
+        // а читання вже повертатимуть помилку (пристрій позначено як від'єднаний).
+        g_sticks[i] = nullptr;
+    }
+}
+
+} // namespace usbmsd
