@@ -119,6 +119,8 @@ void mount_name(char* out, int slot, int part) {
 
 uint64_t get64(const uint8_t* p) { return get32(p) | (uint64_t(get32(p + 4)) << 32); }
 
+Event g_event = nullptr;
+char g_first_mount[8];
 int g_mounted = 0;          // скільки розділів підмонтовано під час останнього probe
 bool g_exfat = false, g_ntfs = false;
 
@@ -137,6 +139,7 @@ bool try_mount(BlockDevice* part, int slot, int number) {
     char name[8];
     mount_name(name, slot, number);
     vfs::mount(name, fs);
+    if (!g_mounted) for (int i = 0; i < 8; ++i) g_first_mount[i] = name[i];
     ++g_mounted;
     return true;
 }
@@ -170,6 +173,7 @@ bool mount_gpt(Stick* s) {
 
 void mount_partitions(Stick* s) {
     g_mounted = 0;
+    g_first_mount[0] = 0;
     g_exfat = g_ntfs = false;
     uint8_t mbr[512];
     if (!s->read(0, 1, mbr)) return;
@@ -252,6 +256,12 @@ bool probe(usb::Device* d) {
     for (; *tail && n < 62; ++tail) note[n++] = *tail;
     note[n] = 0;
     usb::set_note(d, note);
+    if (g_event) {
+        // Для сповіщення: "7450 MB" або причина, чому не відкрилась.
+        const char* detail = note;
+        for (const char* p = note; *p; ++p) if (*p == ',' && p[1] == ' ') { detail = p + 2; break; }
+        g_event(slot, true, g_first_mount, detail);
+    }
     return true;
 }
 
@@ -265,7 +275,10 @@ void detach(usb::Device* d) {
         // Файлові системи можуть ще тримати вказівник на флешку: об'єкт не знищуємо,
         // а читання вже повертатимуть помилку (пристрій позначено як від'єднаний).
         g_sticks[i] = nullptr;
+        if (g_event) g_event(i, false, "", "");
     }
 }
+
+void set_event_handler(Event handler) { g_event = handler; }
 
 } // namespace usbmsd

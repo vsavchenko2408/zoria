@@ -353,6 +353,8 @@ void detach(Controller& c, uint32_t port) {
     copy_str(c.port_note[port], "empty", 40);
 }
 
+bool reset_port(Controller& c, uint32_t port);
+
 void enumerate(Controller& c, uint32_t port) {
     auto* d = new usb::Device{};
     d->hc = &c;
@@ -369,7 +371,13 @@ void enumerate(Controller& c, uint32_t port) {
     uint8_t buf[512];
     auto fail = [&](const char* why) { copy_str(c.port_note[port], why, 40); };
     // Перші 8 байтів дескриптора пристрою (розмір пакета ендпоінта 0), потім адреса.
-    if (do_control(d, 0x80, 6, 0x0100, 0, buf, 8, 500) < 8) return fail("high speed: no answer");
+    // Деякі пристрої після скидання "прокидаються" повільніше — тоді ще одна спроба.
+    if (do_control(d, 0x80, 6, 0x0100, 0, buf, 8, 500) < 8) {
+        sched::sleep_ms(100);
+        if (!reset_port(c, port)) return fail("high speed: port disabled");
+        sched::sleep_ms(100);
+        if (do_control(d, 0x80, 6, 0x0100, 0, buf, 8, 1000) < 8) return fail("high speed: no answer");
+    }
     d->maxp0 = buf[7] ? buf[7] : 64;
     d->ep0->info1 = (d->ep0->info1 & ~(0x7FFu << 16)) | (uint32_t(d->maxp0) << 16);
     const uint8_t addr = c.next_address < 127 ? c.next_address++ : 1;
@@ -426,7 +434,7 @@ void connect(Controller& c, uint32_t port) {
         else copy_str(c.port_note[port], "empty", 40);
         return;
     }
-    sched::sleep_ms(10);
+    sched::sleep_ms(20);                                  // відновлення після скидання (TRSTRCY 10 мс + запас)
     enumerate(c, port);
 }
 

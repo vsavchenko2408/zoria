@@ -13,6 +13,7 @@
 #include "shell.hpp"
 #include "vfs.hpp"
 #include "net.hpp"
+#include "usbmsd.hpp"
 
 namespace apps {
 
@@ -419,6 +420,39 @@ int network_popup(gui::Desktop::PopupItem* items, int max) {
     return n;
 }
 
+// ---- Флешки: сповіщення і відкриття у Files ------------------------------------------
+char g_stick_mount[4][8];
+
+void open_stick(int slot) {
+    if (slot < 0 || slot >= 4 || !g_stick_mount[slot][0]) return;
+    char path[16] = "/";
+    for (int i = 0; g_stick_mount[slot][i] && i < 8; ++i) path[1 + i] = g_stick_mount[slot][i], path[2 + i] = 0;
+    char args[32] = "files ";
+    int n = 6;
+    for (int i = 0; path[i]; ++i) args[n++] = path[i];
+    args[n] = 0;
+    shell::spawn_detached("/initrd/bin/files", args, "/home");
+}
+
+void stick_event(int slot, bool added, const char* mount, const char* detail) {
+    if (slot < 0 || slot >= 4) return;
+    if (!added) {
+        g_stick_mount[slot][0] = 0;
+        gui::desktop.notify("Flash drive removed", "You can plug in another one.");
+        return;
+    }
+    int i = 0;
+    for (; mount[i] && i < 7; ++i) g_stick_mount[slot][i] = mount[i];
+    g_stick_mount[slot][i] = 0;
+    char text[64];
+    int n = 0;
+    auto put = [&](const char* s) { for (; *s && n < 63; ++s) text[n++] = *s; };
+    if (mount[0]) { put("/"); put(mount); put(", "); put(detail); put(" - click to open"); }
+    else put(detail);
+    text[n] = 0;
+    gui::desktop.notify("Flash drive connected", text, mount[0] ? open_stick : nullptr, slot);
+}
+
 int network_state() {
     const net::Config c = net::config();
     if (!c.device) return 0;
@@ -454,6 +488,7 @@ void start_desktop(Framebuffer* screen) {
     gui::desktop.add_menu_item("Power off", menu_poweroff);
     gui::desktop.set_network_popup(network_popup);
     gui::desktop.set_network_state(network_state);
+    usbmsd::set_event_handler(stick_event);
 
     // Системний журнал більше не малює на екран (там тепер робочий стіл).
     g_log_surface = Framebuffer(new uint32_t[912 * 640], 912, 640, 912 * 4);

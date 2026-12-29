@@ -1,3 +1,6 @@
+# Файли, які не потрібні в репозиторії
+.DS_Store
+limine/.DS_Store
 build/
 *.iso
-limine/.DS_Store
+*.o

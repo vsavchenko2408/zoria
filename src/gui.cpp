@@ -1,5 +1,6 @@
 #include "lock.hpp"
 #include "gui.hpp"
+#include "timer.hpp"
 #include "rtc.hpp"
 #include "acpi.hpp"
 
@@ -295,6 +296,46 @@ void Desktop::open_network_popup() {
     render_popup(p);
 }
 
+// ---- Сповіщення -------------------------------------------------------------------------
+void Desktop::notify(const char* title, const char* text, ActionArg click, int arg) {
+    IrqGuard guard;
+    int i = 0;
+    for (; title[i] && i < 47; ++i) toast_.title[i] = title[i];
+    toast_.title[i] = 0;
+    for (i = 0; text[i] && i < 63; ++i) toast_.text[i] = text[i];
+    toast_.text[i] = 0;
+    toast_.click = click;
+    toast_.arg = arg;
+    toast_.pending = true;                    // намалює update() у потоці робочого столу
+}
+
+Rect Desktop::toast_rect() const {
+    const int64_t w = 380, h = 66;
+    return {int64_t(screen_->width()) - w - 12, int64_t(screen_->height()) - h - 12, w, h};
+}
+
+void Desktop::render_toast() {
+    const Rect r = toast_rect();
+    if (toast_.buf.width() != uint64_t(r.w)) toast_.buf = make_buffer(r.w, r.h);
+    Framebuffer& b = toast_.buf;
+    b.fill(Color{34, 30, 52});
+    b.fill_rect(0, 0, 4, r.h, {255, 140, 60});                       // помаранчева смужка зліва
+    b.fill_rect(0, 0, r.w, 1, {90, 84, 120});
+    b.fill_rect(0, r.h - 1, r.w, 1, {90, 84, 120});
+    b.fill_rect(r.w - 1, 0, 1, r.h, {90, 84, 120});
+    b.draw_text(16, 12, toast_.title, {255, 255, 255}, 2);
+    b.draw_text(16, 42, toast_.text, {200, 195, 225}, 1);
+    toast_.shown = true;
+    toast_.until = timer::ticks() + 600;                               // 6 секунд
+    invalidate(r);
+}
+
+void Desktop::hide_toast() {
+    if (!toast_.shown) return;
+    toast_.shown = false;
+    invalidate(toast_rect());
+}
+
 // ---- Панель програм і трей --------------------------------------------------------------
 int64_t Desktop::tray_left() const {
     const int64_t clock_x = int64_t(wallpaper_.width()) - 8 * 2 * 8 - 16;
@@ -452,6 +493,11 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
     const bool pressed = left_now && !left_before;
     if (popup_mouse(menu_, pressed)) return;
     if (popup_mouse(netpop_, pressed)) { draw_tray_network(); return; }
+    if (pressed && toast_.shown && toast_rect().contains(mx_, my_)) {   // клік по сповіщенню
+        if (toast_.click && deferred_count_ < kMaxDeferred) deferred_[deferred_count_++] = {nullptr, toast_.click, toast_.arg};
+        hide_toast();
+        return;
+    }
     if (pressed && my_ < kTopBarH) {
         if (mx_ < kMenuButtonW && menu_.count) {         // кнопка "Zoria"
             menu_.x = 8; menu_.w = 264;
@@ -536,6 +582,7 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
 void Desktop::on_second() {
     IrqGuard guard; // захист від втручання інших потоків
     draw_clock();
+    if (toast_.shown && timer::ticks() > toast_.until) hide_toast();
     if (net_state_ && net_state_() != net_state_drawn_) draw_tray_network();
     for (int i = 0; i < count_; ++i) windows_[i]->on_second();
 }
@@ -556,7 +603,8 @@ void Desktop::update() {
     }
 
     IrqGuard guard; // захист від втручання інших потоків
-    if (taskbar_signature() != task_sig_) draw_taskbar();   // вікна відкрились/закрились/згорнулись
+    if (taskbar_signature() != task_sig_) draw_taskbar();
+    if (toast_.pending) { toast_.pending = false; render_toast(); }   // вікна відкрились/закрились/згорнулись
     // Зібрати зміни всередині вікон.
     for (int i = 0; i < count_; ++i) {
         Window* w = windows_[i];
@@ -607,7 +655,16 @@ void Desktop::compose(const Rect& area) {
                 copy_pixels(back_.row(y) + part.x, pp->buf.row(y - m.y) + (part.x - m.x), part.w);
     }
 
-    // 4. Курсор поверх усього.
+    // 4. Сповіщення.
+    if (toast_.shown) {
+        const Rect t = toast_rect();
+        const Rect part = t.intersect(r);
+        if (!part.empty())
+            for (int64_t y = part.y; y < part.y + part.h; ++y)
+                copy_pixels(back_.row(y) + part.x, toast_.buf.row(y - t.y) + (part.x - t.x), part.w);
+    }
+
+    // 5. Курсор поверх усього.
     for (int cy = 0; cy < kCursorH; ++cy) {
         const int64_t y = my_ + cy;
         if (y < r.y || y >= r.y + r.h) continue;

@@ -98,6 +98,10 @@ public:
     struct PopupItem { char label[48]; ActionArg fn; int arg; bool enabled; bool separator; };
     using PopupFill = int (*)(PopupItem* items, int max);
     void set_network_popup(PopupFill fill) { net_fill_ = fill; }
+    // Сповіщення в правому нижньому куті (можна викликати з будь-якого потоку).
+    // Клік по ньому виконує click(arg), якщо click задано.
+    void notify(const char* title, const char* text, ActionArg click = nullptr, int arg = 0);
+
     using TrayState = int (*)();   // 0 — немає мережі, 1 — є пристрій без з'єднання, 2..5 — сила сигналу
     void set_network_state(TrayState f) { net_state_ = f; }
 
@@ -130,6 +134,18 @@ private:
     void close_popup(Popup& p);
     bool popup_mouse(Popup& p, bool pressed);   // true — подію з'їло меню
     void open_network_popup();
+
+    // Сповіщення.
+    Rect toast_rect() const;
+    void render_toast();
+    void hide_toast();
+    struct Toast {
+        char title[48], text[64];
+        ActionArg click; int arg;
+        bool pending, shown;
+        uint64_t until;          // тик, коли сховати
+        Framebuffer buf;
+    } toast_{};
 
     // Панель запущених програм і трей.
     void draw_taskbar();

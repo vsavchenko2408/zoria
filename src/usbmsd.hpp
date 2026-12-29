@@ -9,4 +9,9 @@ namespace usbmsd {
 bool probe(usb::Device* d);     // наш пристрій? — підготувати і підмонтувати
 void detach(usb::Device* d);    // флешку витягли — прибрати точки монтування
 
+// Сповіщення для робочого столу: флешку вставили (mount — перша точка монтування або "",
+// detail — розмір чи причина, чому не відкрилась) або витягли.
+using Event = void (*)(int slot, bool added, const char* mount, const char* detail);
+void set_event_handler(Event handler);
+
 } // namespace usbmsd
