@@ -6,6 +6,7 @@
 #include <uacpi/namespace.h>
 #include <uacpi/opregion.h>
 #include <uacpi/resources.h>
+#include <uacpi/notify.h>
 #include "io.hpp"
 #include "cpufreq.hpp"
 #include "power.hpp"
@@ -263,10 +264,56 @@ void refresh() {
 }
 
 // ---- Яскравість через ACPI: метод _BCM пристрою екрана, рівні — у _BCL ----------------
+// На SL500 _BCM передає рівень контролеру EC. Клавіші Fn+Home/End BIOS лише повідомляє
+// системі (Notify 0x86 "яскравіше" / 0x87 "темніше", специфікація ACPI, додаток B) —
+// змінити яскравість має сама ОС.
 uacpi_namespace_node* g_lcd = nullptr;
-uint64_t g_bcl[32];
+uint64_t g_bcl[32];          // рівні за зростанням, без повторів
 int g_bcl_count = 0;
-int g_bcl_current = -1;
+volatile int g_bcl_current = -1;
+uacpi_status g_bcm_status = UACPI_STATUS_OK;
+volatile uint64_t g_notify_count = 0, g_notify_last = 0;
+
+bool set_level(int i) {
+    if (!g_lcd || i < 0 || i >= g_bcl_count) return false;
+    uacpi_object* arg = uacpi_object_create_integer(g_bcl[i]);
+    if (!arg) return false;
+    uacpi_object_array args{&arg, 1};
+    g_bcm_status = uacpi_eval(g_lcd, "_BCM", &args, nullptr);
+    uacpi_object_unref(arg);
+    if (g_bcm_status != UACPI_STATUS_OK) return false;
+    g_bcl_current = i;
+    return true;
+}
+
+int nearest_level(uint64_t value) {
+    int best = 0;
+    for (int i = 1; i < g_bcl_count; ++i) {
+        const uint64_t d = g_bcl[i] > value ? g_bcl[i] - value : value - g_bcl[i];
+        const uint64_t bd = g_bcl[best] > value ? g_bcl[best] - value : value - g_bcl[best];
+        if (d < bd) best = i;
+    }
+    return best;
+}
+
+int current_level() {
+    if (g_bcl_current >= 0) return g_bcl_current;
+    uacpi_u64 cur = 0;
+    // Спитати BIOS один раз (_BQC читає EC), далі рахуємо самі.
+    if (uacpi_eval_simple_integer(g_lcd, "_BQC", &cur) == UACPI_STATUS_OK) g_bcl_current = nearest_level(cur);
+    else g_bcl_current = g_bcl_count - 1;       // невідомо — вважаємо, що на максимумі
+    return g_bcl_current;
+}
+
+uacpi_status backlight_notify(uacpi_handle, uacpi_namespace_node*, uacpi_u64 value) {
+    g_notify_count = g_notify_count + 1;
+    g_notify_last = value;
+    if (!g_bcl_count) return UACPI_STATUS_OK;
+    const int cur = current_level();
+    if (value == 0x86 && cur + 1 < g_bcl_count) set_level(cur + 1);
+    if (value == 0x87 && cur > 0) set_level(cur - 1);
+    return UACPI_STATUS_OK;
+}
 
 void find_backlight() {
     uacpi_namespace_for_each_child(uacpi_namespace_root(), [](void*, uacpi_namespace_node* n, uacpi_u32) {
@@ -278,13 +325,38 @@ void find_backlight() {
         uacpi_object_array a;
         if (uacpi_eval_simple_package(dev, "_BCL", &obj) == UACPI_STATUS_OK &&
             uacpi_object_get_package(obj, &a) == UACPI_STATUS_OK && a.count > 2) {
-            // Перші два числа — "від мережі" і "від батареї", далі — усі рівні.
-            for (uacpi_size i = 2; i < a.count && g_bcl_count < 32; ++i) g_bcl[g_bcl_count++] = pkg_int(a, i);
+            // Перші два числа — рівні "від мережі" і "від батареї", далі — усі рівні.
+            // Порядок у BIOS буває довільним (баг kernel.org 12037 саме про це) — сортуємо.
+            for (uacpi_size i = 2; i < a.count && g_bcl_count < 32; ++i) {
+                const uint64_t v = pkg_int(a, i);
+                int k = g_bcl_count;
+                bool dup = false;
+                for (int j = 0; j < g_bcl_count; ++j) if (g_bcl[j] == v) dup = true;
+                if (dup) continue;
+                while (k > 0 && g_bcl[k - 1] > v) { g_bcl[k] = g_bcl[k - 1]; --k; }
+                g_bcl[k] = v;
+                ++g_bcl_count;
+            }
             g_lcd = dev;
         }
         if (obj) uacpi_object_unref(obj);
         return UACPI_ITERATION_DECISION_CONTINUE;
     }, nullptr, UACPI_OBJECT_METHOD_BIT, UACPI_MAX_DEPTH_ANY, nullptr);
+    if (!g_lcd) return;
+
+    // Сповіщення про клавіші приходять на екран (LCD) або на відеокарту — слухаємо обидва.
+    uacpi_namespace_node* vga = uacpi_namespace_node_parent(g_lcd);
+    uacpi_install_notify_handler(g_lcd, backlight_notify, nullptr);
+    if (vga) {
+        uacpi_install_notify_handler(vga, backlight_notify, nullptr);
+        // _DOS(0): ОС сама керує яскравістю за клавішами (як робить Linux за замовчуванням).
+        uacpi_object* arg = uacpi_object_create_integer(0);
+        if (arg) {
+            uacpi_object_array args{&arg, 1};
+            uacpi_eval(vga, "_DOS", &args, nullptr);
+            uacpi_object_unref(arg);
+        }
+    }
 }
 
 uacpi_interrupt_ret power_button(uacpi_handle) {
@@ -374,39 +446,36 @@ Stats stats() { return g_stats; }
 
 int backlight_levels() { return g_lcd ? g_bcl_count : 0; }
 
-// Відсоток -> найближчий рівень з _BCL (рівні можуть іти не по порядку).
 bool set_backlight_percent(unsigned percent) {
     if (!g_ready || !g_lcd || !g_bcl_count) return false;
-    uint64_t lo = g_bcl[0], hi = g_bcl[0];
-    for (int i = 1; i < g_bcl_count; ++i) { if (g_bcl[i] < lo) lo = g_bcl[i]; if (g_bcl[i] > hi) hi = g_bcl[i]; }
-    const uint64_t target = lo + (hi - lo) * percent / 100;
-    int best = 0;
-    for (int i = 1; i < g_bcl_count; ++i) {
-        const uint64_t d = g_bcl[i] > target ? g_bcl[i] - target : target - g_bcl[i];
-        const uint64_t bd = g_bcl[best] > target ? g_bcl[best] - target : target - g_bcl[best];
-        if (d < bd) best = i;
-    }
-    uacpi_object* arg = uacpi_object_create_integer(g_bcl[best]);
-    if (!arg) return false;
-    uacpi_object_array args{&arg, 1};
-    const bool ok = uacpi_eval(g_lcd, "_BCM", &args, nullptr) == UACPI_STATUS_OK;
-    uacpi_object_unref(arg);
-    if (ok) g_bcl_current = best;
-    return ok;
+    const uint64_t lo = g_bcl[0], hi = g_bcl[g_bcl_count - 1];
+    return set_level(nearest_level(lo + (hi - lo) * percent / 100));
 }
 
 unsigned backlight_percent() {
     if (!g_lcd || !g_bcl_count) return 0;
-    uint64_t lo = g_bcl[0], hi = g_bcl[0];
-    for (int i = 1; i < g_bcl_count; ++i) { if (g_bcl[i] < lo) lo = g_bcl[i]; if (g_bcl[i] > hi) hi = g_bcl[i]; }
-    uacpi_u64 cur = 0;
-    if (uacpi_eval_simple_integer(g_lcd, "_BQC", &cur) != UACPI_STATUS_OK) {   // _BQC є не скрізь
-        if (g_bcl_current < 0) return 100;
-        cur = g_bcl[g_bcl_current];
-    }
-    if (cur < lo) cur = lo;
-    if (cur > hi) cur = hi;
+    const uint64_t lo = g_bcl[0], hi = g_bcl[g_bcl_count - 1];
+    const uint64_t cur = g_bcl[current_level()];
     return hi > lo ? unsigned((cur - lo) * 100 / (hi - lo)) : 100;
+}
+
+void print_backlight_levels() {
+    if (!g_lcd) { console.print("No ACPI backlight (_BCL/_BCM).\n"); return; }
+    console.print("_BCL levels:");
+    for (int i = 0; i < g_bcl_count; ++i) {
+        console.print(' ');
+        if (i == g_bcl_current) console.print('[');
+        console.dec(g_bcl[i]);
+        if (i == g_bcl_current) console.print(']');
+    }
+    uacpi_u64 bqc = 0;
+    const bool have_bqc = uacpi_eval_simple_integer(g_lcd, "_BQC", &bqc) == UACPI_STATUS_OK;
+    console.print("\n_BQC: ");
+    if (have_bqc) console.dec(bqc); else console.print("none");
+    console.print("  last _BCM: ").print(uacpi_status_to_string(g_bcm_status))
+           .print("\nbrightness key events: ").dec(g_notify_count);
+    if (g_notify_count) console.print(" (last 0x").hex(g_notify_last, 2).print(')');
+    console.print('\n');
 }
 
 bool ec_info(uint16_t& data_port, uint16_t& cmd_port) {

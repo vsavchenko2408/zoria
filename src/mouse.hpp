@@ -13,6 +13,7 @@ struct Event {
 bool init();             // true, якщо миша відповіла
 void on_irq();           // викликається з переривання IRQ12
 bool get_event(Event& e);
+void push_usb(int dx, int dy, uint8_t buttons);   // від драйвера USB (y — вже вниз)
 uint64_t irq_count();     // для діагностики
 uint64_t packet_count();
 

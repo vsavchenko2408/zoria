@@ -33,6 +33,7 @@ Stats stats();
 // Яскравість через ACPI (_BCL/_BCM екрана). 0 рівнів — немає.
 int backlight_levels();
 bool set_backlight_percent(unsigned percent);
-unsigned backlight_percent();   // чи знайдено Embedded Controller
+unsigned backlight_percent();
+void print_backlight_levels();   // діагностика: brightness levels   // чи знайдено Embedded Controller
 
 } // namespace acpi

@@ -29,6 +29,7 @@
 #include "vfs.hpp"
 #include "storage.hpp"
 #include "installer.hpp"
+#include "usb.hpp"
 #include "version.hpp"
 #include "acpi.hpp"
 
@@ -190,6 +191,7 @@ extern "C" [[noreturn]] void kmain() {
         g_acpi_rsdp_phys = a;
     }
     acpi::start();   // ACPI (батарея, кнопка живлення) — у фоновому потоці
+    usb::start();    // USB-миша — теж у фоновому потоці
     shell::start();
     shell::spawn_thread();
     gui::desktop.update();

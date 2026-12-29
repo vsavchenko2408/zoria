@@ -14,6 +14,7 @@ done  v0.10 ACPI (uACPI): battery, power off, power button
 done  v0.11 install to SSD, update from a USB stick
 done  v0.12 windows for programs, paint
 done  v0.13 power saving: CPU speed (SpeedStep), backlight, dimming
+done  v0.14 USB mouse, brightness keys
 
 next  file manager
 next  object shell: commands pass tables, not text

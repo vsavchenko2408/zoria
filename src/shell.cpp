@@ -21,6 +21,7 @@
 #include "process.hpp"
 #include "acpi.hpp"
 #include "installer.hpp"
+#include "usb.hpp"
 #include "cpufreq.hpp"
 #include "power.hpp"
 #include "version.hpp"
@@ -72,7 +73,7 @@ void cmd_help() {   // терміналу 57 колонок — кожен ря�
     console.print("Commands:\n");
     console.set_color(kText);
     console.print("  files   ls cd cat pwd mkdir touch rm cp df echo\n")
-           .print("  system  info mem ps kill pci disks time uptime\n")
+           .print("  system  info mem ps kill pci disks usb time uptime\n")
            .print("  power   battery  cpu [auto|fast|slow]  brightness N\n")
            .print("  screen  clear  sysmon\n")
            .print("  disk    format hd0 (ERASES it)  install hd0\n")
@@ -626,6 +627,7 @@ void cmd_brightness(const char* arg) {
                .print("\nmethod: ").print(power::backlight_method_name()).print('\n');
         return;
     }
+    if (equals(arg, "levels")) { acpi::print_backlight_levels(); return; }
     if (power::backlight_method() == power::Backlight::None) {
         console.print("Backlight control is not available (try 'brightness info').\n");
         return;
@@ -633,7 +635,7 @@ void cmd_brightness(const char* arg) {
     if (arg[0]) {
         bool ok = false;
         const unsigned v = unsigned(parse_number(arg, ok));
-        if (!ok || v < 5 || v > 100) { console.print("Usage: brightness 5..100 | info\n"); return; }
+        if (!ok || v < 5 || v > 100) { console.print("Usage: brightness 5..100 | info | levels\n"); return; }
         if (!power::set_brightness(v)) console.print("Could not change the brightness.\n");
     }
     console.print("Brightness ").dec(power::brightness()).print("% (").print(power::backlight_method_name()).print(")");
@@ -674,6 +676,7 @@ void execute(const char* line) {
     else if (equals(line, "poweroff")) { console.print("Powering off...\n"); console.flush(); timer::sleep_ms(300); acpi::poweroff(); }
     else if (equals(line, "battery")) cmd_battery();
     else if ((args = match(line, "cpu"))) cmd_cpu(args);
+    else if (equals(line, "usb"))     usb::print_status();
     else if ((args = match(line, "brightness"))) cmd_brightness(args);
     else if (run_program(line)) {}
     else {
@@ -711,7 +714,7 @@ void history_step(bool older) {
 // ---- Автодоповнення (Tab) -------------------------------------------------------
 constexpr const char* kCommands[] = {
     "help", "clear", "info", "sysmon", "mem", "ls", "cd", "cat", "pwd", "disks", "ps", "kill",
-    "time", "uptime", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness",
+    "time", "uptime", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb",
     "mkdir", "touch", "rm", "cp", "df", "format", "install",
 };
 

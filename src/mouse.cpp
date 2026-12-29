@@ -1,6 +1,7 @@
 #include "mouse.hpp"
 #include "io.hpp"
 #include "power.hpp"
+#include "lock.hpp"
 
 namespace mouse {
 
@@ -33,6 +34,14 @@ Event g_queue[kQueue];
 volatile unsigned g_head = 0, g_tail = 0;
 
 uint8_t g_packet[3];
+uint8_t g_ps2_buttons = 0, g_usb_buttons = 0;   // кнопки тачпада і USB-миші натискають разом
+
+void push(int dx, int dy, uint8_t buttons) {
+    const unsigned next = (g_head + 1) % kQueue;
+    if (next == g_tail) return;
+    g_queue[g_head] = {dx, dy, buttons};
+    g_head = next;
+}
 volatile uint64_t g_irqs = 0, g_packets = 0;
 unsigned g_index = 0;
 
@@ -80,10 +89,19 @@ void on_irq() {
     auto accel = [](int v) { return (v > 4 || v < -4) ? v * 2 : v; };
 
     g_packets = g_packets + 1;
-    const unsigned next = (g_head + 1) % kQueue;
-    if (next == g_tail) return;
-    g_queue[g_head] = {accel(dx), -accel(dy), static_cast<uint8_t>(flags & 0x07)};
-    g_head = next;
+    g_ps2_buttons = flags & 0x07;
+    push(accel(dx), -accel(dy), uint8_t(g_ps2_buttons | g_usb_buttons));
+}
+
+void push_usb(int dx, int dy, uint8_t buttons) {
+    // Прискорення м'якше, ніж у тачпада: USB-миша й так дає точні зсуви.
+    auto accel = [](int v) { return (v > 6 || v < -6) ? v * 2 : v; };
+    {
+        IrqGuard guard;                // черга спільна з перериванням IRQ12
+        g_usb_buttons = buttons & 0x07;
+        push(accel(dx), accel(dy), uint8_t(g_ps2_buttons | g_usb_buttons));
+    }
+    power::note_input();
 }
 
 uint64_t irq_count() { return g_irqs; }
