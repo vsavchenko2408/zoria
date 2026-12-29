@@ -214,6 +214,7 @@ void dispatch(InterruptFrame* f) {
         case SYS_WIN_PRESENT: r = userwin::present(p, a, b, c, f->r10, f->r8); break;
         case SYS_WIN_EVENT:   r = userwin::next_event(p, a, int64_t(b)); break;
         case SYS_WIN_CLOSE:   userwin::destroy(p); r = 0; break;
+        case SYS_WIN_RESIZABLE: r = userwin::set_resizable(p, a, b); break;
         default: break;
     }
     asm volatile("cli");

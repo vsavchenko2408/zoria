@@ -63,6 +63,7 @@ TerminalWindow::TerminalWindow(int64_t x, int64_t y, int64_t w, int64_t h)
     : Window("Terminal", x, y, w, h, true), con_(new Console) {
     con_->init(&content(), 0, 2);
     con_->flush_hook = [] { gui::desktop.update(); };
+    set_resizable(320, 160);
 }
 
 TerminalWindow::~TerminalWindow() { delete con_; }
@@ -169,7 +170,8 @@ AutoItem g_auto[] = {
     {"calc", "Calc", false},
 };
 constexpr int kAutoCount = int(sizeof(g_auto) / sizeof(g_auto[0]));
-char g_config_dir[32] = "";   // перший диск, куди можна писати ("/hd0p2/zoria")
+char g_config_dir[32] = "";
+int g_scale = 100;            // масштаб інтерфейсу, %   // перший диск, куди можна писати ("/hd0p2/zoria")
 
 void find_config_dir() {
     for (int i = 0; i < vfs::mount_count(); ++i) {
@@ -215,6 +217,11 @@ void load_autostart() {
         int64_t j = i;
         while (j < n && buf[j] != '\n' && buf[j] != '\r') ++j;
         for (auto& it : g_auto) if (same(buf + i, it.key, int(j - i))) it.on = true;
+        if (j - i >= 7 && buf[i] == 's' && buf[i + 1] == 'c' && buf[i + 5] == '=') {   // scale=NN
+            int v = 0;
+            for (int64_t k = i + 6; k < j && buf[k] >= '0' && buf[k] <= '9'; ++k) v = v * 10 + (buf[k] - '0');
+            g_scale = v;
+        }
         i = j + 1;
     }
 }
@@ -230,6 +237,10 @@ bool save_autostart() {
         for (int k = 0; it.key[k]; ++k) text[n++] = it.key[k];
         text[n++] = '\n';
     }
+    if (g_scale != 100) {
+        const char* k = g_scale == 75 ? "scale=75\n" : "scale=125\n";
+        for (; *k; ++k) text[n++] = *k;
+    }
     vfs::Entry e;
     if (!vfs::stat(path, e)) { if (!vfs::create(path)) return false; }
     else vfs::truncate(path);
@@ -243,7 +254,7 @@ namespace {
 
 class SettingsWindow : public gui::Window {
 public:
-    static constexpr int64_t kW = 440, kH = 330;
+    static constexpr int64_t kW = 440, kH = 382;
     SettingsWindow(int64_t x, int64_t y) : Window("Settings", x, y, kW, kH, true) { refresh(); }
 
     void refresh();
@@ -270,6 +281,12 @@ void cpu_auto()    { cpufreq::set_mode(cpufreq::Mode::Auto); settings_changed();
 void cpu_fast()    { cpufreq::set_mode(cpufreq::Mode::Fast); settings_changed(); }
 void cpu_slow()    { cpufreq::set_mode(cpufreq::Mode::Slow); settings_changed(); }
 void dim_toggle()  { power::set_dim_enabled(!power::dim_enabled()); settings_changed(); }
+template <int S> void set_scale() {
+    g_scale = S;
+    gui::desktop.set_scale(S);
+    save_autostart();
+    settings_changed();
+}
 template <int I> void auto_toggle() {
     g_auto[I].on = !g_auto[I].on;
     save_autostart();
@@ -283,11 +300,14 @@ const struct { int64_t x, y, w, h; const char* label; void (*action)(); } kButto
     {276, 76, 72, 32, "Fast", cpu_fast},
     {352, 76, 72, 32, "Slow", cpu_slow},
     {200, 150, 64, 32, "On", dim_toggle},
-    {16, 236, 80, 28, "", auto_toggle<0>},
-    {100, 236, 80, 28, "", auto_toggle<1>},
-    {184, 236, 80, 28, "", auto_toggle<2>},
-    {268, 236, 80, 28, "", auto_toggle<3>},
-    {352, 236, 80, 28, "", auto_toggle<4>},
+    {200, 198, 72, 32, "75%", set_scale<75>},
+    {276, 198, 72, 32, "100%", set_scale<100>},
+    {352, 198, 72, 32, "125%", set_scale<125>},
+    {16, 288, 80, 28, "", auto_toggle<0>},
+    {100, 288, 80, 28, "", auto_toggle<1>},
+    {184, 288, 80, 28, "", auto_toggle<2>},
+    {268, 288, 80, 28, "", auto_toggle<3>},
+    {352, 288, 80, 28, "", auto_toggle<4>},
 };
 
 void SettingsWindow::button(const Button& b, bool active) {
@@ -337,25 +357,32 @@ void SettingsWindow::refresh() {
     c.draw_text(276, 154, "after 1 min idle", dim, 1);
     c.draw_text(276, 166, "on battery", dim, 1);
 
+    // Розмір усього на екрані.
+    c.draw_text(16, 206, "Screen size", label, 2);
+    const int sc = gui::desktop.scale();
+    button({200, 198, 72, 32, "75%", nullptr}, sc == 75);
+    button({276, 198, 72, 32, "100%", nullptr}, sc == 100);
+    button({352, 198, 72, 32, "125%", nullptr}, sc == 125);
+
     // Автозапуск: кожна кнопка вмикає/вимикає програму після старту.
-    c.draw_text(16, 206, "Start at boot", label, 2);
-    c.draw_text(232, 210, g_config_dir[0] ? "(saved on disk)" : "(no disk: not saved)", dim, 1);
+    c.draw_text(16, 258, "Start at boot", label, 2);
+    c.draw_text(232, 262, g_config_dir[0] ? "(saved on disk)" : "(no disk: not saved)", dim, 1);
     for (int i = 0; i < kAutoCount; ++i) {
         const int64_t x = 16 + i * 84;
-        c.fill_rect(x, 236, 80, 28, g_auto[i].on ? Color{255, 140, 60} : Color{70, 64, 96});
+        c.fill_rect(x, 288, 80, 28, g_auto[i].on ? Color{255, 140, 60} : Color{70, 64, 96});
         uint64_t n = 0;
         while (g_auto[i].label[n]) ++n;
-        c.draw_text(x + (80 - int64_t(n) * 8) / 2, 246, g_auto[i].label, {255, 255, 255}, 1);
+        c.draw_text(x + (80 - int64_t(n) * 8) / 2, 298, g_auto[i].label, {255, 255, 255}, 1);
     }
 
     // Відомості.
-    c.fill_rect(16, 276, kW - 32, 1, {70, 64, 96});
+    c.fill_rect(16, 328, kW - 32, 1, {70, 64, 96});
     Text v; v << "Zoria OS v" << ZORIA_VERSION;
-    c.draw_text(16, 288, v.c_str(), label, 1);
+    c.draw_text(16, 340, v.c_str(), label, 1);
     acpi::Battery b;
     if (acpi::battery(b) && b.design && b.full <= b.design) {
         Text h; h << "Battery health " << uint64_t(b.full) * 100 / b.design << "% of design";
-        c.draw_text(16, 306, h.c_str(), dim, 1);
+        c.draw_text(16, 358, h.c_str(), dim, 1);
     }
     mark_dirty({0, 0, kW, kH});
 }
@@ -499,6 +526,7 @@ void start_desktop(Framebuffer* screen) {
 // Після старту планувальника: відкрити те, що вибрано в "Start at boot".
 void run_autostart() {
     load_autostart();
+    if (g_scale != 100) gui::desktop.set_scale(g_scale);
     for (const auto& it : g_auto) {
         if (it.key[0] == 'm') { if (!it.on && g_sysmon->visible) gui::desktop.toggle(g_sysmon); }
         else if (!it.on) continue;

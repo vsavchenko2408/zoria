@@ -7,6 +7,7 @@
 class Console {
 public:
     void init(Framebuffer* fb, uint64_t top_px, unsigned scale);
+    void resize();   // поверхня змінила розмір: зберегти текст, підлаштувати сітку
 
     void set_color(Color fg) { fg_ = fg; }
     void clear();

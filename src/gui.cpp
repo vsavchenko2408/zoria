@@ -78,7 +78,23 @@ Window::Window(const char* title, int64_t x, int64_t y, int64_t cw, int64_t ch, 
 
 Window::~Window() { delete[] pixels_; }
 
+void Window::resize(int64_t cw, int64_t ch) {
+    if (cw < min_w_) cw = min_w_;
+    if (ch < min_h_) ch = min_h_;
+    IrqGuard guard;                 // програма могла б саме зараз писати у вміст
+    delete[] pixels_;
+    w_ = cw + 2 * kBorder;
+    h_ = ch + kTitleH + kBorder;
+    pixels_ = new uint32_t[w_ * h_];
+    buffer_ = Framebuffer(pixels_, w_, h_, w_ * 4);
+    content_ = buffer_.view(kBorder, kTitleH, cw, ch);
+    content_.fill({16, 18, 28});
+    draw_decorations(focused_look_);
+    on_resized();
+}
+
 void Window::draw_decorations(bool focused) {
+    focused_look_ = focused;
     const Color border = focused ? Color{255, 150, 60} : Color{90, 95, 115};
     buffer_.fill_rect(0, 0, w_, kBorder, border);
     buffer_.fill_rect(0, h_ - kBorder, w_, kBorder, border);
@@ -110,6 +126,8 @@ void Desktop::init(Framebuffer* screen, const char* title) {
     back_ = make_buffer(screen->width(), screen->height());
     wallpaper_ = make_buffer(screen->width(), screen->height());
     title_ = title;
+    pmx_ = int64_t(screen->width()) / 2;
+    pmy_ = int64_t(screen->height()) / 2;
     draw_background();
     draw_menu_button();
     draw_clock();
@@ -311,7 +329,7 @@ void Desktop::notify(const char* title, const char* text, ActionArg click, int a
 
 Rect Desktop::toast_rect() const {
     const int64_t w = 380, h = 66;
-    return {int64_t(screen_->width()) - w - 12, int64_t(screen_->height()) - h - 12, w, h};
+    return {lw() - w - 12, lh() - h - 12, w, h};
 }
 
 void Desktop::render_toast() {
@@ -450,6 +468,8 @@ void Desktop::remove(Window* w) {
     --count_;
     if (dragging_ == w) dragging_ = nullptr;
     if (capture_ == w) capture_ = nullptr;
+    if (resizing_ == w) { invalidate(resize_preview_); resizing_ = nullptr; }
+    if (resize_apply_ == w) resize_apply_ = nullptr;
     if (focused_ == w) {
         focused_ = nullptr;
         for (int k = count_ - 1; k >= 0; --k)
@@ -458,7 +478,113 @@ void Desktop::remove(Window* w) {
     invalidate(w->frame());
 }
 
-Rect Desktop::screen_rect() const { return {0, kTopBarH, int64_t(screen_->width()), int64_t(screen_->height()) - kTopBarH}; }
+Rect Desktop::screen_rect() const { return {0, kTopBarH, lw(), lh() - kTopBarH}; }
+
+// ---- Масштаб інтерфейсу -------------------------------------------------------------------
+// Кожен піксель екрана накриває шматок логічного зображення завдовжки L/P пікселів;
+// колір — середнє логічних пікселів, зважене тим, яку частину кожного він накриває.
+// Так 125% лишається чітким (без "сходинок"), а 75% — читабельним (без пропуску рядків).
+namespace {
+void make_taps(Desktop* , uint64_t logical, uint64_t physical, void* out_raw) {
+    struct Tap { uint16_t first; uint8_t count; uint16_t w[3]; };
+    auto* out = static_cast<Tap*>(out_raw);
+    const uint64_t step = (logical << 16) / physical;            // 16.16
+    for (uint64_t p = 0; p < physical; ++p) {
+        const uint64_t a = p * step, b = a + step;
+        Tap t{};
+        t.first = uint16_t(a >> 16);
+        uint32_t sum = 0;
+        for (uint64_t i = a >> 16; (i << 16) < b && t.count < 3 && i < logical; ++i) {
+            const uint64_t lo = (i << 16) > a ? (i << 16) : a;
+            const uint64_t hi = ((i + 1) << 16) < b ? ((i + 1) << 16) : b;
+            t.w[t.count] = uint16_t((hi - lo) * 256 / step);
+            sum += t.w[t.count];
+            ++t.count;
+        }
+        if (t.count) t.w[0] = uint16_t(t.w[0] + (256 - sum));     // залишок округлення
+        out[p] = t;
+    }
+}
+}  // namespace
+
+void Desktop::build_scale_taps() {
+    delete[] taps_x_; delete[] taps_y_;
+    taps_x_ = taps_y_ = nullptr;
+    if (scale_ == 100) return;
+    taps_x_ = new Tap[screen_->width()];
+    taps_y_ = new Tap[screen_->height()];
+    make_taps(this, back_.width(), screen_->width(), taps_x_);
+    make_taps(this, back_.height(), screen_->height(), taps_y_);
+}
+
+void Desktop::set_scale(int percent) {
+    if (percent != 75 && percent != 125) percent = 100;
+    IrqGuard guard;
+    if (percent == scale_ && back_.width()) return;
+    scale_ = percent;
+    const uint64_t w = screen_->width() * 100 / uint64_t(percent), h = screen_->height() * 100 / uint64_t(percent);
+    delete[] back_.row(0);
+    delete[] wallpaper_.row(0);
+    back_ = make_buffer(w, h);
+    wallpaper_ = make_buffer(w, h);
+    build_scale_taps();
+    draw_background();
+    draw_menu_button();
+    draw_clock();
+    draw_taskbar();
+    draw_tray_network();
+    menu_.open = netpop_.open = false;
+    toast_.shown = false;
+    // Вікна, що опинились за межами меншого столу, — всередину.
+    for (int i = 0; i < count_; ++i) {
+        Window* win = windows_[i];
+        const Rect f = win->frame();
+        int64_t x = f.x, y = f.y;
+        if (x + f.w > lw()) x = lw() - f.w;
+        if (y + f.h > lh()) y = lh() - f.h;
+        if (x < 0) x = 0;
+        if (y < kTopBarH) y = kTopBarH;
+        win->move_to(x, y);
+    }
+    mx_ = pmx_ * 100 / scale_;
+    my_ = pmy_ * 100 / scale_;
+    flush_all();
+}
+
+void Desktop::present(const Rect& r) {
+    if (scale_ == 100) {
+        for (int64_t y = r.y; y < r.y + r.h; ++y)
+            copy_pixels(screen_->row(y) + r.x, back_.row(y) + r.x, r.w);
+        return;
+    }
+    // Які пікселі екрана залежать від цього логічного прямокутника (із запасом на 1).
+    const int64_t sw = int64_t(screen_->width()), sh = int64_t(screen_->height());
+    int64_t x0 = r.x * scale_ / 100 - 1, y0 = r.y * scale_ / 100 - 1;
+    int64_t x1 = ((r.x + r.w) * scale_ + 99) / 100 + 1, y1 = ((r.y + r.h) * scale_ + 99) / 100 + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > sw) x1 = sw;
+    if (y1 > sh) y1 = sh;
+    for (int64_t py = y0; py < y1; ++py) {
+        const Tap& ty = taps_y_[py];
+        uint32_t* out = screen_->row(py);
+        for (int64_t px = x0; px < x1; ++px) {
+            const Tap& tx = taps_x_[px];
+            uint32_t r8 = 0, g8 = 0, b8 = 0;
+            for (int j = 0; j < ty.count; ++j) {
+                const uint32_t* row = back_.row(ty.first + j);
+                uint32_t rr = 0, gg = 0, bb = 0;
+                for (int i = 0; i < tx.count; ++i) {
+                    const uint32_t c = row[tx.first + i], w = tx.w[i];
+                    rr += ((c >> 16) & 0xFF) * w; gg += ((c >> 8) & 0xFF) * w; bb += (c & 0xFF) * w;
+                }
+                const uint32_t w = ty.w[j];
+                r8 += (rr >> 8) * w; g8 += (gg >> 8) * w; b8 += (bb >> 8) * w;
+            }
+            out[px] = ((r8 >> 8) << 16) | ((g8 >> 8) << 8) | (b8 >> 8);
+        }
+    }
+}
 
 void Desktop::set_focus(Window* w) {
     if (focused_ == w) return;
@@ -481,8 +607,10 @@ void Desktop::invalidate(const Rect& r) {
 void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
     IrqGuard guard; // захист від втручання інших потоків
     const Rect old_cursor{mx_, my_, kCursorW, kCursorH};
-    mx_ = max64(0, min64(int64_t(screen_->width()) - 1, mx_ + dx));
-    my_ = max64(0, min64(int64_t(screen_->height()) - 1, my_ + dy));
+    pmx_ = max64(0, min64(int64_t(screen_->width()) - 1, pmx_ + dx));
+    pmy_ = max64(0, min64(int64_t(screen_->height()) - 1, pmy_ + dy));
+    mx_ = pmx_ * 100 / scale_;
+    my_ = pmy_ * 100 / scale_;
     invalidate(old_cursor);
     invalidate({mx_, my_, kCursorW, kCursorH});
 
@@ -542,6 +670,12 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
             set_focus(w);
             if (w->closable() && w->close_button().contains(mx_, my_)) {
                 if (!w->on_close()) toggle(w);
+            } else if (w->resizable() && w->grip().contains(mx_, my_)) {
+                resizing_ = w;
+                resize_preview_ = w->frame();
+                drag_dx_ = w->frame().x + w->frame().w - mx_;
+                drag_dy_ = w->frame().y + w->frame().h - my_;
+                invalidate(resize_preview_);
             } else if (my_ < w->frame().y + Window::kTitleH) { // за заголовок — тягнемо
                 dragging_ = w;
                 drag_dx_ = mx_ - w->frame().x;
@@ -559,6 +693,14 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
         }
         capture_ = nullptr;
         dragging_ = nullptr;
+        if (resizing_) {
+            const Rect p = resize_preview_;
+            invalidate(p);
+            resize_apply_ = resizing_;
+            resize_cw_ = p.w - 2 * Window::kBorder;
+            resize_ch_ = p.h - Window::kTitleH - Window::kBorder;
+            resizing_ = nullptr;
+        }
     } else if ((dx || dy) && !dragging_) {
         // Рух: вікну, що "схопило" мишу, або вікну у фокусі, якщо курсор над його вмістом.
         Window* t = capture_ ? capture_ : focused_;
@@ -567,6 +709,20 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
             if (capture_ || (c.contains(mx_, my_) && window_at(mx_, my_) == t))
                 t->on_content_mouse(Window::MouseMove, mx_ - c.x, my_ - c.y, buttons);
         }
+    }
+
+    if (resizing_) {
+        const Rect f = resizing_->frame();
+        int64_t nw = mx_ + drag_dx_ - f.x, nh = my_ + drag_dy_ - f.y;
+        const int64_t minw = resizing_->min_content_w() + 2 * Window::kBorder;
+        const int64_t minh = resizing_->min_content_h() + Window::kTitleH + Window::kBorder;
+        if (nw < minw) nw = minw;
+        if (nh < minh) nh = minh;
+        if (f.x + nw > lw()) nw = lw() - f.x;
+        if (f.y + nh > lh()) nh = lh() - f.y;
+        invalidate(resize_preview_);
+        resize_preview_ = {f.x, f.y, nw, nh};
+        invalidate(resize_preview_);
     }
 
     if (dragging_) {
@@ -602,6 +758,20 @@ void Desktop::update() {
         else if (todo[i].a) todo[i].a();
     }
 
+    if (resize_apply_) {                         // новий розмір застосовуємо тут, а не з обробника миші
+        IrqGuard g;
+        Window* w = resize_apply_;
+        resize_apply_ = nullptr;
+        bool alive = false;
+        for (int i = 0; i < count_; ++i) if (windows_[i] == w) alive = true;
+        if (alive) {
+            const Rect before = w->frame();
+            w->resize(resize_cw_, resize_ch_);
+            invalidate(before);
+            invalidate(w->frame());
+        }
+    }
+
     IrqGuard guard; // захист від втручання інших потоків
     if (taskbar_signature() != task_sig_) draw_taskbar();
     if (toast_.pending) { toast_.pending = false; render_toast(); }   // вікна відкрились/закрились/згорнулись
@@ -622,11 +792,11 @@ void Desktop::update() {
 void Desktop::flush_all() {
     for (int i = 0; i < count_; ++i) { Rect r; windows_[i]->take_dirty(r); }
     dirty_ = false;
-    compose({0, 0, int64_t(screen_->width()), int64_t(screen_->height())});
+    compose({0, 0, lw(), lh()});
 }
 
 void Desktop::compose(const Rect& area) {
-    const Rect r = area.intersect({0, 0, int64_t(screen_->width()), int64_t(screen_->height())});
+    const Rect r = area.intersect({0, 0, lw(), lh()});
     if (r.empty()) return;
 
     // 1. Фон.
@@ -642,6 +812,33 @@ void Desktop::compose(const Rect& area) {
         if (part.empty()) continue;
         for (int64_t y = part.y; y < part.y + part.h; ++y)
             copy_pixels(back_.row(y) + part.x, w->buffer().row(y - f.y) + (part.x - f.x), part.w);
+    }
+
+    // Ручка зміни розміру в правому нижньому куті та рамка майбутнього розміру.
+    for (int i = 0; i < count_; ++i) {
+        const Window* w = windows_[i];
+        if (!w->visible || !w->resizable()) continue;
+        const Rect g = w->grip();
+        if (g.intersect(r).empty()) continue;
+        // Чи не закрите це місце вікном вище?
+        bool covered = false;
+        for (int k = i + 1; k < count_; ++k)
+            if (windows_[k]->visible && !windows_[k]->frame().intersect(g).empty()) covered = true;
+        if (covered) continue;
+        for (int d = 0; d < 3; ++d)                    // три діагональні рисочки
+            for (int t = 0; t < 4 + 4 * d; ++t) {
+                const int64_t x = g.x + g.w - 3 - t, y = g.y + g.h - 3 - (4 + 4 * d) + t + 1;
+                if (r.contains(x, y)) back_.row(y)[x] = w == focused_ ? 0xFFD2A0 : 0x8C8CA8;
+            }
+    }
+    if (resizing_) {
+        const Rect p = resize_preview_;
+        const Rect edges[4] = {{p.x, p.y, p.w, 2}, {p.x, p.y + p.h - 2, p.w, 2}, {p.x, p.y, 2, p.h}, {p.x + p.w - 2, p.y, 2, p.h}};
+        for (const Rect& e : edges) {
+            const Rect part = e.intersect(r);
+            for (int64_t y = part.y; y < part.y + part.h; ++y)
+                for (int64_t x = part.x; x < part.x + part.w; ++x) back_.row(y)[x] = 0xFF9A3C;
+        }
     }
 
     // 3. Спливні меню — над вікнами.
@@ -678,8 +875,7 @@ void Desktop::compose(const Rect& area) {
     }
 
     // 5. Готовий прямокутник — на екран.
-    for (int64_t y = r.y; y < r.y + r.h; ++y)
-        copy_pixels(screen_->row(y) + r.x, back_.row(y) + r.x, r.w);
+    present(r);
 }
 
 } // namespace gui

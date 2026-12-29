@@ -4,8 +4,8 @@
  * Клавіші: стрілки — вибір, Enter — відкрити, Backspace — на рівень вище, Esc — вихід. */
 #include "../include/zgfx.h"
 
-#define W 680
-#define H 480
+#define W (cv.w)          /* вікно можна розтягувати — розмір береться з полотна */
+#define H (cv.h)
 #define BAR 40
 #define STATUS 22
 #define ROW 24
@@ -461,13 +461,18 @@ int main(int argc, char** argv) {
     unsigned long hs; int hd;
     if (stat_file("/home", &hs, &hd) == 0 && hd) strcpy(cwd, "/home");   /* домашня тека, якщо є диск */
     if (argc > 1 && argv[1][0] == '/' && strlen(argv[1]) < sizeof cwd) strcpy(cwd, argv[1]);
-    if (gfx_open(&cv, "Files", W, H) != 0) { printf("files: cannot open a window\n"); return 1; }
+    if (gfx_open(&cv, "Files", 680, 480) != 0) { printf("files: cannot open a window\n"); return 1; }
+    win_resizable(420, 240);
     load_dir();
     redraw();
     struct zevent ev;
     for (;;) {
         win_event(&ev, -1);
         if (ev.type == EV_CLOSE) break;
+        if (ev.type == EV_RESIZE) {
+            if (gfx_resize(&cv, ev.x, ev.y) == 0) { ensure_visible(); redraw(); }
+            continue;
+        }
         if (ev.type == EV_MOUSE_DOWN) click(ev.x, ev.y);
         if (ev.type != EV_KEY) continue;
         int k = ev.key;

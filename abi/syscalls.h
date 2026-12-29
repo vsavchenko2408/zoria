@@ -30,6 +30,8 @@
 #define SYS_WIN_CLOSE   17  /* ()                                                     */
 #define SYS_SPAWN       18  /* (const char* path, const char* args) -> 0: запустити програму
                                окремо (без терміналу), як з меню                     */
+#define SYS_WIN_RESIZABLE 19 /* (int min_w, int min_h): вікно можна тягнути за кут;
+                               новий розмір приходить подією EV_RESIZE               */
 
 /* Події вікна */
 #define EV_MOUSE_MOVE 1
@@ -37,6 +39,7 @@
 #define EV_MOUSE_UP   3
 #define EV_KEY        4   /* key: символ ASCII або KEY_UP... */
 #define EV_CLOSE      5   /* натиснули хрестик */
+#define EV_RESIZE     6   /* x, y — нова ширина й висота вмісту; перемалюйте все    */
 
 #define KEY_UP    0x100
 #define KEY_DOWN  0x101

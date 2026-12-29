@@ -21,7 +21,7 @@ bool user_range(uint64_t ptr, uint64_t len) {
 class UserWindow : public gui::Window {
 public:
     UserWindow(char* title, int64_t x, int64_t y, int64_t w, int64_t h)
-        : gui::Window(title, x, y, w, h, true), title_copy_(title) {
+        : gui::Window(title, x, y, w, h, true), app_w(w), app_h(h), title_copy_(title) {
         content().fill({255, 255, 255});
         mark_dirty({0, 0, w, h});
     }
@@ -46,6 +46,20 @@ public:
     }
     bool wants_keys() const override { return true; }
     bool on_close() override { push({EV_CLOSE, 0, 0, 0, 0}); return true; }
+    void on_resized() override {
+        content().fill({255, 255, 255});
+        mark_dirty({0, 0, int64_t(content().width()), int64_t(content().height())});
+        // Попередню ще не забрану подію розміру замінюємо новою.
+        IrqGuard g;
+        for (int i = 0; i < count_; ++i) {
+            zevent& e = queue_[(head_ + i) % kQueue];
+            if (e.type == EV_RESIZE) { e.x = int(content().width()); e.y = int(content().height()); return; }
+        }
+        push({EV_RESIZE, int(content().width()), int(content().height()), 0, 0});
+    }
+
+    // Розмір, про який програма вже знає (з нього вона малює свій буфер).
+    int64_t app_w, app_h;
 
     void push(const zevent& e) {
         IrqGuard g;
@@ -59,6 +73,7 @@ public:
         e = queue_[head_];
         head_ = (head_ + 1) % kQueue;
         --count_;
+        if (e.type == EV_RESIZE) { app_w = e.x; app_h = e.y; }   // з цієї миті програма малює в новому розмірі
         return true;
     }
 
@@ -105,16 +120,21 @@ int64_t create(proc::Process* p, uint64_t title, uint64_t w, uint64_t h) {
 int64_t present(proc::Process* p, uint64_t pixels, uint64_t x, uint64_t y, uint64_t w, uint64_t h) {
     UserWindow* win = window_of(p);
     if (!win) return E_FAIL;
+    IrqGuard guard;                       // щоб вікно не змінило розмір посеред копіювання
     Framebuffer& c = win->content();
-    const uint64_t cw = c.width(), ch = c.height();
+    // Буфер програми має розмір, який вона знає (app_w x app_h); вікно могло вже змінитись.
+    const uint64_t aw = uint64_t(win->app_w), ah = uint64_t(win->app_h);
+    uint64_t cw = c.width(), ch = c.height();
+    if (cw > aw) cw = aw;
+    if (ch > ah) ch = ah;
     if (x >= cw || y >= ch) return 0;
     if (w > cw - x) w = cw - x;
     if (h > ch - y) h = ch - y;
     if (!w || !h) return 0;
-    if (!user_range(pixels, cw * ch * 4)) return E_BADPTR;
+    if (!user_range(pixels, aw * ah * 4)) return E_BADPTR;
     const auto* src = reinterpret_cast<const uint32_t*>(pixels);
     for (uint64_t row = 0; row < h; ++row) {
-        const uint32_t* from = src + (y + row) * cw + x;
+        const uint32_t* from = src + (y + row) * aw + x;
         uint32_t* to = c.row(y + row) + x;
         for (uint64_t i = 0; i < w; ++i) to[i] = from[i] & 0xFFFFFF;
     }
@@ -138,6 +158,15 @@ int64_t next_event(proc::Process* p, uint64_t out, int64_t timeout_ms) {
         if (timer::ticks() >= deadline) return 0;
         sched::sleep_ms(10);
     }
+}
+
+int64_t set_resizable(proc::Process* p, uint64_t min_w, uint64_t min_h) {
+    UserWindow* win = window_of(p);
+    if (!win) return E_FAIL;
+    if (min_w < 64) min_w = 64;
+    if (min_h < 48) min_h = 48;
+    win->set_resizable(int64_t(min_w), int64_t(min_h));
+    return 0;
 }
 
 void destroy(proc::Process* p) {

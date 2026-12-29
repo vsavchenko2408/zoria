@@ -21,6 +21,7 @@ int  win_create(const char* title, int w, int h) { return (int)syscall3(SYS_WIN_
 int  win_present(const uint32_t* px, int x, int y, int w, int h) { return (int)syscall5(SYS_WIN_PRESENT, (long)px, x, y, w, h); }
 int  win_event(struct zevent* ev, int timeout_ms) { return (int)syscall3(SYS_WIN_EVENT, (long)ev, timeout_ms, 0); }
 void win_close(void) { syscall3(SYS_WIN_CLOSE, 0, 0, 0); }
+int  win_resizable(int min_w, int min_h) { return (int)syscall3(SYS_WIN_RESIZABLE, min_w, min_h, 0); }
 int  spawn(const char* path, const char* args) { return (int)syscall3(SYS_SPAWN, (long)path, (long)args, 0); }
 
 void exit(int code) { syscall3(SYS_EXIT, code, 0, 0); for (;;) {} }

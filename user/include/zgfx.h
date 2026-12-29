@@ -15,6 +15,7 @@ typedef struct {
 int  gfx_open(canvas* c, const char* title, int w, int h);
 void gfx_show(canvas* c, int x, int y, int w, int h);   /* показати прямокутник */
 void gfx_show_all(canvas* c);
+int  gfx_resize(canvas* c, int w, int h);   /* після EV_RESIZE: нове полотно (вміст треба перемалювати) */
 
 void gfx_clear(canvas* c, uint32_t color);
 void gfx_pixel(canvas* c, int x, int y, uint32_t color);

@@ -14,6 +14,7 @@ public:
     ~TerminalWindow() override;
     bool take_dirty(gui::Rect& r) override;
     bool on_close() override;              // закрити: оболонку зупинити, вікно прибрати
+    void on_resized() override { con_->resize(); }
     Console* con() { return con_; }
     bool closing = false;
 private:

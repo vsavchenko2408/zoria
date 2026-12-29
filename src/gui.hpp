@@ -45,6 +45,15 @@ public:
     void move_to(int64_t x, int64_t y) { x_ = x; y_ = y; }
     void draw_decorations(bool focused);
 
+    // Зміна розміру: тягнути за правий нижній кут. Вікно саме перемальовує вміст в on_resized().
+    void set_resizable(int64_t min_w, int64_t min_h) { resizable_ = true; min_w_ = min_w; min_h_ = min_h; }
+    bool resizable() const { return resizable_; }
+    int64_t min_content_w() const { return min_w_; }
+    int64_t min_content_h() const { return min_h_; }
+    Rect grip() const { return {x_ + w_ - 16, y_ + h_ - 16, 16, 16}; }
+    void resize(int64_t content_w, int64_t content_h);    // лише з потоку робочого столу
+    virtual void on_resized() {}
+
     // Що змінилось усередині (у координатах вмісту). Перевизначають нащадки.
     virtual bool take_dirty(Rect& r) { (void)r; return false; }
     virtual void on_second() {} // викликається раз на секунду
@@ -69,6 +78,8 @@ private:
     const char* title_;
     int64_t x_, y_, w_, h_;
     bool closable_;
+    bool resizable_ = false, focused_look_ = false;
+    int64_t min_w_ = 0, min_h_ = 0;
     uint32_t* pixels_ = nullptr;
     Framebuffer buffer_;   // уся площа вікна
     Framebuffer content_;  // вигляд на область вмісту
@@ -85,6 +96,11 @@ public:
     bool keys_for_terminal() const { return !focused_ || !focused_->wants_keys(); }
     Rect screen_rect() const;
     Framebuffer* screen() const { return screen_; }
+
+    // Масштаб усього інтерфейсу у відсотках: 75, 100 або 125. Робочий стіл малюється
+    // у "логічному" розмірі (екран * 100 / масштаб) і розтягується/стискається на екран.
+    void set_scale(int percent);
+    int scale() const { return scale_; }
 
     // Меню "Zoria" у лівому куті верхньої панелі. Дії виконуються поза перериваннями
     // (з update()), тож їм можна звертатися до ACPI, дисків тощо.
@@ -115,6 +131,10 @@ private:
     static constexpr int64_t kTopBarH = 32;
 
     void invalidate(const Rect& r);
+    int64_t lw() const { return int64_t(back_.width()); }    // логічна ширина
+    int64_t lh() const { return int64_t(back_.height()); }
+    void build_scale_taps();
+    void present(const Rect& r);        // логічний прямокутник із заднього буфера — на екран
     void compose(const Rect& r);
     void draw_menu_button();
 
@@ -160,7 +180,7 @@ private:
     Framebuffer* screen_ = nullptr;
     Framebuffer back_;         // задній буфер
     static constexpr int64_t kMenuButtonW = 136, kMenuItemH = 34, kMenuSepH = 10;
-    static constexpr int64_t kTaskStart = 196, kNetIconW = 36;
+    static constexpr int64_t kTaskStart = 206, kNetIconW = 36;
     Popup menu_, netpop_;
     PopupFill net_fill_ = nullptr;
     TrayState net_state_ = nullptr;
@@ -179,9 +199,19 @@ private:
     int count_ = 0;
     Window* focused_ = nullptr;
 
+    int scale_ = 100;
+    // Для кожного стовпця/рядка екрана: з яких логічних пікселів і з якими вагами брати колір.
+    struct Tap { uint16_t first; uint8_t count; uint16_t w[3]; };
+    Tap* taps_x_ = nullptr;
+    Tap* taps_y_ = nullptr;
+    int64_t pmx_ = 0, pmy_ = 0;  // курсор у пікселях екрана
     int64_t mx_ = 0, my_ = 0;  // курсор
     uint8_t buttons_ = 0;
     Window* dragging_ = nullptr;
+    Window* resizing_ = nullptr;         // тягнуть за кут: показуємо рамку майбутнього розміру
+    Rect resize_preview_;
+    Window* resize_apply_ = nullptr;     // відпустили — застосувати в update()
+    int64_t resize_cw_ = 0, resize_ch_ = 0;
     Window* capture_ = nullptr;          // натиснули у вмісті — рух іде цьому вікну, поки кнопку не відпустять
     int64_t drag_dx_ = 0, drag_dy_ = 0;
 

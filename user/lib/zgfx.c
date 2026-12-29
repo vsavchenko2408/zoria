@@ -9,6 +9,15 @@ int gfx_open(canvas* c, const char* title, int w, int h) {
     return win_create(title, w, h);
 }
 
+int gfx_resize(canvas* c, int w, int h) {
+    uint32_t* p = (uint32_t*)malloc((size_t)w * (size_t)h * 4);
+    if (!p) return -1;
+    free(c->px);
+    c->px = p; c->w = w; c->h = h;
+    gfx_clear(c, RGB(255, 255, 255));
+    return 0;
+}
+
 void gfx_show(canvas* c, int x, int y, int w, int h) {
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }

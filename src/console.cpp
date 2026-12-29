@@ -31,6 +31,31 @@ void Console::init(Framebuffer* fb, uint64_t top_px, unsigned scale) {
     clear();
 }
 
+void Console::resize() {
+    IrqGuard guard;
+    uint64_t nc = fb_->width() / (8 * scale_), nr = (fb_->height() - top_) / line_height();
+    if (nc > kMaxCols) nc = kMaxCols;
+    if (nr > kMaxRows) nr = kMaxRows;
+    if (!nc || !nr) return;
+    // Нові клітинки — порожні.
+    for (uint64_t r = 0; r < nr; ++r)
+        for (uint64_t c = (r < rows_ ? cols_ : 0); c < nc; ++c) cells_[r][c] = {' ', fg_};
+    // Курсор опинився нижче нового низу — прокрутити текст угору.
+    if (row_ >= nr) {
+        const uint64_t shift = row_ - nr + 1;
+        const uint64_t w = nc > cols_ ? nc : cols_;
+        for (uint64_t r = 0; r + shift < rows_; ++r)
+            for (uint64_t c = 0; c < w; ++c) cells_[r][c] = cells_[r + shift][c];
+        for (uint64_t r = rows_ - shift; r < nr; ++r)
+            for (uint64_t c = 0; c < nc; ++c) cells_[r][c] = {' ', fg_};
+        row_ -= shift;
+    }
+    cols_ = nc;
+    rows_ = nr;
+    if (col_ > cols_) col_ = cols_;
+    redraw_all();
+}
+
 void Console::mark(uint64_t x, uint64_t y, uint64_t w, uint64_t h) {
     if (!dirty_) { dx0_ = x; dy0_ = y; dx1_ = x + w; dy1_ = y + h; dirty_ = true; return; }
     if (x < dx0_) dx0_ = x;
