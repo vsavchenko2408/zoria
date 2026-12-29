@@ -43,6 +43,10 @@
 #define SYS_TCP_CLOSE   26   /* (int s)                                                 */
 #define SYS_SEEK        27   /* (int fd, long offset, int whence) -> нове місце у файлі */
 #define SYS_GETCWD      28   /* (char* buf, size_t len) -> довжина; поточна тека програми */
+#define SYS_RUN         29   /* (const char* path, const char* args, const char* out) -> номер завдання:
+                                запустити програму, її вивід (stdout і stderr) писати у файл out */
+#define SYS_RUN_WAIT    30   /* (int job, int timeout_ms) -> код виходу або RUN_STILL (ще працює) */
+#define RUN_STILL     -100
 
 struct zwifi_net {
     char ssid[33];

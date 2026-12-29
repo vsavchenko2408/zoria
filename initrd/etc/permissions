@@ -18,3 +18,4 @@ sysinfo   read:/home  read:/initrd  read:/usb*
 wifipass  wifi
 calc
 zcc       read:/initrd  rw:/home  rw:/usb*  rw:/hd*
+edit      spawn  rw:/home  rw:/usb*  rw:/hd*  read:/initrd

@@ -351,6 +351,15 @@ static void open_selected(void) {
         draw_status();
         return;
     }
+    if (ends_with(e->name, ".c") || ends_with(e->name, ".h") || ends_with(e->name, ".txt") || ends_with(e->name, ".md")
+        || ends_with(e->name, ".csv") || ends_with(e->name, ".html") || ends_with(e->name, ".log") || ends_with(e->name, ".ini")) {
+        char args[400];
+        snprintf(args, sizeof args, "edit %s", path);          /* текст — у редакторі Code */
+        if (spawn("/initrd/bin/edit", args) == 0) snprintf(status, sizeof status, "Opened %s in Code", e->name);
+        else snprintf(status, sizeof status, "Could not start the editor");
+        draw_status();
+        return;
+    }
     const int pic = ends_with(e->name, ".png") || ends_with(e->name, ".jpg") || ends_with(e->name, ".jpeg") || ends_with(e->name, ".gif");
     if (ends_with(e->name, ".bmp") || pic) {
         free_view();

@@ -40,6 +40,10 @@ long tcp_recv(int s, void* buf, long len, int timeout_ms);   /* 0 — закри
 void tcp_close(int s);
 int  wifi_connect(int index, const char* password);
 int  spawn(const char* path, const char* args);      /* запустити іншу програму окремо */
+/* Запустити програму, її вивід писати у файл out. Повертає номер завдання (або помилку < 0). */
+int  run(const char* path, const char* args, const char* out);
+/* Чекати завершення до timeout_ms: код виходу (-1 — програма впала) або RUN_STILL. */
+int  run_wait(int job, int timeout_ms);
 
 /* ---- математика (zmath.c): x87 і SSE2 процесора ---- */
 #define M_PI 3.14159265358979323846

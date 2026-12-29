@@ -126,7 +126,7 @@ void on_irq() {
 
     if (g_ctrl && is_letter(kNormal[code])) {                 // Ctrl+літера — за латинською клавішею
         const char cc = static_cast<char>(kNormal[code] - 'a' + 1);
-        if (cc == 3) { g_interrupt = true; return; }
+        if (cc == 3) g_interrupt = true;   // Ctrl+C: зупинити програму в терміналі, а вікнам — "копіювати"
         push(cc);
         return;
     }
@@ -154,7 +154,7 @@ void on_irq() {
     if (!c) return;
     if (g_caps && is_letter(kNormal[code])) c = g_shift ? kNormal[code] : kShift[code];
     if (g_ctrl && is_letter(kNormal[code])) c = static_cast<char>(kNormal[code] - 'a' + 1); // Ctrl+A = 1 ...
-    if (c == 3) { g_interrupt = true; return; }   // Ctrl+C — сигнал "зупинити програму", не символ
+    if (c == 3) g_interrupt = true;   // Ctrl+C — сигнал "зупинити програму" (і символ — для вікон)
     push(c);
 }
 

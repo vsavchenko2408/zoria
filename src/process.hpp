@@ -33,6 +33,8 @@ struct Process {
     void* window;                 // вікно програми (userwin), якщо вона його відкрила
     uint32_t sockets;             // з'єднання TCP програми (біт на номер) — закрити при виході
     perms::Set perms;             // що програмі дозволено (пісочниця)
+    char out_path[vfs::kMaxPath]; // не порожній — stdout і stderr ідуть у цей файл (SYS_RUN)
+    uint64_t out_off;
 };
 
 // Завантажити ELF і запустити. error — опис помилки, якщо повернуто nullptr.

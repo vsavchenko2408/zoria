@@ -1,4 +1,5 @@
 #include "net.hpp"
+#include "lock.hpp"
 #include "wifi.hpp"
 #include "syscall.hpp"
 #include "process.hpp"
@@ -48,6 +49,11 @@ bool user_path(proc::Process* p, uint64_t ptr, char out[vfs::kMaxPath]) {
 int64_t sys_write(proc::Process* p, uint64_t fd, uint64_t buf, uint64_t len) {
     if (!user_range(buf, len)) return E_BADPTR;
     const char* data = reinterpret_cast<const char*>(buf);
+    if ((fd == STDOUT || fd == STDERR) && p->out_path[0]) {     // вивід у файл (SYS_RUN)
+        const int64_t n = vfs::write(p->out_path, p->out_off, data, len);
+        if (n > 0) p->out_off += uint64_t(n);
+        return int64_t(len);
+    }
     if (fd == STDOUT || fd == STDERR) {
         if (fd == STDERR) console.set_color({255, 140, 120});
         for (uint64_t i = 0; i < len; ++i) {
@@ -123,6 +129,56 @@ int64_t sys_open(proc::Process* p, uint64_t path_ptr, uint64_t mode) {
     f.offset = offset;
     for (int i = 0; i < vfs::kMaxPath; ++i) f.path[i] = path[i];
     return fd;
+}
+
+// Завдання SYS_RUN: програма, яку запустила інша і чекає на її завершення.
+struct Job { proc::Process* p; uint64_t owner; };
+Job g_jobs[16];
+
+int64_t sys_run(proc::Process* p, uint64_t path_ptr, uint64_t args_ptr, uint64_t out_ptr) {
+    char path[vfs::kMaxPath], out[vfs::kMaxPath], args[256];
+    if (!user_path(p, path_ptr, path) || !user_path(p, out_ptr, out)) return E_BADPTR;
+    if (!perms::need_cap(p->perms, perms::Spawn)) return E_DENIED;
+    if (!perms::need_path(p->perms, out, true)) return E_DENIED;
+    int n = 0;
+    if (args_ptr && user_range(args_ptr, 1)) {
+        const char* s = reinterpret_cast<const char*>(args_ptr);
+        for (; n < 255 && user_range(args_ptr + uint64_t(n), 1) && s[n]; ++n) args[n] = s[n];
+    } else {
+        for (; n < 255 && path[n]; ++n) args[n] = path[n];
+    }
+    args[n] = 0;
+    int slot = -1;
+    for (int i = 0; i < 16; ++i) if (!g_jobs[i].p) { slot = i; break; }
+    if (slot < 0) return E_FAIL;
+    if (!vfs::writable(out) || !vfs::create(out)) return E_FAIL;
+    vfs::truncate(out);
+    const char* error = nullptr;
+    proc::Process* c = proc::spawn(path, args, p->cwd, error);
+    if (!c) return E_NOENT;
+    {
+        IrqGuard guard;
+        for (int i = 0; i < vfs::kMaxPath; ++i) c->out_path[i] = out[i];
+        c->out_off = 0;
+        c->thread->con = nullptr;
+        c->thread->terminal = nullptr;
+    }
+    g_jobs[slot] = {c, uint64_t(p->thread->id)};
+    return slot;
+}
+
+int64_t sys_run_wait(proc::Process* p, uint64_t job, uint64_t timeout_ms) {
+    if (job >= 16 || !g_jobs[job].p || g_jobs[job].owner != uint64_t(p->thread->id)) return E_BADFD;
+    proc::Process* c = g_jobs[job].p;
+    const uint64_t until = timer::ticks() + (timeout_ms * timer::kHz + 999) / 1000;
+    while (!c->finished) {
+        if (timer::ticks() >= until) return RUN_STILL;
+        sched::sleep_ms(10);
+    }
+    const int code = c->exit_code;
+    g_jobs[job].p = nullptr;
+    delete c;
+    return code;
 }
 
 int64_t sys_sbrk(proc::Process* p, int64_t inc) {
@@ -325,6 +381,8 @@ void dispatch(InterruptFrame* f) {
             r = pos;
             break;
         }
+        case SYS_RUN:      r = sys_run(p, a, b, c); break;
+        case SYS_RUN_WAIT: r = sys_run_wait(p, a, b); break;
         case SYS_GETCWD: {
             uint64_t n = 0;
             while (n < uint64_t(vfs::kMaxPath) && p->cwd[n]) ++n;

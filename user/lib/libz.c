@@ -30,6 +30,8 @@ void tcp_close(int s) { syscall3(SYS_TCP_CLOSE, s, 0, 0); }
 int  wifi_network(int index, struct zwifi_net* out) { return (int)syscall3(SYS_WIFI_NETWORK, index, (long)out, 0); }
 int  wifi_connect(int index, const char* password) { return (int)syscall3(SYS_WIFI_CONNECT, index, (long)password, 0); }
 int  spawn(const char* path, const char* args) { return (int)syscall3(SYS_SPAWN, (long)path, (long)args, 0); }
+int  run(const char* path, const char* args, const char* out) { return (int)syscall3(SYS_RUN, (long)path, (long)args, (long)out); }
+int  run_wait(int job, int timeout_ms) { return (int)syscall3(SYS_RUN_WAIT, job, timeout_ms, 0); }
 
 void zoria_before_exit(void);                       /* libc.c: atexit і буфери файлів */
 void exit(int code) { zoria_before_exit(); syscall3(SYS_EXIT, code, 0, 0); for (;;) {} }
