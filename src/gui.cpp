@@ -3,6 +3,7 @@
 #include "timer.hpp"
 #include "rtc.hpp"
 #include "acpi.hpp"
+#include "keyboard.hpp"
 
 namespace gui {
 
@@ -133,6 +134,7 @@ void Desktop::init(Framebuffer* screen, const char* title) {
     draw_clock();
     draw_taskbar();
     draw_tray_network();
+    draw_tray_lang();
     mx_ = int64_t(screen->width()) / 2;
     my_ = int64_t(screen->height()) / 2;
     flush_all();
@@ -439,6 +441,16 @@ void Desktop::draw_tray_network() {
     invalidate({x, 0, kNetIconW, kTopBarH});
 }
 
+void Desktop::draw_tray_lang() {
+    const int l = keyboard::layout();
+    lang_drawn_ = l;
+    const int64_t x = lang_left();
+    wallpaper_.gradient_rect(x, 0, kLangW, kTopBarH, {255, 160, 60}, {200, 70, 40});
+    wallpaper_.draw_text(uint64_t(x + 7), 12, l ? "UK" : "EN", {255, 255, 255}, 1);
+    wallpaper_.draw_text(uint64_t(x + 8), 12, l ? "UK" : "EN", {255, 255, 255}, 1);   // жирніше
+    invalidate({x, 0, kLangW, kTopBarH});
+}
+
 uint32_t Desktop::taskbar_signature() const {
     uint32_t h = 2166136261u;
     auto mix = [&](uint64_t v) { h = (h ^ uint32_t(v)) * 16777619u; h = (h ^ uint32_t(v >> 32)) * 16777619u; };
@@ -452,7 +464,7 @@ uint32_t Desktop::taskbar_signature() const {
 
 void Desktop::draw_taskbar() {
     task_sig_ = taskbar_signature();
-    const int64_t left = kTaskStart, right = tray_left() - 8;
+    const int64_t left = kTaskStart, right = lang_left() - 8;
     wallpaper_.gradient_rect(left, 0, right - left, kTopBarH, {255, 160, 60}, {200, 70, 40});
     // Кнопки в порядку відкриття (нижні вікна — першими), лише відкриті або згорнуті.
     task_count_ = 0;
@@ -587,6 +599,7 @@ void Desktop::set_scale(int percent) {
     draw_clock();
     draw_taskbar();
     draw_tray_network();
+    draw_tray_lang();
     menu_.open = netpop_.open = false;
     panel_open_ = 0;
     toast_.shown = false;
@@ -717,6 +730,8 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
         const int64_t clock_x = lw() - 8 * 2 * 8 - 16;
         if (mx_ >= clock_x - 4) { open_panel(2); return; }              // годинник
         if (mx_ >= clock_x - 150 && mx_ < clock_x - 10) { open_panel(1); return; }   // батарея
+        const int64_t ll = lang_left();
+        if (mx_ >= ll && mx_ < ll + kLangW) { keyboard::toggle_layout(); draw_tray_lang(); return; }   // EN/UK
         const int64_t tl = tray_left();
         if (mx_ >= tl && mx_ < tl + kNetIconW) {         // значок мережі
             close_panel();
@@ -834,6 +849,7 @@ void Desktop::on_second() {
     if (toast_.shown && timer::ticks() > toast_.until) hide_toast();
     if (panel_open_) render_panel();
     if (net_state_ && net_state_() != net_state_drawn_) draw_tray_network();
+    if (keyboard::layout() != lang_drawn_) draw_tray_lang();
     for (int i = 0; i < count_; ++i) windows_[i]->on_second();
 }
 

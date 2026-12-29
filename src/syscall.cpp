@@ -83,6 +83,12 @@ int64_t sys_read(proc::Process* p, uint64_t fd, uint64_t buf, uint64_t len) {
         uint64_t n = 0;
         do {
             if (key < 0x100) out[n++] = char(key);       // стрілки програмам поки не передаємо
+            else if (key >= 0x400) {                     // кирилиця — байтами UTF-8
+                char u[4];
+                const int k = keyboard::utf8_encode(key, u);
+                if (n + uint64_t(k) > len) break;
+                for (int i = 0; i < k; ++i) out[n++] = u[i];
+            }
         } while (n < len && (key = keyboard::get_char()) >= 0);
         return int64_t(n);
     }

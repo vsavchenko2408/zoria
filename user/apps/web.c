@@ -56,6 +56,7 @@ typedef struct {
     int indent;        /* відступ (списки, цитати) */
     int space_before;  /* між словами в рядку був пробіл */
     int img;           /* номер картинки або -1 */
+    int field;         /* номер поля форми або -1 */
     /* після розкладки */
     int x, y, w, h;
 } Word;
@@ -87,6 +88,44 @@ static void images_clear(void) {
     g_img_pixels = 0;
 }
 
+/* ---------- форми ---------- */
+enum { F_TEXT, F_PASSWORD, F_HIDDEN, F_SUBMIT, F_CHECK, F_RADIO, F_SELECT };
+typedef struct { char label[64]; char value[128]; } Option;
+typedef struct {
+    int form, type, size, checked;
+    char name[64];
+    char value[512];          /* UTF-8; для кнопки — підпис */
+    char bvalue[128];         /* значення кнопки, що піде у форму */
+    Option* opts; int nopts, cur;
+} Field;
+typedef struct { char action[1024]; int post; } Form;
+static Field* g_fields = 0;
+static int g_nfields = 0, g_capfields = 0, g_focus = -1;
+static Form g_forms[32];
+static int g_nforms = 0, g_cur_form = -1;
+#define MAX_FIELDS 300
+
+static void fields_clear(void) {
+    for (int i = 0; i < g_nfields; ++i) if (g_fields[i].opts) free(g_fields[i].opts);
+    g_nfields = 0; g_nforms = 0; g_cur_form = -1; g_focus = -1;
+}
+
+static int add_field(int type, const char* name, const char* value) {
+    if (g_nfields >= MAX_FIELDS) return -1;
+    if (g_nfields == g_capfields) {
+        int cap = g_capfields ? g_capfields * 2 : 32;
+        Field* n = (Field*)malloc(sizeof(Field) * (size_t)cap);
+        if (g_fields) { memcpy(n, g_fields, sizeof(Field) * (size_t)g_nfields); free(g_fields); }
+        g_fields = n; g_capfields = cap;
+    }
+    Field* f = &g_fields[g_nfields];
+    memset(f, 0, sizeof *f);
+    f->form = g_cur_form; f->type = type; f->size = 20;
+    snprintf(f->name, sizeof f->name, "%s", name ? name : "");
+    snprintf(f->value, sizeof f->value, "%s", value ? value : "");
+    return g_nfields++;
+}
+
 static int add_image(const char* url, int aw, int ah) {
     if (g_nimgs >= MAX_IMAGES) return -1;
     if (g_nimgs == g_capimgs) {
@@ -108,6 +147,7 @@ static void page_clear(void) {
     for (int i = 0; i < g_nlinks; ++i) free(g_links[i]);
     g_nwords = g_ntext = g_nlinks = 0;
     images_clear();
+    fields_clear();
     g_scroll = 0;
     g_title[0] = 0;
 }
@@ -130,7 +170,8 @@ static int add_text(const char* s, int n) {
 static int pending_brk = BR_PARA, pending_space = 0, cur_indent = 0;
 
 static void add_word_img(const char* s, int n, int style, int link, int img) {
-    if (n <= 0 && img < 0) return;
+    if (n <= 0 && img == -1) return;          /* img == -2 — порожнє слово для поля форми */
+    if (img == -2) img = -1;
     if (g_nwords == g_capwords) {
         int cap = g_capwords ? g_capwords * 2 : 4096;
         Word* w = (Word*)malloc(sizeof(Word) * (size_t)cap);
@@ -139,7 +180,7 @@ static void add_word_img(const char* s, int n, int style, int link, int img) {
     }
     Word* w = &g_words[g_nwords++];
     w->text = add_text(s, n);
-    w->len = n; w->style = style; w->link = link; w->img = img;
+    w->len = n; w->style = style; w->link = link; w->img = img; w->field = -1;
     w->brk = pending_brk; w->indent = cur_indent; w->space_before = pending_space;
     pending_brk = BR_NONE; pending_space = 0;
 }
@@ -303,6 +344,35 @@ static void put_char_text(int cp) {
     }
 }
 
+static int utf8_put(char* out, int cp) {
+    if (cp < 0x80) { out[0] = (char)cp; return 1; }
+    if (cp < 0x800) { out[0] = (char)(0xC0 | (cp >> 6)); out[1] = (char)(0x80 | (cp & 0x3F)); return 2; }
+    out[0] = (char)(0xE0 | (cp >> 12)); out[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); out[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+}
+
+static int entity(const char* s, int* cp);
+
+/* Текст між поточним місцем і закривальним тегом (наприклад, "</button"): без тегів, з одним
+ * пробілом між словами, сутності розкодовано. Повертає позицію після закривального тегу. */
+static int inner_text(const char* s, int n, int i, const char* endtag, char* out, int cap) {
+    int k = 0, sp = 0;
+    while (i < n && !starts_ci(s + i, endtag)) {
+        char c = s[i];
+        if (c == '<') { while (i < n && s[i] != '>') ++i; ++i; sp = 1; continue; }
+        if (is_space(c)) { sp = 1; ++i; continue; }
+        if (sp && k > 0 && k < cap - 1) out[k++] = ' ';
+        sp = 0;
+        int cp;
+        if (c == '&') { int el = entity(s + i + 1, &cp); if (el) { if (k < cap - 4) k += utf8_put(out + k, cp); i += el + 1; continue; } }
+        if (k < cap - 1) out[k++] = c;
+        ++i;
+    }
+    out[k] = 0;
+    while (i < n && s[i] != '>') ++i;
+    return i < n ? i + 1 : n;
+}
+
 /* Рядок UTF-8 (наприклад, значення атрибута) — у текст сторінки, з розкодуванням літер. */
 static void put_text_utf8(const char* t) {
     const unsigned char* p = (const unsigned char*)t;
@@ -365,7 +435,7 @@ static void parse_html(const char* s, int n) {
             if (!name[0] || name[0] == '!' || name[0] == '?') continue;
             /* Вміст, який не показуємо. */
             if (!closing && (!strcmp(name, "script") || !strcmp(name, "style") || !strcmp(name, "svg") ||
-                             !strcmp(name, "template") || !strcmp(name, "iframe") || !strcmp(name, "select"))) {
+                             !strcmp(name, "template") || !strcmp(name, "iframe"))) {
                 char endtag[24]; snprintf(endtag, sizeof endtag, "</%s", name);
                 while (i < n && !starts_ci(s + i, endtag)) ++i;
                 while (i < n && s[i] != '>') ++i;
@@ -392,6 +462,19 @@ static void parse_html(const char* s, int n) {
                 int hs = lvl == 1 ? ST_H1 : lvl == 2 ? ST_H2 : ST_H3;
                 if (closing) style &= ~(ST_H1 | ST_H2 | ST_H3 | ST_BOLD); else style |= hs | ST_BOLD;
                 continue;
+            }
+            if (!strcmp(name, "form")) {
+                if (closing) g_cur_form = -1;
+                else if (g_nforms < 32) {
+                    Form* f = &g_forms[g_nforms];
+                    char act[1024], m[16] = "";
+                    if (!attr(tag, tlen, "action", act, sizeof act) || !act[0]) snprintf(act, sizeof act, "%s", g_url);
+                    if (!strncmp(g_url, "about:", 6) || !strncmp(act, "http", 4)) snprintf(f->action, sizeof f->action, "%s", act);
+                    else resolve(g_url, act, f->action, sizeof f->action);
+                    attr(tag, tlen, "method", m, sizeof m);
+                    f->post = starts_ci(m, "post");
+                    g_cur_form = g_nforms++;
+                }
             }
             if (!strcmp(name, "p") || is_block(name)) { brk(!strcmp(name, "p") || !strcmp(name, "table") || !strcmp(name, "blockquote") ? BR_PARA : BR_LINE);
                 if (!strcmp(name, "blockquote")) cur_indent += closing ? -24 : 24;
@@ -458,12 +541,85 @@ static void parse_html(const char* s, int n) {
                 style = saved;
                 continue;
             }
-            if ((!strcmp(name, "input") || !strcmp(name, "button")) && !closing) {
-                char v[64], type[24] = "";
+            if ((!strcmp(name, "input") || !strcmp(name, "button") || !strcmp(name, "textarea") || !strcmp(name, "select")) && !closing) {
+                char v[512], type[24] = "", nm[64] = "", tmpv[16];
                 attr(tag, tlen, "type", type, sizeof type);
-                /* Показуємо лише кнопки; приховані й текстові поля — ні (форм поки немає). */
-                int is_button = !strcmp(name, "button") || starts_ci(type, "submit") || starts_ci(type, "button");
-                if (is_button && attr(tag, tlen, "value", v, sizeof v) && v[0]) { add_word("[", 1, style, -1); put_text_utf8(v); flush_word(); add_word("]", 1, style, -1); }
+                attr(tag, tlen, "name", nm, sizeof nm);
+                if (!attr(tag, tlen, "value", v, sizeof v)) v[0] = 0;
+                int ft, idx = -1;
+                if (!strcmp(name, "button")) {
+                    char label[200];
+                    i = inner_text(s, n, i, "</button", label, sizeof label);
+                    if (starts_ci(type, "reset") || (type[0] && starts_ci(type, "button"))) {   /* для JavaScript — показуємо лише текст */
+                        if (label[0]) { add_word("[", 1, style, -1); put_text_utf8(label); flush_word(); add_word("]", 1, style, -1); }
+                        continue;
+                    }
+                    idx = add_field(F_SUBMIT, nm, label[0] ? label : "Submit");
+                    if (idx >= 0) snprintf(g_fields[idx].bvalue, sizeof g_fields[idx].bvalue, "%s", v);
+                } else if (!strcmp(name, "textarea")) {
+                    char text[512];
+                    i = inner_text(s, n, i, "</textarea", text, sizeof text);
+                    idx = add_field(F_TEXT, nm, text);
+                    if (idx >= 0) g_fields[idx].size = 40;
+                } else if (!strcmp(name, "select")) {
+                    idx = add_field(F_SELECT, nm, "");
+                    Field* f = idx >= 0 ? &g_fields[idx] : 0;
+                    int e = i;
+                    while (e < n && !starts_ci(s + e, "</select")) ++e;
+                    /* варіанти <option value=...>текст */
+                    int p = i;
+                    while (f && p < e) {
+                        if (s[p] == '<' && starts_ci(s + p + 1, "option")) {
+                            int te = p; while (te < e && s[te] != '>') ++te;
+                            const char* otag = s + p + 1; int otlen = te - p - 1;
+                            char ov[128], ol[64]; int has_v = attr(otag, otlen, "value", ov, sizeof ov);
+                            int sel = 0; for (int q = 0; q + 8 <= otlen; ++q) if (starts_ci(otag + q, "selected")) sel = 1;
+                            int le = te + 1; while (le < e && s[le] != '<') ++le;
+                            char raw[64]; int rl = le - te - 1; if (rl > 63) rl = 63; if (rl < 0) rl = 0;
+                            memcpy(raw, s + te + 1, (size_t)rl); raw[rl] = 0;
+                            inner_text(raw, rl, 0, "\x01", ol, sizeof ol);
+                            if (!f->opts) f->opts = (Option*)malloc(sizeof(Option) * 64);
+                            if (f->nopts < 64) {
+                                Option* o = &f->opts[f->nopts];
+                                snprintf(o->label, sizeof o->label, "%s", ol);
+                                snprintf(o->value, sizeof o->value, "%s", has_v ? ov : ol);
+                                if (sel) f->cur = f->nopts;
+                                ++f->nopts;
+                            }
+                            p = te;
+                        }
+                        ++p;
+                    }
+                    while (e < n && s[e] != '>') ++e;
+                    i = e < n ? e + 1 : n;
+                    if (f && !f->nopts) { f->type = F_HIDDEN; }
+                } else {
+                    if (starts_ci(type, "hidden")) { add_field(F_HIDDEN, nm, v); continue; }
+                    if (starts_ci(type, "reset") || starts_ci(type, "file") || starts_ci(type, "image")) continue;
+                    if (starts_ci(type, "button")) {                    /* кнопка для JavaScript — лише підпис */
+                        if (v[0]) { add_word("[", 1, style, -1); put_text_utf8(v); flush_word(); add_word("]", 1, style, -1); }
+                        continue;
+                    }
+                    ft = starts_ci(type, "submit") ? F_SUBMIT : starts_ci(type, "password") ? F_PASSWORD
+                       : starts_ci(type, "checkbox") ? F_CHECK : starts_ci(type, "radio") ? F_RADIO : F_TEXT;
+                    if (ft == F_SUBMIT) {
+                        idx = add_field(F_SUBMIT, nm, v[0] ? v : "Submit");
+                        if (idx >= 0) snprintf(g_fields[idx].bvalue, sizeof g_fields[idx].bvalue, "%s", v);
+                    } else if (ft == F_CHECK || ft == F_RADIO) {
+                        idx = add_field(ft, nm, v[0] ? v : "on");
+                        int checked = 0; for (int q = 0; q + 7 <= tlen; ++q) if (starts_ci(tag + q, "checked")) checked = 1;
+                        if (idx >= 0) g_fields[idx].checked = checked;
+                    } else {
+                        idx = add_field(ft, nm, v);
+                        if (idx >= 0 && attr(tag, tlen, "size", tmpv, sizeof tmpv) && atoi(tmpv) > 0) g_fields[idx].size = atoi(tmpv);
+                    }
+                }
+                if (idx >= 0) {
+                    pending_space = 1;
+                    add_word_img("", 0, 0, -1, -2);
+                    g_words[g_nwords - 1].field = idx;
+                    pending_space = 1;
+                }
                 continue;
             }
             continue;
@@ -510,6 +666,26 @@ static int img_box(const Word* w, int avail, int* bw, int* bh) {
     return 1;
 }
 
+static int utf8_chars(const char* t) { int n = 0; for (; *t; ++t) if (((unsigned char)*t & 0xC0) != 0x80) ++n; return n; }
+
+/* Розмір поля форми на сторінці. */
+static void field_box(const Field* f, int avail, int* bw, int* bh) {
+    int w = 0, h = 20;
+    switch (f->type) {
+        case F_TEXT: case F_PASSWORD: w = f->size * 8 + 12; if (w < 80) w = 80; if (w > 420) w = 420; break;
+        case F_SUBMIT: w = utf8_chars(f->value) * 8 + 18; break;
+        case F_CHECK: case F_RADIO: w = 14; h = 16; break;
+        case F_SELECT: {
+            int m = 4;
+            for (int k = 0; k < f->nopts; ++k) { int c = utf8_chars(f->opts[k].label); if (c > m) m = c; }
+            w = m * 8 + 30; if (w > 400) w = 400;
+            break;
+        }
+    }
+    if (w > avail) w = avail;
+    *bw = w; *bh = h;
+}
+
 static void layout(void) {
     int x = MARGIN, y = 10, line_h = LINE_H;
     const int right = W - MARGIN - 12;
@@ -520,6 +696,7 @@ static void layout(void) {
         if (w->style & ST_H3) wh = 18;
         int ib = 0, ibw, ibh;
         if (w->img >= 0 && img_box(w, right - MARGIN - w->indent, &ibw, &ibh)) { ww = ibw; wh = ibh + 4; ib = 1; }
+        if (w->field >= 0) { field_box(&g_fields[w->field], right - MARGIN - w->indent, &ibw, &ibh); ww = ibw; wh = ibh + 4; ib = 1; }
         if (w->brk) {
             y += line_h + (w->brk == BR_PARA ? 8 : 0);
             x = MARGIN + w->indent;
@@ -606,12 +783,71 @@ static void blit_img(const zimage* im, int x, int y, int dw, int dh) {
     }
 }
 
+/* Текст UTF-8 у прямокутнику: обрізаний справа (або показати кінець, якщо tail). */
+static void text_in_box(const char* t, int x, int y, int maxw, uint32_t col, int tail) {
+    int maxc = maxw / 8, n = utf8_chars(t);
+    const char* p = t;
+    if (n > maxc) {
+        if (tail) { for (int skip = n - maxc; skip > 0; --skip) gfx_utf8_next(&p); }
+    }
+    char buf[600]; int k = 0, c = 0;
+    while (*p && c < maxc && k < 590) {
+        const char* q = p; gfx_utf8_next(&q);
+        while (p < q) buf[k++] = *p++;
+        ++c;
+    }
+    buf[k] = 0;
+    gfx_text(&cv, x, y, buf, col, 1);
+}
+
+static void draw_field(const Word* w, int y) {
+    const Field* f = &g_fields[w->field];
+    const int x = w->x, bw = w->w, bh = w->h - 4, top = y + 2;
+    if (top < VIEW_Y || top + bh > VIEW_Y + VIEW_H) return;          /* лише цілком видимі */
+    const int focus = w->field == g_focus;
+    const uint32_t border = focus ? C_ACCENT : RGB(150, 146, 160);
+    switch (f->type) {
+        case F_TEXT: case F_PASSWORD: {
+            gfx_fill_rect(&cv, x, top, bw, bh, RGB(255, 255, 255));
+            gfx_rect(&cv, x, top, bw, bh, border);
+            if (focus) gfx_rect(&cv, x + 1, top + 1, bw - 2, bh - 2, border);
+            char stars[300];
+            const char* t = f->value;
+            if (f->type == F_PASSWORD) { int c = utf8_chars(f->value), k; if (c > 299) c = 299; for (k = 0; k < c; ++k) stars[k] = '*'; stars[k] = 0; t = stars; }
+            text_in_box(t, x + 5, top + 6, bw - 14, C_TEXT, 1);
+            if (focus) {
+                int c = utf8_chars(t), maxc = (bw - 14) / 8;
+                if (c > maxc) c = maxc;
+                gfx_fill_rect(&cv, x + 5 + c * 8, top + 4, 2, bh - 8, C_ACCENT);
+            }
+            break;
+        }
+        case F_SUBMIT:
+            gfx_fill_rect(&cv, x, top, bw, bh, RGB(228, 224, 236));
+            gfx_rect(&cv, x, top, bw, bh, RGB(130, 124, 150));
+            text_in_box(f->value, x + 9, top + 6, bw - 12, C_TEXT, 0);
+            break;
+        case F_CHECK: case F_RADIO:
+            gfx_fill_rect(&cv, x, top, bw, bh, RGB(255, 255, 255));
+            gfx_rect(&cv, x, top, bw, bh, border);
+            if (f->checked) gfx_fill_rect(&cv, x + 3, top + 3, bw - 6, bh - 6, f->type == F_CHECK ? C_LINK : C_TEXT);
+            break;
+        case F_SELECT:
+            gfx_fill_rect(&cv, x, top, bw, bh, RGB(246, 244, 250));
+            gfx_rect(&cv, x, top, bw, bh, border);
+            if (f->nopts) text_in_box(f->opts[f->cur].label, x + 5, top + 6, bw - 26, C_TEXT, 0);
+            gfx_text(&cv, x + bw - 14, top + 6, "v", C_TEXT, 1);
+            break;
+    }
+}
+
 static void draw_page(void) {
     gfx_fill_rect(&cv, 0, VIEW_Y, W, VIEW_H, C_BG);
     for (int i = 0; i < g_nwords; ++i) {
         Word* w = &g_words[i];
         int y = VIEW_Y + w->y - g_scroll;
         if (y + w->h < VIEW_Y || y >= VIEW_Y + VIEW_H) continue;
+        if (w->field >= 0) { draw_field(w, y); continue; }
         if (w->img >= 0) {
             int bw, bh;
             const Img* im = &g_imgs[w->img];
@@ -733,6 +969,8 @@ static void url_encode(const char* s, char* out, int cap) {
 
 /* ---------- HTTP ---------- */
 static char* g_resp = 0;
+static const char* g_post_body = 0;   /* не NULL — надіслати форму методом POST (лише перший запит) */
+static char g_post_len[24] = "";     /* "довжина\r\n" */
 static char g_tls_error[160] = "";
 static int g_secure = 0;
 static int g_insecure_once = 0;    /* користувач натиснув "Open anyway" — один раз без перевірки */
@@ -764,11 +1002,14 @@ static int http_get(const Url* u, char** body, int* status, char* location, char
         s = tcp_connect(ip, u->port, 10000);
         if (s < 0) { set_status("Could not connect to the server."); return -1; }
     }
-    char req[1600];
+    char req[1600 + 4096];
+    const int post = g_post_body != 0;
     int rl = snprintf(req, sizeof req,
-        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria/0.29 (web)\r\nAccept: %s\r\n"
-        "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", u->path, u->host,
-        g_quiet ? "image/png, image/jpeg, image/gif;q=0.9, */*;q=0.1" : "text/html, text/plain;q=0.9, */*;q=0.1");
+        "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria/0.30 (web)\r\nAccept: %s\r\n"
+        "Accept-Encoding: identity\r\nConnection: close\r\n%s%s\r\n%s", post ? "POST" : "GET", u->path, u->host,
+        g_quiet ? "image/png, image/jpeg, image/gif;q=0.9, */*;q=0.1" : "text/html, text/plain;q=0.9, */*;q=0.1",
+        post ? "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: " : "",
+        post ? g_post_len : "", post ? g_post_body : "");
     if (tls) ztls_write(tls, req, rl); else tcp_send(s, req, rl);
     if (!g_resp) g_resp = (char*)malloc(MAX_PAGE + 1);
     int got = 0;
@@ -915,6 +1156,8 @@ static const char* kHome =
     "<p>Type an address (like example.com) or words to search, then press Enter.</p>"
     "<h3>Try</h3><ul>"
     "<li><a href=\"http://frogfind.com/\">FrogFind</a> - search the web</li>"
+    "<li><a href=\"https://html.duckduckgo.com/html/\">DuckDuckGo</a> - search without JavaScript</li>"
+    "<li><a href=\"https://uk.wikipedia.org/wiki/%D0%A1%D0%BF%D0%B5%D1%86%D1%96%D0%B0%D0%BB%D1%8C%D0%BD%D0%B0:%D0%9F%D0%BE%D1%88%D1%83%D0%BA\">Wikipedia search</a> (Ukrainian)</li>"
     "<li><a href=\"http://68k.news/\">68k.news</a> - news headlines</li>"
     "<li><a href=\"http://info.cern.ch/hypertext/WWW/TheProject.html\">The first web page</a> (CERN, 1991)</li>"
     "<li><a href=\"http://neverssl.com/\">NeverSSL</a></li>"
@@ -962,6 +1205,7 @@ static void navigate(const char* target, int add_history) {
         draw_bar();
         char* body; int status = 0; char location[1024], ctype[128];
         int n = http_get(&u, &body, &status, location, ctype);
+        g_post_body = 0;                      /* після POST переспрямування — уже звичайний GET */
         if (n == -2) {
             /* Власний HTTPS не вдався — просимо FrogFind забрати сторінку. */
             char enc[1100]; url_encode(url, enc, sizeof enc);
@@ -1044,8 +1288,87 @@ static void go_back(void) {
     navigate(tmp, 0);
 }
 
+/* ---------- надсилання форми ---------- */
+static void navigate(const char* target, int add_history);
+
+static void qs_add(char* q, int cap, const char* name, const char* value) {
+    int len = (int)strlen(q);
+    if (len) { if (len < cap - 1) q[len++] = '&'; q[len] = 0; }
+    char enc[1600];
+    url_encode(name, enc, sizeof enc);
+    snprintf(q + len, (size_t)(cap - len), "%s=", enc);
+    len = (int)strlen(q);
+    url_encode(value, enc, sizeof enc);
+    snprintf(q + len, (size_t)(cap - len), "%s", enc);
+}
+
+static void submit_form(int form, int button) {
+    if (form < 0 || form >= g_nforms) { set_status("This field is not inside a form."); return; }
+    static char q[4096];
+    q[0] = 0;
+    for (int i = 0; i < g_nfields; ++i) {
+        const Field* f = &g_fields[i];
+        if (f->form != form || !f->name[0]) continue;
+        switch (f->type) {
+            case F_TEXT: case F_PASSWORD: case F_HIDDEN: qs_add(q, sizeof q, f->name, f->value); break;
+            case F_CHECK: case F_RADIO: if (f->checked) qs_add(q, sizeof q, f->name, f->value); break;
+            case F_SELECT: if (f->nopts) qs_add(q, sizeof q, f->name, f->opts[f->cur].value); break;
+            case F_SUBMIT: if (i == button) qs_add(q, sizeof q, f->name, f->bvalue[0] ? f->bvalue : f->value); break;
+        }
+    }
+    const Form* fm = &g_forms[form];
+    char url[1100 + 4096];
+    if (fm->post) {
+        snprintf(url, sizeof url, "%s", fm->action);
+        snprintf(g_post_len, sizeof g_post_len, "%d\r\n", (int)strlen(q));
+        g_post_body = q;
+        navigate(url, 1);
+        g_post_body = 0;
+    } else {
+        snprintf(url, sizeof url, "%s", fm->action);
+        char* hash = strchr(url, '#'); if (hash) *hash = 0;
+        char* qm = strchr(url, '?'); if (qm) *qm = 0;             /* GET замінює попередній запит */
+        int l = (int)strlen(url);
+        snprintf(url + l, sizeof url - (size_t)l, "?%s", q);
+        navigate(url, 1);
+    }
+}
+
+/* Перше поле після from (для Tab), -1 — немає. */
+static int next_text_field(int from) {
+    if (g_nfields <= 0) return -1;
+    for (int k = 1; k <= g_nfields; ++k) {
+        int i = (from + k) % g_nfields;
+        if (g_fields[i].type == F_TEXT || g_fields[i].type == F_PASSWORD) {
+            for (int w = 0; w < g_nwords; ++w) if (g_words[w].field == i) return i;   /* лише видимі */
+        }
+    }
+    return -1;
+}
+
 static void click_page(int x, int y) {
     int dy = y - VIEW_Y + g_scroll;
+    /* Поля форм */
+    for (int i = 0; i < g_nwords; ++i) {
+        Word* w = &g_words[i];
+        if (w->field < 0) continue;
+        if (!(x >= w->x && x < w->x + w->w && dy >= w->y && dy < w->y + w->h)) continue;
+        Field* f = &g_fields[w->field];
+        switch (f->type) {
+            case F_TEXT: case F_PASSWORD: g_focus = w->field; break;
+            case F_SUBMIT: g_focus = -1; submit_form(f->form, w->field); return;
+            case F_CHECK: f->checked = !f->checked; break;
+            case F_RADIO:
+                for (int k = 0; k < g_nfields; ++k)
+                    if (g_fields[k].type == F_RADIO && g_fields[k].form == f->form && !strcmp(g_fields[k].name, f->name)) g_fields[k].checked = 0;
+                f->checked = 1;
+                break;
+            case F_SELECT: if (f->nopts) f->cur = (f->cur + 1) % f->nopts; break;
+        }
+        draw_page();
+        return;
+    }
+    if (g_focus >= 0) { g_focus = -1; draw_page(); }
     for (int i = 0; i < g_nwords; ++i) {
         Word* w = &g_words[i];
         if (w->link < 0) continue;
@@ -1123,9 +1446,37 @@ int main(int argc, char** argv) {
             int n = (int)strlen(g_edit);
             if (k == '\n') { g_editing = 0; if (n) navigate(g_edit, 1); else draw_bar(); }
             else if (k == 27) { g_editing = 0; draw_bar(); }
-            else if (k == '\b') { if (n) g_edit[n - 1] = 0; draw_bar(); }
+            else if (k == '\b') {                                      /* стерти цілу літеру UTF-8 */
+                while (n > 0 && ((unsigned char)g_edit[n - 1] & 0xC0) == 0x80) --n;
+                if (n) g_edit[n - 1] = 0; else g_edit[0] = 0;
+                draw_bar();
+            }
             else if (k >= 32 && k < 127 && n < 1000) { g_edit[n] = (char)k; g_edit[n + 1] = 0; draw_bar(); }
+            else if (k >= 0xA0 && !(k >= KEY_UP && k <= KEY_RIGHT) && n < 996) { n += utf8_put(g_edit + n, k); g_edit[n] = 0; draw_bar(); }
             continue;
+        }
+        if (g_focus >= 0 && g_focus < g_nfields) {               /* набір у полі форми */
+            Field* f = &g_fields[g_focus];
+            int n = (int)strlen(f->value);
+            if (k == '\n') { int fm = f->form; g_focus = -1; submit_form(fm, -1); continue; }
+            if (k == 27) { g_focus = -1; draw_page(); continue; }
+            if (k == '\t') { g_focus = next_text_field(g_focus); draw_page(); continue; }
+            if (k == '\b') {
+                while (n > 0 && ((unsigned char)f->value[n - 1] & 0xC0) == 0x80) --n;
+                if (n > 0) --n;
+                f->value[n] = 0;
+                draw_page();
+                continue;
+            }
+            if ((k >= 32 && k < 127) || k >= 0xA0) {
+                if (k >= KEY_UP && k <= KEY_RIGHT) { /* стрілки — нижче, прокрутка */ }
+                else {
+                    char u[4]; int l = utf8_put(u, k);
+                    if (n + l < (int)sizeof f->value - 1) { memcpy(f->value + n, u, (size_t)l); f->value[n + l] = 0; }
+                    draw_page();
+                    continue;
+                }
+            }
         }
         if (k == KEY_DOWN) scroll_by(LINE_H * 3);
         else if (k == KEY_UP) scroll_by(-LINE_H * 3);

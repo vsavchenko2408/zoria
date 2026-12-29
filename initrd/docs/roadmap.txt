@@ -32,7 +32,8 @@ Browser first:
 done  v0.27 certificate checking (RSA, ECDSA, Mozilla roots); mouse wheel, maximize
 done  v0.28 Cyrillic and other letters in the font (UTF-8 in terminal and programs)
 done  v0.29 pictures in web and Files (PNG, JPEG, GIF)
-now   forms in web (search boxes, Ukrainian keyboard layout); WebP pictures later
+done  v0.30 forms in web, Ukrainian keyboard layout
+next  web: keep-alive and faster TCP, CSS colours and backgrounds, WebP, SVG
 After the browser - what makes Zoria not a Linux clone:
 next  sandbox: each program gets explicit permissions (network, folders);
       Zoria asks you when a program wants more

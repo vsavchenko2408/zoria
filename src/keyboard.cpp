@@ -25,14 +25,37 @@ constexpr char kShift[128] = {
     '*', 0, ' ',
 };
 
-constexpr uint8_t SC_LSHIFT = 0x2A, SC_RSHIFT = 0x36, SC_CAPS = 0x3A, SC_CTRL = 0x1D;
+// Українська розкладка (стандартна, як у Windows "Українська (розширена)"): для кожного
+// скан-коду — мала літера (Unicode); 0 — як у US.
+constexpr uint16_t kUkr[128] = {
+    // 0x00..0x0F: цифри — як у US (окремі символи з Shift — нижче)
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    // 0x10 q w e r t y u i o p [ ]
+    0x439,0x446,0x443,0x43A,0x435,0x43D,0x433,0x448,0x449,0x437,0x445,0x457, 0,0,
+    // 0x1E a s d f g h j k l ; ' `
+    0x444,0x456,0x432,0x430,0x43F,0x440,0x43E,0x43B,0x434,0x436,0x454,'\'' ,
+    0, 0x491,          // 0x2A Shift, 0x2B \ -> ґ
+    // 0x2C z x c v b n m , . /
+    0x44F,0x447,0x441,0x43C,0x438,0x442,0x44C,0x431,0x44E,'.',
+};
+
+int g_layout = 0;
+
+int upper_cyr(int c) {
+    if (c >= 0x430 && c <= 0x44F) return c - 0x20;
+    switch (c) { case 0x456: return 0x406; case 0x457: return 0x407; case 0x454: return 0x404; case 0x491: return 0x490; }
+    return c;
+}
+
+constexpr uint8_t SC_LSHIFT = 0x2A, SC_RSHIFT = 0x36, SC_CAPS = 0x3A, SC_CTRL = 0x1D, SC_ALT = 0x38;
 
 // Кільцевий буфер: переривання пише, головний цикл читає.
 constexpr unsigned kBufSize = 64;
 volatile int g_buf[kBufSize];
 volatile unsigned g_head = 0, g_tail = 0;
 
-bool g_shift = false, g_caps = false, g_ctrl = false, g_extended = false;
+bool g_shift = false, g_caps = false, g_ctrl = false, g_alt = false, g_extended = false;
+bool g_combo_used = false;   // у цьому натисканні Alt+Shift уже перемкнули розкладку
 volatile bool g_interrupt = false;
 
 void push(int c) {
@@ -62,23 +85,66 @@ void on_irq() {
 
     if (g_extended) {
         g_extended = false;
+        if (code == SC_CTRL) { g_ctrl = !released; return; }   // правий Ctrl
+        if (code == SC_ALT) {                                  // правий Alt
+            g_alt = !released;
+            if (!released && g_shift && !g_combo_used) { toggle_layout(); g_combo_used = true; }
+            if (released) g_combo_used = false;
+            return;
+        }
         if (released) return;
         switch (code) {
             case 0x48: push(KeyUp); break;
             case 0x50: push(KeyDown); break;
             case 0x4B: push(KeyLeft); break;
             case 0x4D: push(KeyRight); break;
-            case SC_CTRL: g_ctrl = true; break;
             default: break;
         }
         return;
     }
 
-    if (code == SC_LSHIFT || code == SC_RSHIFT) { g_shift = !released; return; }
+    if (code == SC_LSHIFT || code == SC_RSHIFT) {
+        g_shift = !released;
+        if (!released && g_alt && !g_combo_used) { toggle_layout(); g_combo_used = true; }   // Alt+Shift
+        if (released) g_combo_used = false;
+        return;
+    }
     if (code == SC_CTRL) { g_ctrl = !released; return; }
+    if (code == SC_ALT) {
+        g_alt = !released;
+        if (!released && g_shift && !g_combo_used) { toggle_layout(); g_combo_used = true; }  // Shift+Alt
+        if (released) g_combo_used = false;
+        return;
+    }
     if (released) return;
     if (code == SC_CAPS) { g_caps = !g_caps; return; }
 
+    if (g_ctrl && is_letter(kNormal[code])) {                 // Ctrl+літера — за латинською клавішею
+        const char cc = static_cast<char>(kNormal[code] - 'a' + 1);
+        if (cc == 3) { g_interrupt = true; return; }
+        push(cc);
+        return;
+    }
+    if (g_layout == 1 && !g_ctrl) {
+        int u = code < 128 ? kUkr[code] : 0;
+        if (u) {
+            const bool letter = u >= 0x400;
+            if (letter && (g_shift != g_caps)) u = upper_cyr(u);
+            else if (!letter && g_shift) u = u == '.' ? ',' : u == '\'' ? 0x2BC : u;   // Shift+/ — кома
+            push(u == 0x2BC ? '\'' : u);
+            return;
+        }
+        if (g_shift) {                       // цифровий ряд: інші знаки, ніж у US
+            switch (code) {
+                case 0x03: push('"'); return;          // Shift+2
+                case 0x04: push('#'); return;          // Shift+3 (№ у шрифті немає)
+                case 0x05: push(';'); return;          // Shift+4
+                case 0x07: push(':'); return;          // Shift+6
+                case 0x08: push('?'); return;          // Shift+7
+                default: break;
+            }
+        }
+    }
     char c = g_shift ? kShift[code] : kNormal[code];
     if (!c) return;
     if (g_caps && is_letter(kNormal[code])) c = g_shift ? kNormal[code] : kShift[code];
@@ -91,6 +157,18 @@ bool take_interrupt() {
     const bool v = g_interrupt;
     g_interrupt = false;
     return v;
+}
+
+int layout() { return g_layout; }
+void set_layout(int l) { g_layout = l ? 1 : 0; }
+void toggle_layout() { g_layout ^= 1; }
+
+int utf8_encode(int cp, char out[4]) {
+    if (cp < 0x80) { out[0] = char(cp); return 1; }
+    if (cp < 0x800) { out[0] = char(0xC0 | (cp >> 6)); out[1] = char(0x80 | (cp & 0x3F)); return 2; }
+    if (cp < 0x10000) { out[0] = char(0xE0 | (cp >> 12)); out[1] = char(0x80 | ((cp >> 6) & 0x3F)); out[2] = char(0x80 | (cp & 0x3F)); return 3; }
+    out[0] = char(0xF0 | (cp >> 18)); out[1] = char(0x80 | ((cp >> 12) & 0x3F)); out[2] = char(0x80 | ((cp >> 6) & 0x3F)); out[3] = char(0x80 | (cp & 0x3F));
+    return 4;
 }
 
 int get_char() {

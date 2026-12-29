@@ -5,7 +5,8 @@
 
 namespace keyboard {
 
-// Спеціальні клавіші, що не мають символу (значення > 0xFF).
+// Символи: ASCII або код Unicode (кирилиця — 0x400 і вище, у розкладці "UK").
+// Спеціальні клавіші, що не мають символу (значення 0x100..0x103).
 enum Key : int {
     KeyUp = 0x100, KeyDown, KeyLeft, KeyRight,
 };
@@ -14,5 +15,14 @@ void init();
 void on_irq();           // викликається з переривання IRQ1
 int  get_char();         // наступний символ або -1, якщо черга порожня
 bool take_interrupt();   // чи натискали Ctrl+C (і скинути прапорець)
+
+// Розкладка: 0 — англійська (US), 1 — українська (ЙЦУКЕН). Перемикання — Alt+Shift
+// або клік по "EN"/"UK" у треї.
+int  layout();
+void set_layout(int l);
+void toggle_layout();
+
+// Код Unicode -> UTF-8 (до 4 байтів). Повертає кількість байтів.
+int  utf8_encode(int cp, char out[4]);
 
 } // namespace keyboard

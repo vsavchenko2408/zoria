@@ -1104,7 +1104,9 @@ void complete() {
 
 void replace_line(const char* text) {
     console.show_cursor(false);
-    while (g_len) { console.backspace(); --g_len; }
+    for (unsigned i = 0; i < g_len; ++i)                 // по одному стиранню на літеру, не на байт
+        if ((static_cast<unsigned char>(g_line[i]) & 0xC0) != 0x80) console.backspace();
+    g_len = 0;
     for (; text[g_len] && g_len < kMaxLine; ++g_len) {
         g_line[g_len] = text[g_len];
         console.print(text[g_len]);
@@ -1122,6 +1124,16 @@ void welcome() {
 
 void on_key(int key) {
     if (key == keyboard::KeyUp || key == keyboard::KeyDown) { history_step(key == keyboard::KeyUp); return; }
+    if (key >= 0x400) {                         // кирилиця з української розкладки — у рядок як UTF-8
+        char u[4];
+        const int n = keyboard::utf8_encode(key, u);
+        if (g_len + n > kMaxLine) return;
+        console.show_cursor(false);
+        g_hist_pos = 0;
+        for (int i = 0; i < n; ++i) { g_line[g_len++] = u[i]; console.print(u[i]); }
+        console.show_cursor(true);
+        return;
+    }
     if (key > 0xFF) return; // стрілки вліво/вправо поки ігноруємо
     if (key == '\t') { complete(); return; }
 
@@ -1149,7 +1161,11 @@ void on_key(int key) {
     }
     g_hist_pos = 0; // будь-яке редагування — це вже нова команда
     if (c == '\b') {
-        if (g_len) { --g_len; console.backspace(); }
+        if (g_len) {                                // стерти цілу літеру (UTF-8 — кілька байтів)
+            while (g_len > 1 && (static_cast<unsigned char>(g_line[g_len - 1]) & 0xC0) == 0x80) --g_len;
+            --g_len;
+            console.backspace();
+        }
     } else if (c >= ' ' && c <= '~' && g_len < kMaxLine) {
         g_line[g_len++] = c;
         console.print(c);

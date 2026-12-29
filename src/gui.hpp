@@ -196,6 +196,8 @@ private:
     // Панель запущених програм і трей.
     void draw_taskbar();
     void draw_tray_network();
+    void draw_tray_lang();                 // "EN" / "UK" — розкладка клавіатури
+    int64_t lang_left() const { return tray_left() - kLangW; }
     int64_t tray_left() const;          // де починається трей (значок мережі)
     uint32_t taskbar_signature() const;
     void draw_background();
@@ -206,11 +208,12 @@ private:
     Framebuffer* screen_ = nullptr;
     Framebuffer back_;         // задній буфер
     static constexpr int64_t kMenuButtonW = 136, kMenuItemH = 34, kMenuSepH = 10;
-    static constexpr int64_t kTaskStart = 206, kNetIconW = 36;
+    static constexpr int64_t kTaskStart = 206, kNetIconW = 36, kLangW = 30;
     Popup menu_, netpop_;
     PopupFill net_fill_ = nullptr;
     TrayState net_state_ = nullptr;
     int net_state_drawn_ = -1;
+    int lang_drawn_ = -1;
     struct TaskSlot { Window* w; int64_t x, width; };
     TaskSlot tasks_[kMaxWindows] = {};
     int task_count_ = 0;
