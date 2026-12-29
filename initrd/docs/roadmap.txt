@@ -16,6 +16,7 @@ done  v0.12 windows for programs, paint
 done  v0.13 power saving: CPU speed (SpeedStep), backlight, dimming
 done  v0.14 USB mouse, brightness keys
 done  v0.15 FPU/SSE for programs, math library, calculator
+done  v0.16 Zoria menu and Settings window
 
 next  file manager
 next  object shell: commands pass tables, not text

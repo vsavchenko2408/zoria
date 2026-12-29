@@ -108,8 +108,9 @@ void Desktop::init(Framebuffer* screen, const char* title) {
     screen_ = screen;
     back_ = make_buffer(screen->width(), screen->height());
     wallpaper_ = make_buffer(screen->width(), screen->height());
+    title_ = title;
     draw_background();
-    wallpaper_.draw_text(16, 8, title, {255, 255, 255}, 2);
+    draw_menu_button();
     draw_clock();
     mx_ = int64_t(screen->width()) / 2;
     my_ = int64_t(screen->height()) / 2;
@@ -163,6 +164,71 @@ void Desktop::draw_clock() {
         wallpaper_.draw_text(bx + 46, 8, pct, {255, 255, 255}, 2);
     }
     invalidate({bx, 0, 140, kTopBarH});
+}
+
+// ---- Меню "Zoria" -----------------------------------------------------------------
+void Desktop::draw_menu_button() {
+    const Color top = menu_open_ ? Color{150, 50, 30} : Color{255, 160, 60};
+    const Color bottom = menu_open_ ? Color{110, 30, 20} : Color{200, 70, 40};
+    wallpaper_.gradient_rect(0, 0, kMenuButtonW, kTopBarH, top, bottom);
+    wallpaper_.draw_text(16, 8, title_, {255, 255, 255}, 2);
+    // Маленький трикутник "вниз" — тут є меню.
+    for (int64_t i = 0; i < 5; ++i) wallpaper_.fill_rect(kMenuButtonW - 22 + i, 13 + i, 11 - 2 * i, 1, {255, 255, 255});
+    invalidate({0, 0, kMenuButtonW, kTopBarH});
+}
+
+void Desktop::add_menu_item(const char* label, Action action) {
+    if (menu_count_ < kMaxMenu) menu_[menu_count_++] = {label, action};
+}
+
+void Desktop::defer(Action action) {
+    IrqGuard guard;
+    if (deferred_count_ < kMaxDeferred) deferred_[deferred_count_++] = action;
+}
+
+void Desktop::show(Window* w) {
+    IrqGuard guard;
+    if (!w->visible) toggle(w);
+    raise(w);
+    set_focus(w);
+    invalidate(w->frame());
+}
+
+Rect Desktop::menu_rect() const {
+    int64_t h = 8;
+    for (int i = 0; i < menu_count_; ++i) h += menu_[i].label ? kMenuItemH : kMenuSepH;
+    return {8, kTopBarH, kMenuW, h};
+}
+
+int Desktop::menu_item_at(int64_t x, int64_t y) const {
+    const Rect m = menu_rect();
+    if (!m.contains(x, y)) return -1;
+    int64_t cy = m.y + 4;
+    for (int i = 0; i < menu_count_; ++i) {
+        const int64_t h = menu_[i].label ? kMenuItemH : kMenuSepH;
+        if (y >= cy && y < cy + h) return menu_[i].label ? i : -1;
+        cy += h;
+    }
+    return -1;
+}
+
+void Desktop::render_menu() {
+    const Rect m = menu_rect();
+    if (menu_buf_.width() != uint64_t(m.w) || menu_buf_.height() != uint64_t(m.h)) menu_buf_ = make_buffer(m.w, m.h);
+    menu_buf_.fill(Color{34, 30, 52});
+    menu_buf_.fill_rect(0, 0, m.w, 2, {255, 140, 60});
+    int64_t y = 4;
+    for (int i = 0; i < menu_count_; ++i) {
+        if (!menu_[i].label) {
+            menu_buf_.fill_rect(12, y + kMenuSepH / 2, m.w - 24, 1, {90, 84, 120});
+            y += kMenuSepH;
+            continue;
+        }
+        if (i == menu_hover_) menu_buf_.fill_rect(4, y, m.w - 8, kMenuItemH, {255, 140, 60});
+        menu_buf_.draw_text(16, y + 9, menu_[i].label, {255, 255, 255}, 2);
+        y += kMenuItemH;
+    }
+    invalidate(m);
 }
 
 void Desktop::add(Window* w) {
@@ -238,6 +304,27 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons) {
     const bool left_now = buttons & 1, left_before = buttons_ & 1;
     buttons_ = buttons;
 
+    // Меню: підсвітка під курсором, клік по пункту, клік повз — закрити.
+    if (menu_open_) {
+        const int hover = menu_item_at(mx_, my_);
+        if (hover != menu_hover_) { menu_hover_ = hover; render_menu(); }
+        if (left_now && !left_before) {
+            const bool on_button = mx_ < kMenuButtonW && my_ < kTopBarH;
+            menu_open_ = false;
+            invalidate(menu_rect());
+            draw_menu_button();
+            if (hover >= 0 && menu_[hover].action && deferred_count_ < kMaxDeferred)
+                deferred_[deferred_count_++] = menu_[hover].action;
+            if (hover >= 0 || on_button) return;   // клік з'їло меню
+        }
+    } else if (left_now && !left_before && mx_ < kMenuButtonW && my_ < kTopBarH && menu_count_) {
+        menu_open_ = true;
+        menu_hover_ = -1;
+        draw_menu_button();
+        render_menu();
+        return;
+    }
+
     if (left_now && !left_before) {                       // натиснули ліву кнопку
         Window* w = window_at(mx_, my_);
         if (w) {
@@ -289,6 +376,17 @@ void Desktop::on_second() {
 }
 
 void Desktop::update() {
+    // Відкладені дії (пункти меню, кнопки налаштувань) — з увімкненими перериваннями.
+    Action todo[kMaxDeferred];
+    int n = 0;
+    {
+        IrqGuard guard;
+        n = deferred_count_;
+        for (int i = 0; i < n; ++i) todo[i] = deferred_[i];
+        deferred_count_ = 0;
+    }
+    for (int i = 0; i < n; ++i) todo[i]();
+
     IrqGuard guard; // захист від втручання інших потоків
     // Зібрати зміни всередині вікон.
     for (int i = 0; i < count_; ++i) {
@@ -329,7 +427,16 @@ void Desktop::compose(const Rect& area) {
             copy_pixels(back_.row(y) + part.x, w->buffer().row(y - f.y) + (part.x - f.x), part.w);
     }
 
-    // 3. Курсор поверх усього.
+    // 3. Меню — над вікнами.
+    if (menu_open_) {
+        const Rect m = menu_rect();
+        const Rect part = m.intersect(r);
+        if (!part.empty())
+            for (int64_t y = part.y; y < part.y + part.h; ++y)
+                copy_pixels(back_.row(y) + part.x, menu_buf_.row(y - m.y) + (part.x - m.x), part.w);
+    }
+
+    // 4. Курсор поверх усього.
     for (int cy = 0; cy < kCursorH; ++cy) {
         const int64_t y = my_ + cy;
         if (y < r.y || y >= r.y + r.h) continue;
@@ -342,7 +449,7 @@ void Desktop::compose(const Rect& area) {
         }
     }
 
-    // 4. Готовий прямокутник — на екран.
+    // 5. Готовий прямокутник — на екран.
     for (int64_t y = r.y; y < r.y + r.h; ++y)
         copy_pixels(screen_->row(y) + r.x, back_.row(y) + r.x, r.w);
 }

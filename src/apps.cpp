@@ -10,6 +10,7 @@
 #include "scheduler.hpp"
 #include "lock.hpp"
 #include "acpi.hpp"
+#include "shell.hpp"
 
 namespace apps {
 
@@ -112,6 +113,124 @@ bool SysMonWindow::take_dirty(gui::Rect& r) {
     return true;
 }
 
+// ---- Налаштування --------------------------------------------------------------------
+namespace {
+
+class SettingsWindow : public gui::Window {
+public:
+    static constexpr int64_t kW = 440, kH = 260;
+    SettingsWindow(int64_t x, int64_t y) : Window("Settings", x, y, kW, kH, true) { refresh(); }
+
+    void refresh();
+    void on_second() override { if (visible) refresh(); }
+    bool take_dirty(gui::Rect& r) override {
+        if (!dirty_) return false;
+        dirty_ = false;
+        r = dirty_rect_;
+        return true;
+    }
+    void on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_t) override;
+
+private:
+    struct Button { int64_t x, y, w, h; const char* label; gui::Desktop::Action action; };
+    void button(const Button& b, bool active);
+};
+
+SettingsWindow* g_settings = nullptr;
+
+void settings_changed() { if (g_settings) g_settings->refresh(); }
+void bright_down() { power::set_brightness(power::brightness() > 15 ? power::brightness() - 10 : 5); settings_changed(); }
+void bright_up()   { power::set_brightness(power::brightness() + 10 > 100 ? 100 : power::brightness() + 10); settings_changed(); }
+void cpu_auto()    { cpufreq::set_mode(cpufreq::Mode::Auto); settings_changed(); }
+void cpu_fast()    { cpufreq::set_mode(cpufreq::Mode::Fast); settings_changed(); }
+void cpu_slow()    { cpufreq::set_mode(cpufreq::Mode::Slow); settings_changed(); }
+void dim_toggle()  { power::set_dim_enabled(!power::dim_enabled()); settings_changed(); }
+
+const struct { int64_t x, y, w, h; const char* label; void (*action)(); } kButtons[] = {
+    {200, 14, 40, 32, "-", bright_down},
+    {380, 14, 40, 32, "+", bright_up},
+    {200, 76, 72, 32, "Auto", cpu_auto},
+    {276, 76, 72, 32, "Fast", cpu_fast},
+    {352, 76, 72, 32, "Slow", cpu_slow},
+    {200, 150, 64, 32, "On", dim_toggle},
+};
+
+void SettingsWindow::button(const Button& b, bool active) {
+    Framebuffer& c = content();
+    c.fill_rect(b.x, b.y, b.w, b.h, active ? Color{255, 140, 60} : Color{70, 64, 96});
+    uint64_t n = 0;
+    while (b.label[n]) ++n;
+    c.draw_text(b.x + (b.w - int64_t(n) * 16) / 2, b.y + 8, b.label, {255, 255, 255}, 2);
+}
+
+void SettingsWindow::refresh() {
+    Framebuffer& c = content();
+    const Color label{200, 205, 225}, dim{140, 140, 170};
+    c.fill({30, 28, 44});
+
+    // Яскравість: [-] смужка [+]
+    c.draw_text(16, 22, "Brightness", label, 2);
+    const bool have_bl = power::backlight_method() != power::Backlight::None;
+    if (have_bl) {
+        const unsigned pct = power::brightness();
+        button({200, 14, 40, 32, "-", nullptr}, false);
+        button({380, 14, 40, 32, "+", nullptr}, false);
+        c.fill_rect(248, 26, 124, 8, {50, 54, 76});
+        c.fill_rect(248, 26, 124 * pct / 100, 8, {255, 190, 80});
+        Text t; t << uint64_t(pct) << "%";
+        c.draw_text(248, 40, t.c_str(), dim, 1);
+    } else {
+        c.draw_text(200, 22, "not available", dim, 2);
+    }
+
+    // Частота процесора.
+    c.draw_text(16, 84, "CPU speed", label, 2);
+    const cpufreq::Info ci = cpufreq::info();
+    if (ci.available) {
+        button({200, 76, 72, 32, "Auto", nullptr}, ci.mode == cpufreq::Mode::Auto);
+        button({276, 76, 72, 32, "Fast", nullptr}, ci.mode == cpufreq::Mode::Fast);
+        button({352, 76, 72, 32, "Slow", nullptr}, ci.mode == cpufreq::Mode::Slow);
+        Text t; t << "now " << uint64_t(cpufreq::current_mhz()) << " MHz";
+        c.draw_text(200, 116, t.c_str(), dim, 1);
+    } else {
+        c.draw_text(200, 84, "not available", dim, 2);
+    }
+
+    // Затемнення екрана.
+    c.draw_text(16, 158, "Dim screen", label, 2);
+    button({200, 150, 64, 32, power::dim_enabled() ? "On" : "Off", nullptr}, power::dim_enabled());
+    c.draw_text(276, 154, "after 1 min idle", dim, 1);
+    c.draw_text(276, 166, "on battery", dim, 1);
+
+    // Відомості.
+    c.fill_rect(16, 200, kW - 32, 1, {70, 64, 96});
+    Text v; v << "Zoria OS v" << ZORIA_VERSION;
+    c.draw_text(16, 212, v.c_str(), label, 1);
+    acpi::Battery b;
+    if (acpi::battery(b) && b.design && b.full <= b.design) {
+        Text h; h << "Battery health " << uint64_t(b.full) * 100 / b.design << "% of design";
+        c.draw_text(16, 230, h.c_str(), dim, 1);
+    }
+    mark_dirty({0, 0, kW, kH});
+}
+
+void SettingsWindow::on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_t) {
+    if (kind != MouseDown) return;
+    for (const auto& b : kButtons)
+        if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) gui::desktop.defer(b.action);
+}
+
+// ---- Пункти меню "Zoria" ----
+void menu_terminal() { gui::desktop.show(g_terminal); }
+void menu_paint()    { shell::request("paint"); }
+void menu_calc()     { shell::request("calc"); }
+void menu_sysmon()   { gui::desktop.show(g_sysmon); }
+void menu_settings() { g_settings->refresh(); gui::desktop.show(g_settings); }
+void menu_reboot()   { shell::request("reboot"); }
+void menu_poweroff() { shell::request("poweroff"); }
+
+} // namespace
+
 // ---- Запуск робочого столу ---------------------------------------------------------
 void start_desktop(Framebuffer* screen) {
     gui::desktop.init(screen, "ZORIA OS  v" ZORIA_VERSION);
@@ -123,8 +242,22 @@ void start_desktop(Framebuffer* screen) {
     g_terminal = new TerminalWindow(16, 48, tw, th);
     g_sysmon = new SysMonWindow(sw - 304 - 16, 48);
 
+    g_settings = new SettingsWindow((sw - SettingsWindow::kW) / 2, 120);
+    g_settings->visible = false;   // відкривається з меню
+
+    gui::desktop.add(g_settings);
     gui::desktop.add(g_sysmon);
     gui::desktop.add(g_terminal);  // термінал — зверху і з фокусом
+
+    gui::desktop.add_menu_item("Terminal", menu_terminal);
+    gui::desktop.add_menu_item("Paint", menu_paint);
+    gui::desktop.add_menu_item("Calculator", menu_calc);
+    gui::desktop.add_menu_item(nullptr, nullptr);
+    gui::desktop.add_menu_item("System monitor", menu_sysmon);
+    gui::desktop.add_menu_item("Settings", menu_settings);
+    gui::desktop.add_menu_item(nullptr, nullptr);
+    gui::desktop.add_menu_item("Restart", menu_reboot);
+    gui::desktop.add_menu_item("Power off", menu_poweroff);
 
     console.init(&g_terminal->content(), 0, 2);
     console.flush_hook = [] { gui::desktop.update(); };

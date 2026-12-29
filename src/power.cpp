@@ -61,11 +61,15 @@ uint64_t idle_seconds() { return (timer::ticks() - g_last_input) / timer::kHz; }
 
 bool dimmed() { return g_dimmed; }
 
+namespace { bool g_dim_enabled = true; }
+void set_dim_enabled(bool on) { g_dim_enabled = on; }
+bool dim_enabled() { return g_dim_enabled; }
+
 void poll(bool on_battery) {
     const Backlight m = backlight_method();
     if (m == Backlight::None) return;
     if (!g_dimmed) g_user = get_raw(m);          // могли змінити клавішами Fn — беремо поточну
-    const bool want_dim = on_battery && idle_seconds() >= kDimAfterSeconds;
+    const bool want_dim = g_dim_enabled && on_battery && idle_seconds() >= kDimAfterSeconds;
     if (want_dim && !g_dimmed && g_user > 5) {
         g_dimmed = true;
         set_raw(m, g_user * kDimPercentOfUser / 100);

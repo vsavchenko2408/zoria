@@ -84,6 +84,13 @@ public:
     bool keys_for_terminal() const { return !focused_ || !focused_->wants_keys(); }
     Rect screen_rect() const;
 
+    // Меню "Zoria" у лівому куті верхньої панелі. Дії виконуються поза перериваннями
+    // (з update()), тож їм можна звертатися до ACPI, дисків тощо.
+    using Action = void (*)();
+    void add_menu_item(const char* label, Action action);   // label == nullptr — роздільник
+    void defer(Action action);                              // виконати пізніше з update()
+    void show(Window* w);                                   // показати (якщо сховане) і підняти
+
     void on_mouse(int dx, int dy, uint8_t buttons);
     void on_second();          // годинник і вікна, що оновлюються щосекунди
     void update();             // зібрати зміни вікон і перемалювати брудне
@@ -95,6 +102,10 @@ private:
 
     void invalidate(const Rect& r);
     void compose(const Rect& r);
+    void draw_menu_button();
+    void render_menu();
+    Rect menu_rect() const;
+    int menu_item_at(int64_t x, int64_t y) const;
     void draw_background();
     void draw_clock();
     Window* window_at(int64_t x, int64_t y);
@@ -102,6 +113,18 @@ private:
 
     Framebuffer* screen_ = nullptr;
     Framebuffer back_;         // задній буфер
+    struct MenuItem { const char* label; Action action; };
+    static constexpr int kMaxMenu = 16;
+    static constexpr int64_t kMenuButtonW = 260, kMenuW = 264, kMenuItemH = 34, kMenuSepH = 10;
+    MenuItem menu_[kMaxMenu] = {};
+    int menu_count_ = 0;
+    bool menu_open_ = false;
+    int menu_hover_ = -1;
+    Framebuffer menu_buf_;
+    const char* title_ = "";
+    static constexpr int kMaxDeferred = 8;
+    Action deferred_[kMaxDeferred] = {};
+    int deferred_count_ = 0;
     Framebuffer wallpaper_;    // фон + верхня панель
     Window* windows_[kMaxWindows] = {};  // знизу вгору
     int count_ = 0;

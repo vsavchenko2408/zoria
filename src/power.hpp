@@ -17,6 +17,8 @@ void note_input();          // з переривань клавіатури і �
 uint64_t idle_seconds();    // скільки секунд без натискань і рухів миші
 void poll(bool on_battery); // з потоку ACPI кілька разів на секунду
 bool dimmed();
+void set_dim_enabled(bool on);   // налаштування: затемнювати чи ні
+bool dim_enabled();
 
 constexpr unsigned kDimAfterSeconds = 60;
 constexpr unsigned kDimPercentOfUser = 30;   // яскравість при затемненні — 30% від вибраної

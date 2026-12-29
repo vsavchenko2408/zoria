@@ -494,6 +494,27 @@ void reap_background() {
     }
 }
 
+// Команди з меню робочого столу (виконуються в потоці оболонки).
+char g_request[64];
+volatile bool g_has_request = false;
+
+void execute(const char* line);
+
+void run_request() {
+    if (!g_has_request) return;
+    char cmd[64];
+    {
+        IrqGuard guard;
+        for (int i = 0; i < 64; ++i) cmd[i] = g_request[i];
+        g_has_request = false;
+    }
+    console.show_cursor(false);
+    console.print(cmd).print('\n');     // видно, що сталося, — ніби ввели вручну
+    execute(cmd);
+    prompt();
+    for (int i = 0; i < int(g_len); ++i) console.print(g_line[i]);
+}
+
 bool run_program(const char* full_line) {
     // "назва аргументи &" — запустити у фоні.
     char line[kMaxLine + 1];
@@ -902,6 +923,7 @@ void shell_thread(void*) {
         // Клавіші — терміналу, лише коли у фокусі не вікно програми.
         while (gui::desktop.keys_for_terminal() && (key = keyboard::get_char()) >= 0) on_key(key);
         reap_background();
+        run_request();
         sched::sleep_ms(10); // немає клавіш — віддаємо процесор іншим
     }
 }
@@ -918,6 +940,14 @@ void respawn_after_crash() {
 void spawn_thread() {
     sched::Thread* t = sched::spawn("shell", shell_thread);
     if (t) t->on_crash = respawn_after_crash;
+}
+
+void request(const char* command) {
+    IrqGuard guard;
+    int i = 0;
+    for (; command[i] && i < 63; ++i) g_request[i] = command[i];
+    g_request[i] = 0;
+    g_has_request = true;
 }
 
 } // namespace shell
