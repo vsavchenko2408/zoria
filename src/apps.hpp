@@ -35,5 +35,6 @@ public:
 
 void start_desktop(Framebuffer* screen);  // створити робочий стіл і вікна
 SysMonWindow* sysmon();
+const char* config_dir();                 // "/hd0p2/zoria" або "" (немає диска, куди писати)
 
 } // namespace apps

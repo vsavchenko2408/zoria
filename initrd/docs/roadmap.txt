@@ -38,7 +38,8 @@ next  web: keep-alive and faster TCP, CSS colours and backgrounds, WebP, SVG
 After the browser - what makes Zoria not a Linux clone:
 done  v0.32 sandbox: each program gets explicit permissions (network, folders);
       Zoria asks you when a program wants more
-next  signed updates (Ed25519), fuzzing of network parsers (HTML, TLS, TCP, Wi-Fi)
+done  v0.33 signed updates (Ed25519): update, update key, tools/zoria-update.py
+next  fuzzing of network parsers (HTML, TLS, TCP, Wi-Fi)
 next  object shell: commands pass tables of objects, not text
       (files /home | where size > 1MB | sort date)
 Later:

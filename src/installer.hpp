@@ -11,6 +11,7 @@ void set_boot_files(const void* kernel, uint64_t kernel_size,
 
 // Ядро запущене пунктом меню "update from USB stick" (параметр "update").
 bool update_requested();
+bool recovery_mode();      // запущено з флешки пунктом "recovery" (нічого не встановлюємо самі)
 
 // Записати поточну версію на диск index. log — куди писати кроки.
 bool install(int index, void (*log)(const char* text));

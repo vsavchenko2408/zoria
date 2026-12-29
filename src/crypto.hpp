@@ -18,6 +18,9 @@ struct Sha1 {
 };
 void sha1(const void* data, size_t n, uint8_t out[20]);
 void sha256(const void* data, size_t n, uint8_t out[32]);
+void sha512(const void* data, size_t n, uint8_t out[64]);
+// Підпис Ed25519 (RFC 8032): true — підпис зроблено секретним ключем до відкритого pk. msg — до 4 КБ.
+bool ed25519_verify(const uint8_t sig[64], const uint8_t* msg, size_t len, const uint8_t pk[32]);
 void hmac_sha1(const uint8_t* key, size_t key_len, const void* data, size_t n, uint8_t out[20]);
 // HMAC над кількома шматками даних підряд.
 void hmac_sha1_v(const uint8_t* key, size_t key_len, const void* const* parts, const size_t* lens, int count, uint8_t out[20]);

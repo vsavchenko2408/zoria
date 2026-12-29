@@ -240,12 +240,13 @@ uint64_t make_config(char* out, bool have_old) {
         "    module_path: boot():/boot/initrd.tar\n"
         "    resolution: 1280x800\n"
         "\n"
-        "# New version from a FAT32 USB stick labelled ZORIAUPD (files kernel + initrd.tar)\n"
-        "/Zoria OS - update from USB stick\n"
+        "# Updates: boot Zoria normally, insert the stick and type 'update' (signature is checked).\n"
+        "# This entry only RUNS Zoria from a FAT32 stick labelled ZORIAUPD, to rescue a broken system.\n"
+        "/Zoria OS - run from USB stick (recovery, not checked)\n"
         "    protocol: limine\n"
         "    path: fslabel(ZORIAUPD):/kernel\n"
         "    module_path: fslabel(ZORIAUPD):/initrd.tar\n"
-        "    cmdline: update\n"
+        "    cmdline: recovery\n"
         "    resolution: 1280x800\n");
     if (have_old) append(out, p,
         "\n"
@@ -306,6 +307,16 @@ void set_boot_files(const void* kernel, uint64_t kernel_size,
     uint64_t i = 0;
     if (cmdline) for (; cmdline[i] && i + 1 < sizeof(g_cmdline); ++i) g_cmdline[i] = cmdline[i];
     g_cmdline[i] = 0;
+}
+
+bool recovery_mode() {
+    const char* w = "recovery";
+    for (const char* s = g_cmdline; *s; ++s) {
+        uint64_t k = 0;
+        while (w[k] && s[k] == w[k]) ++k;
+        if (!w[k] && (s == g_cmdline || s[-1] == ' ') && (s[k] == 0 || s[k] == ' ')) return true;
+    }
+    return false;
 }
 
 bool update_requested() {

@@ -177,6 +177,10 @@ constexpr int kAutoCount = int(sizeof(g_auto) / sizeof(g_auto[0]));
 char g_config_dir[32] = "";
 int g_scale = 100;            // масштаб інтерфейсу, %   // перший диск, куди можна писати ("/hd0p2/zoria")
 
+void find_config_dir();
+} // namespace
+const char* config_dir() { if (!g_config_dir[0]) find_config_dir(); return g_config_dir; }
+namespace {
 void find_config_dir() {
     for (int i = 0; i < vfs::mount_count(); ++i) {
         const char* m = vfs::mount_name(i);
