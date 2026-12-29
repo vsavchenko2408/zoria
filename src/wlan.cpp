@@ -31,6 +31,10 @@ const uint8_t kSnap[6] = {0xAA, 0xAA, 0x03, 0x00, 0x00, 0x00};
 // ---- Стан підключення -------------------------------------------------------------------
 enum class State { Idle, Auth, Assoc, Handshake, Connected };
 State g_state = State::Idle;
+// Зв'язок з точкою доступу: коли востаннє щось від неї чули, чи вже питали "ти тут?".
+uint64_t g_last_heard = 0;
+bool g_probed = false;
+bool g_user_left = false;          // користувач сам натиснув Disconnect — не підключатися самим
 const char* g_cstatus = "not connected";
 Event g_event = nullptr;
 
@@ -419,6 +423,7 @@ void handle_eapol(uint8_t* e, int len, bool was_encrypted) {
         g_rx_pn = 0;
         if (g_state != State::Connected) {
             g_state = State::Connected;
+            g_last_heard = now_ms();
             set_status("connected");
             remember();
             net::attach(&g_netdev);
@@ -520,11 +525,23 @@ Network g_pending_net;
 uint8_t g_pending_pmk[32];
 volatile bool g_pending = false, g_pending_disconnect = false;
 
+void send_probe() {                // запит до нашої точки: відповідь прийде адресно нам
+    uint8_t b[64];
+    int n = 0;
+    const int sl = slen(g_ssid);
+    b[n++] = 0; b[n++] = uint8_t(sl);
+    copy(b + n, g_ssid, sl); n += sl;
+    const uint8_t rates[] = {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24};
+    copy(b + n, rates, sizeof(rates)); n += sizeof(rates);
+    send_mgmt(4, b, n);
+}
+
 } // namespace
 
 // ---- Події від драйвера -------------------------------------------------------------------
 void wlan_on_frame(const uint8_t* f, int len, int) {
     if (len < 24 || g_state == State::Idle) return;
+    if (same(f + 10, g_bssid, 6)) { g_last_heard = now_ms(); g_probed = false; }   // будь-який кадр від нашої точки
     const int type = (f[0] >> 2) & 3, subtype = (f[0] >> 4) & 15;
     if (type == 2) { handle_data(f, len); return; }
     if (type != 0 || !same(f + 16, g_bssid, 6) || !same(f + 4, hw_mac(), 6)) return;
@@ -566,6 +583,7 @@ void wlan_tick() {
             const uint8_t reason[2] = {3, 0};                // "залишаю мережу"
             send_mgmt(12, reason, 2);
             g_state = State::Idle;
+            g_user_left = true;                              // сам вийшов — сам і підключиться
             set_status("not connected");
             hw_leave();
             hw_pause_scan(false);
@@ -577,7 +595,15 @@ void wlan_tick() {
         start_connect(g_pending_net, g_pending_pmk);
         zero(g_pending_pmk, 32);
     }
-    if (g_state == State::Idle || g_state == State::Connected || now_ms() < g_deadline) return;
+    if (g_state == State::Connected) {
+        // Точка доступу мовчить: через 6 с питаємо її, через 15 с вважаємо зв'язок утраченим —
+        // тоді Zoria знову шукає мережі й сама підключається до збереженої (wlan_scan_done).
+        const uint64_t quiet = now_ms() - g_last_heard;
+        if (quiet > 6000 && !g_probed) { g_probed = true; send_probe(); }
+        if (quiet > 15000) { g_probed = false; fail("Wi-Fi: connection lost, reconnecting..."); }
+        return;
+    }
+    if (g_state == State::Idle || now_ms() < g_deadline) return;
     if (g_state == State::Auth || g_state == State::Assoc) {
         if (++g_tries >= 4) { fail("Wi-Fi: router does not answer"); return; }
         if (g_state == State::Auth) send_auth(); else send_assoc();
@@ -588,7 +614,7 @@ void wlan_tick() {
 }
 
 void wlan_scan_done() {
-    if (g_state != State::Idle || g_pending) return;
+    if (g_state != State::Idle || g_pending || g_user_left) return;
     load_saved();
     Network nets[32];
     const int n = networks(nets, 32);
@@ -615,6 +641,7 @@ bool connect(int index, const char* password) {
     }
     g_pending_net = nets[index];
     g_pending = true;
+    g_user_left = false;
     set_status("connecting");
     return true;
 }
@@ -628,6 +655,7 @@ bool connect_saved(int index) {
     if (s) copy(g_pending_pmk, s->pmk, 32);
     g_pending_net = nets[index];
     g_pending = true;
+    g_user_left = false;
     set_status("connecting");
     return true;
 }

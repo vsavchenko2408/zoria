@@ -1071,6 +1071,7 @@ void execute(const char* line) {
     else if (equals(line, "wifi"))    wifi::print_log();
     else if (equals(line, "wifi scan")) { wifi::request_scan(); console.print("Scanning... run 'wifi' in a few seconds.\n"); }
     else if (equals(line, "net"))     cmd_net();
+    else if (equals(line, "net chaos")) console.print(net::toggle_chaos() ? "TCP test: losing ~4% and reordering ~8% of segments.\n" : "TCP test off.\n");
     else if ((args = match(line, "ping"))) cmd_ping(args);
     else if ((args = match(line, "dns")))  cmd_dns(args);
     else if ((args = match(line, "http"))) cmd_http(args);

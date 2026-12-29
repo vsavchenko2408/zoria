@@ -307,7 +307,10 @@ void handle_dns(const uint8_t* m, uint16_t len) {
 enum class Tcp : uint8_t { Closed, SynSent, Established, FinWait1, FinWait2, CloseWait, LastAck, TimeWait };
 constexpr uint8_t FIN = 0x01, SYN = 0x02, RST = 0x04, PSH = 0x08, ACK = 0x10;
 constexpr int kMaxSockets = 8;
-constexpr uint32_t kRxBuf = 65536, kTxBuf = 32768, kMss = 1400;
+constexpr uint32_t kRxBuf = 262144, kTxBuf = 32768, kMss = 1400;
+constexpr uint8_t kRcvShift = 3;          // масштаб вікна (RFC 7323): вікно до 256 КБ, а не 64 КБ
+constexpr int kOoo = 32;                  // скільки сегментів "не по порядку" тримати
+constexpr uint32_t kSeg = 1460;           // наш MSS для прийому (Ethernet і Wi-Fi: 1500 - 40)
 
 struct Socket {
     bool used;
@@ -320,23 +323,37 @@ struct Socket {
     uint8_t* tx; uint32_t tx_len;         // tx[0] відповідає snd_una
     uint64_t rto_at;                      // коли повторювати
     bool fin_sent, peer_fin, reset;
+    uint16_t mss;                         // скільки сервер дозволив за сегмент (з SYN-ACK)
+    uint8_t snd_shift, rcv_shift;         // масштаб вікна в обидва боки (0 — без масштабу)
+    // Сегменти, що прийшли раніше за пропущений: чекають, поки прийде пропуск (Wi-Fi часто губить кадри).
+    struct Ooo { uint32_t seq; uint16_t len; bool used; };
+    Ooo* ooo; uint8_t* ooo_data;
 };
 Socket g_sock[kMaxSockets];
 uint16_t g_next_port = 49152;
+bool g_chaos = false;                     // "net chaos" — навмисні втрати й перестановки (для перевірки)
 
 void tcp_output(Socket& s, uint8_t flags, uint32_t seq, const uint8_t* data, uint16_t len) {
-    uint8_t t[20 + kMss];
+    uint8_t t[28 + kSeg];
+    const bool syn = flags & SYN;
+    const uint16_t hl = syn ? 28 : 20;                    // у SYN — параметри: MSS і масштаб вікна
     put16(t, s.local_port); put16(t + 2, s.remote_port);
     put32(t + 4, seq); put32(t + 8, s.rcv_nxt);
-    t[12] = 5 << 4; t[13] = flags;
-    const uint32_t free_space = kRxBuf - s.rx_len;
+    t[12] = uint8_t((hl / 4) << 4); t[13] = flags;
+    uint32_t free_space = kRxBuf - s.rx_len;
+    if (!syn && s.rcv_shift) free_space >>= s.rcv_shift; // у SYN вікно ніколи не масштабується
     put16(t + 14, uint16_t(free_space > 65535 ? 65535 : free_space));
     put16(t + 16, 0); put16(t + 18, 0);
-    copy(t + 20, data, len);
+    if (syn) {
+        t[20] = 2; t[21] = 4; put16(t + 22, uint16_t(kSeg));   // MSS
+        t[24] = 1;                                            // NOP
+        t[25] = 3; t[26] = 3; t[27] = kRcvShift;              // масштаб вікна
+    }
+    copy(t + hl, data, len);
     uint8_t ph[12];
-    put_ip(ph, g_ip); put_ip(ph + 4, s.remote_ip); ph[8] = 0; ph[9] = PROTO_TCP; put16(ph + 10, uint16_t(20 + len));
-    put16(t + 16, checksum_fold(checksum_add(checksum_add(0, ph, 12), t, 20 + len)));
-    send_ip(s.remote_ip, PROTO_TCP, t, uint16_t(20 + len));
+    put_ip(ph, g_ip); put_ip(ph + 4, s.remote_ip); ph[8] = 0; ph[9] = PROTO_TCP; put16(ph + 10, uint16_t(hl + len));
+    put16(t + 16, checksum_fold(checksum_add(checksum_add(0, ph, 12), t, hl + len)));
+    send_ip(s.remote_ip, PROTO_TCP, t, uint16_t(hl + len));
 }
 
 // Надіслати все, що дозволяє вікно (від snd_nxt).
@@ -348,7 +365,8 @@ void tcp_push(Socket& s) {
         const uint32_t window = s.snd_wnd ? s.snd_wnd : 1;
         if (in_flight >= window) break;
         uint32_t n = s.tx_len - in_flight;
-        if (n > kMss) n = kMss;
+        const uint32_t seg = s.mss && s.mss < kMss ? s.mss : kMss;
+        if (n > seg) n = seg;
         if (n > window - in_flight) n = window - in_flight;
         tcp_output(s, ACK | PSH, s.snd_nxt, s.tx + in_flight, uint16_t(n));
         s.snd_nxt += n;
@@ -361,7 +379,8 @@ void tcp_retransmit(Socket& s) {
     if (s.state == Tcp::SynSent) { tcp_output(s, SYN, s.snd_una, nullptr, 0); s.rto_at = now_ms() + 1000; return; }
     if (s.snd_nxt == s.snd_una && !(s.fin_sent && (s.state == Tcp::FinWait1 || s.state == Tcp::LastAck))) { s.rto_at = 0; return; }
     if (s.snd_nxt != s.snd_una && s.tx_len) {            // повторити найстаріший сегмент
-        uint32_t n = s.tx_len < kMss ? s.tx_len : kMss;
+        const uint32_t seg = s.mss && s.mss < kMss ? s.mss : kMss;
+        uint32_t n = s.tx_len < seg ? s.tx_len : seg;
         tcp_output(s, ACK | PSH, s.snd_una, s.tx, uint16_t(n));
         s.snd_nxt = s.snd_una + n;
     } else if (s.fin_sent) {
@@ -389,6 +408,19 @@ void handle_tcp(uint32_t src, const uint8_t* t, uint16_t len) {
             s.snd_una = s.snd_nxt = ack;
             s.rcv_nxt = seq + 1;
             s.snd_wnd = wnd;
+            s.mss = 536;                                  // за замовчуванням (RFC 9293), якщо сервер не сказав
+            bool ws = false;
+            for (int i = 20; i < off; ) {                 // параметри TCP
+                const uint8_t kind = t[i];
+                if (kind == 0) break;
+                if (kind == 1) { ++i; continue; }
+                if (i + 1 >= off || t[i + 1] < 2 || i + t[i + 1] > off) break;
+                if (kind == 2 && t[i + 1] == 4) s.mss = be16(t + i + 2);
+                if (kind == 3 && t[i + 1] == 3) { ws = true; s.snd_shift = t[i + 2] > 14 ? 14 : t[i + 2]; }
+                i += t[i + 1];
+            }
+            s.rcv_shift = ws ? kRcvShift : 0;             // масштаб — лише якщо обидва погодились
+            if (!ws) s.snd_shift = 0;
             s.state = Tcp::Established;
             s.rto_at = 0;
             tcp_output(s, ACK, s.snd_nxt, nullptr, 0);
@@ -410,22 +442,50 @@ void handle_tcp(uint32_t src, const uint8_t* t, uint16_t len) {
                 else if (s.state == Tcp::LastAck) { s.state = Tcp::Closed; return; }
             }
         }
-        s.snd_wnd = wnd;
+        s.snd_wnd = uint32_t(wnd) << s.snd_shift;
     }
 
-    // Дані: приймаємо лише ті, що йдуть точно по порядку.
+    // Дані. По порядку — у буфер; якщо попередній шматок загубився — тримаємо сегмент окремо,
+    // доки сервер не повторить пропущене (дубль ACK підказує йому, чого бракує).
     const uint8_t* data = t + off;
     uint16_t dlen = uint16_t(len - off);
     bool need_ack = false;
-    if (dlen && seq == s.rcv_nxt) {
-        uint32_t room = kRxBuf - s.rx_len;
-        uint32_t take = dlen < room ? dlen : room;
-        for (uint32_t i = 0; i < take; ++i) s.rx[(s.rx_head + s.rx_len + i) % kRxBuf] = data[i];
+    auto deliver = [&s](const uint8_t* d, uint32_t l) {
+        const uint32_t room = kRxBuf - s.rx_len;
+        const uint32_t take = l < room ? l : room;
+        for (uint32_t i = 0; i < take; ++i) s.rx[(s.rx_head + s.rx_len + i) % kRxBuf] = d[i];
         s.rx_len += take;
         s.rcv_nxt += take;
+    };
+    if (dlen) {
         need_ack = true;
-    } else if (dlen) {
-        need_ack = true;                                 // не по порядку — нагадати, що чекаємо
+        const int32_t have = int32_t(s.rcv_nxt - seq);  // скільки з початку сегмента вже маємо
+        if (have >= 0) {
+            if (uint32_t(have) < dlen) deliver(data + have, dlen - uint32_t(have));
+            for (bool more = true; more && s.ooo; ) {   // чи не заповнив він пропуск перед збереженими
+                more = false;
+                for (int k = 0; k < kOoo; ++k) {
+                    auto& e = s.ooo[k];
+                    if (!e.used) continue;
+                    const int32_t h = int32_t(s.rcv_nxt - e.seq);
+                    if (h < 0) continue;
+                    if (uint32_t(h) < e.len) deliver(s.ooo_data + uint32_t(k) * kSeg + h, e.len - uint32_t(h));
+                    e.used = false;
+                    more = true;
+                }
+            }
+        } else if (s.ooo && uint32_t(-have) < kRxBuf - s.rx_len && dlen <= kSeg) {
+            bool dup = false;
+            int slot = -1;
+            for (int k = 0; k < kOoo; ++k) {
+                if (s.ooo[k].used && s.ooo[k].seq == seq) dup = true;
+                if (!s.ooo[k].used && slot < 0) slot = k;
+            }
+            if (!dup && slot >= 0) {
+                s.ooo[slot].seq = seq; s.ooo[slot].len = dlen; s.ooo[slot].used = true;
+                copy(s.ooo_data + uint32_t(slot) * kSeg, data, dlen);
+            }
+        }
     }
     if ((flags & FIN) && seq + dlen == s.rcv_nxt) {
         s.rcv_nxt += 1;
@@ -464,7 +524,20 @@ void handle_frame(const uint8_t* f, uint16_t len) {
     if (g_configured && dst != g_ip && dst != 0xFFFFFFFFu) return;
     if (p[9] == PROTO_ICMP) handle_icmp(src, p + ihl, uint16_t(total - ihl));
     else if (p[9] == PROTO_UDP) handle_udp(src, p + ihl, uint16_t(total - ihl));
-    else if (p[9] == PROTO_TCP && g_configured) handle_tcp(src, p + ihl, uint16_t(total - ihl));
+    else if (p[9] == PROTO_TCP && g_configured) {
+        if (!g_chaos) { handle_tcp(src, p + ihl, uint16_t(total - ihl)); return; }
+        // Перевірка стійкості: зрідка губимо або міняємо місцями сегменти, як буває у Wi-Fi.
+        static uint8_t held[2048]; static uint16_t held_len = 0; static uint32_t held_src = 0;
+        const uint32_t r = random32() % 100;
+        const uint16_t tl = uint16_t(total - ihl);
+        if (r < 4) return;                                       // загубили
+        if (r < 12 && !held_len && tl <= sizeof(held)) {         // притримати й віддати після наступного
+            copy(held, p + ihl, tl); held_len = tl; held_src = src;
+            return;
+        }
+        handle_tcp(src, p + ihl, tl);
+        if (held_len) { const uint16_t l = held_len; held_len = 0; handle_tcp(held_src, held, l); }
+    }
 }
 
 Device* volatile g_pending = nullptr;     // підключили (Wi-Fi) — підхопимо в потоці
@@ -507,6 +580,7 @@ void net_thread(void*) {
 
 // ---- публічне --------------------------------------------------------------------------
 void start() { sched::spawn("net", net_thread, nullptr, true); }
+bool toggle_chaos() { g_chaos = !g_chaos; return g_chaos; }
 void attach(Device* d) { g_pending = d; }
 void detach(Device* d) { if (g_dev == d || g_pending == d) { g_pending = nullptr; g_drop = true; } }
 
@@ -612,8 +686,10 @@ int tcp_connect(uint32_t ip, uint16_t port, uint32_t timeout_ms) {
         if (id < 0) return -1;
         Socket& s = g_sock[id];
         uint8_t* rx = s.rx; uint8_t* tx = s.tx;
+        Socket::Ooo* ooo = s.ooo; uint8_t* ooo_data = s.ooo_data;
         s = Socket{};
-        s.rx = rx; s.tx = tx;
+        s.rx = rx; s.tx = tx; s.ooo = ooo; s.ooo_data = ooo_data;
+        if (s.ooo) for (int k = 0; k < kOoo; ++k) s.ooo[k].used = false;
         s.used = true;
         s.remote_ip = ip; s.remote_port = port;
         s.local_port = g_next_port++;
@@ -624,6 +700,13 @@ int tcp_connect(uint32_t ip, uint16_t port, uint32_t timeout_ms) {
     Socket& s = g_sock[id];
     if (!s.rx) s.rx = new uint8_t[kRxBuf];
     if (!s.tx) s.tx = new uint8_t[kTxBuf];
+    if (!s.ooo_data) {
+        auto* d = new uint8_t[kOoo * kSeg];
+        auto* m = new Socket::Ooo[kOoo];
+        for (int k = 0; k < kOoo; ++k) m[k].used = false;
+        IrqGuard guard;
+        s.ooo_data = d; s.ooo = m;
+    }
     uint8_t mac[6];
     if (!resolve_mac(ip, mac)) { s.used = false; return -1; }   // заодно наповнює ARP
     { IrqGuard guard; s.rto_at = now_ms() + 1000; }

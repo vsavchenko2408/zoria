@@ -13,7 +13,7 @@
 #define STATUS 20
 #define MARGIN 16
 #define LINE_H 14
-#define MAX_PAGE (2 * 1024 * 1024)
+#define MAX_PAGE (24 * 1024 * 1024)   /* і сторінки, і файли, що зберігаємо в Downloads */
 
 static canvas cv;
 #define W (cv.w)
@@ -1058,6 +1058,8 @@ static char g_net_error[200] = "";      /* чому http_get повернув -1
 static int net_fail(const char* why) { snprintf(g_net_error, sizeof g_net_error, "%s", why); set_status(why); return -1; }
 
 /* Завантажити адресу. Повертає довжину тіла; *body — початок тіла в g_resp. */
+static int g_cut = 0;                     /* відповідь не вмістилась у MAX_PAGE */
+static char g_disp[200];                  /* ім'я файлу з Content-Disposition */
 static int http_get(const Url* u, char** body, int* status, char* location, char* ctype) {
     char msg[200];
     snprintf(msg, sizeof msg, "Looking up %s...", u->host); set_status(msg);
@@ -1101,13 +1103,14 @@ static int http_get(const Url* u, char** body, int* status, char* location, char
     if (!g_resp) g_resp = (char*)malloc(MAX_PAGE + 1);
     int got = 0;
     long t0 = uptime_ms();
+    g_cut = 0; g_disp[0] = 0;
     for (;;) {
         long r = tls ? ztls_read(tls, g_resp + got, MAX_PAGE - got, 15000) : tcp_recv(s, g_resp + got, MAX_PAGE - got, 15000);
         if (r <= 0) break;
         got += (int)r;
         snprintf(msg, sizeof msg, "Receiving%s... %d KB", tls ? " (encrypted)" : "", got / 1024); set_status(msg);
-        if (got >= MAX_PAGE) break;
-        if (uptime_ms() - t0 > 60000) break;
+        if (got >= MAX_PAGE) { g_cut = 1; break; }
+        if (uptime_ms() - t0 > (g_quiet ? 60000 : 600000)) { g_cut = 1; break; }   /* файл може йти довго */
     }
     if (tls) ztls_close_socket(tls); else tcp_close(s);
     g_resp[got] = 0;
@@ -1122,6 +1125,16 @@ static int http_get(const Url* u, char** body, int* status, char* location, char
         char* e = p; while (e < hdr_end && *e != '\r') ++e;
         if (starts_ci(p, "location:")) { char* v = p + 9; while (*v == ' ') ++v; int n = (int)(e - v); if (n > 1000) n = 1000; memcpy(location, v, (size_t)n); location[n] = 0; }
         if (starts_ci(p, "content-type:")) { char* v = p + 13; while (*v == ' ') ++v; int n = (int)(e - v); if (n > 100) n = 100; memcpy(ctype, v, (size_t)n); ctype[n] = 0; }
+        if (starts_ci(p, "content-disposition:")) {
+            const char* f = 0;
+            for (const char* q = p; q + 9 <= e; ++q) if (starts_ci(q, "filename=")) { f = q; break; }
+            if (f) {
+                f += 9; if (*f == '"') ++f;
+                int n = 0;
+                while (f < e && *f != '"' && *f != ';' && n < 120) g_disp[n++] = *f++;
+                g_disp[n] = 0;
+            }
+        }
         if (starts_ci(p, "transfer-encoding:") && strstr_ci(p, e, "chunked")) chunked = 1;
         p = e + 2;
     }
@@ -1169,6 +1182,66 @@ static long base64_decode(const char* s, unsigned char* out, long cap) {
 }
 
 static char g_page_status[300] = "";
+static void show_message(const char* title, const char* html);
+
+/* Не сторінка (архів, програма, PDF...) — зберегти у /home/Downloads. */
+static void save_download(const char* url, const char* body, int n, const char* ctype) {
+    char name[128];
+    const char* src = g_disp[0] ? g_disp : 0;
+    if (!src) {                                   /* остання частина адреси без ?параметрів */
+        const char* path = strstr_k(url, "://");
+        path = path ? strchr(path + 3, '/') : 0;
+        const char* last = path ? path : "";
+        for (const char* q = last; *q && *q != '?' && *q != '#'; ++q) if (*q == '/') last = q + 1;
+        src = last;
+    }
+    int k = 0;
+    for (const char* q = src; *q && *q != '?' && *q != '#' && k < 100; ++q) {
+        char c = *q;
+        if (c == '/' || c == '\\' || c == ':' || c == '"' || c == '<' || c == '>' || (unsigned char)c < 32) c = '_';
+        name[k++] = c;
+    }
+    name[k] = 0;
+    if (!k || !strcmp(name, ".") || !strcmp(name, "..")) snprintf(name, sizeof name, "download");
+    mkdir("/home/Downloads");
+    char path[200];
+    snprintf(path, sizeof path, "/home/Downloads/%s", name);
+    for (int i = 2; i < 100; ++i) {               /* не затирати файл, що вже є */
+        unsigned long sz; int dir;
+        if (stat_file(path, &sz, &dir) != 0) break;
+        const char* dot = 0;
+        for (const char* q = name; *q; ++q) if (*q == '.') dot = q;
+        if (dot && dot != name) snprintf(path, sizeof path, "/home/Downloads/%.*s (%d)%s", (int)(dot - name), name, i, dot);
+        else snprintf(path, sizeof path, "/home/Downloads/%s (%d)", name, i);
+    }
+    char t[700];
+    int fd = open(path, OPEN_WRITE);
+    if (fd < 0) {
+        snprintf(t, sizeof t, "This is a file (%s), not a web page. Zoria could not save it to %s%s.", ctype, path,
+                 fd == E_DENIED ? ": not allowed" : "");
+        show_message("Download failed", t);
+        set_status("Download failed");
+        return;
+    }
+    long done = 0;
+    while (done < n) {
+        long w = write(fd, body + done, (size_t)(n - done));
+        if (w <= 0) break;
+        done += w;
+    }
+    close(fd);
+    if (done < n) {
+        snprintf(t, sizeof t, "Only %ld of %d bytes were written to <b>%s</b>. The disk may be full.", done, n, path);
+        show_message("Download incomplete", t);
+        set_status("Download incomplete");
+        return;
+    }
+    snprintf(t, sizeof t, "Saved <b>%s</b></p><p>%d KB, %s</p><p>%s", path, (n + 1023) / 1024, ctype,
+             g_cut ? "Warning: the file was cut off (it is bigger than 24 MB or took longer than 10 minutes)." :
+                     "Open it in Files (menu &rarr; Files &rarr; home &rarr; Downloads).");
+    show_message(g_cut ? "Download cut off" : "Downloaded", t);
+    set_status(g_cut ? "Downloaded only part of the file" : "Download finished");
+}
 static void layout(void);
 static void draw_page(void);
 
@@ -1384,8 +1457,9 @@ static void navigate(const char* target, int add_history) {
             }
         }
         if (ctype[0] && !starts_ci(ctype, "text/")) {
-            char t[300]; snprintf(t, sizeof t, "This is not a web page (%s). Zoria web shows only text and HTML for now.", ctype);
-            show_message("Cannot show this file", t);
+            save_download(url, body, n, ctype);
+            if (add_history && g_hist < 32) g_history[g_hist++] = dupn(g_url, (int)strlen(g_url));
+            return;
         } else {
             show_html(body, n, plain);
         }

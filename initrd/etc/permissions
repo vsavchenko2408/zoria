@@ -9,7 +9,7 @@
 # Чого тут немає — програма попросить, і Zoria запитає вас у вікні.
 # Тека налаштувань /hdXpY/zoria (там і ключ Wi-Fi) недоступна жодній програмі.
 
-web       net  read:/initrd/etc
+web       net  read:/initrd/etc  rw:/home/Downloads
 get       net  read:/initrd/etc
 files     spawn  rw:/home  rw:/usb*  rw:/hd*  read:/initrd
 notes     rw:/home  rw:/usb*
