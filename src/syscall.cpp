@@ -1,3 +1,4 @@
+#include "wifi.hpp"
 #include "syscall.hpp"
 #include "process.hpp"
 #include "userwin.hpp"
@@ -215,6 +216,31 @@ void dispatch(InterruptFrame* f) {
         case SYS_WIN_EVENT:   r = userwin::next_event(p, a, int64_t(b)); break;
         case SYS_WIN_CLOSE:   userwin::destroy(p); r = 0; break;
         case SYS_WIN_RESIZABLE: r = userwin::set_resizable(p, a, b); break;
+        case SYS_WIFI_NETWORK: {
+            if (!user_range(b, sizeof(zwifi_net))) { r = E_BADPTR; break; }
+            static wifi::Network nets[32];
+            const int n = wifi::networks(nets, 32);
+            if (int64_t(a) < 0 || int64_t(a) >= n) { r = E_FAIL; break; }
+            auto* out = reinterpret_cast<zwifi_net*>(b);
+            for (int i = 0; i < 33; ++i) out->ssid[i] = nets[a].ssid[i];
+            out->rssi = nets[a].rssi;
+            out->secured = nets[a].secured ? 1 : 0;
+            out->saved = wifi::is_saved(nets[a].ssid) ? 1 : 0;
+            r = 0;
+            break;
+        }
+        case SYS_WIFI_CONNECT: {
+            char pass[64];
+            int n = 0;
+            if (b && user_range(b, 1)) {
+                const char* s = reinterpret_cast<const char*>(b);
+                for (; n < 63 && user_range(b + uint64_t(n), 1) && s[n]; ++n) pass[n] = s[n];
+            }
+            pass[n] = 0;
+            r = wifi::connect(int(a), pass) ? 0 : E_FAIL;
+            for (int i = 0; i < 64; ++i) pass[i] = 0;        // пароль у пам'яті ядра не лишаємо
+            break;
+        }
         default: break;
     }
     asm volatile("cli");

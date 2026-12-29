@@ -84,6 +84,16 @@ struct Device {
     uint8_t config[512];
     uint16_t config_len;
     char note[64];
+    // Фоновий прийом: власний qTD і сторінки даних, щоб не заважати синхронним передачам.
+    struct {
+        ehci::Qh* qh;
+        ehci::Qtd* td;
+        uint64_t td_phys;
+        uint8_t* data[ehci::kDataPages];
+        uint64_t data_phys[ehci::kDataPages];
+        uint32_t len;
+        bool active;
+    } async;
 };
 }  // namespace usb
 
@@ -213,7 +223,7 @@ void cancel(Controller& c, Qh* q) {
 
 // ---- Передачі -------------------------------------------------------------------------
 void lock(Controller& c) {
-    for (;;) {
+    for (unsigned n = 0;; ++n) {
         {
             IrqGuard g;
             if (!c.busy) { c.busy = true; return; }
@@ -273,7 +283,8 @@ int run(Controller& c, Qh* q, Qtd* first, Qtd* last, uint32_t timeout_ms) {
         if (!(last->token & QTD_ACTIVE)) { c.last_use = timer::ticks(); return 0; }
         if (timer::ticks() - start > limit) { cancel(c, q); c.last_use = timer::ticks(); return usb::kTimeout; }
         // Перші кілька мілісекунд — швидко (yield), далі спимо, щоб не палити батарею.
-        if (++spins < 2000) sched::yield(); else sched::sleep_ms(1);
+        ++spins;
+        if (spins < 2000) sched::yield(); else sched::sleep_ms(1);
     }
 }
 
@@ -634,6 +645,80 @@ int bulk(Device* d, uint8_t ep, void* data, uint32_t len, uint32_t timeout_ms) {
     }
     ehci::unlock(c);
     return r;
+}
+
+int bulk_in_start(Device* d, uint8_t ep, uint32_t len) {
+    ehci::Controller& c = *d->hc;
+    if (d->gone || len > ehci::kMaxTransfer || d->async.active) return kError;
+    auto& as = d->async;
+    if (!as.td) {
+        as.td_phys = pmm::alloc_page_below(0x100000000ull);
+        if (!as.td_phys) return kError;
+        as.td = pmm::phys_to_virt<ehci::Qtd>(as.td_phys);
+        for (int i = 0; i < ehci::kDataPages; ++i) {
+            as.data_phys[i] = pmm::alloc_page_below(0x100000000ull);
+            if (!as.data_phys[i]) return kError;
+            as.data[i] = pmm::phys_to_virt<uint8_t>(as.data_phys[i]);
+        }
+    }
+    ehci::lock(c);
+    as.qh = ehci::ep_queue(d, ep);
+    if (!as.qh) { ehci::unlock(c); return kError; }
+    ehci::zero(as.td, sizeof(ehci::Qtd));
+    // Свій qTD живе на окремій сторінці: адресу рахуємо від неї, а не від спільного пулу.
+    as.td->next = ehci::T_BIT;
+    as.td->alt_next = ehci::T_BIT;
+    for (int i = 0; i < 5; ++i) {
+        as.td->buf[i] = (i < ehci::kDataPages && uint32_t(i) * 4096 < len) ? uint32_t(as.data_phys[i]) : 0;
+        as.td->buf_hi[i] = 0;
+    }
+    as.td->token = (len << 16) | (3u << 10) | (ehci::PID_IN << 8) | ehci::QTD_ACTIVE;
+    as.len = len;
+    ehci::schedule_on(c);
+    ehci::barrier();
+    as.qh->token = as.qh->token & ehci::QTD_TOGGLE;
+    as.qh->alt_next = ehci::T_BIT;
+    as.qh->qtd_next = uint32_t(as.td_phys);
+    ehci::barrier();
+    as.active = true;
+    ehci::unlock(c);
+    return 0;
+}
+
+int bulk_in_poll(Device* d, void* buf, uint32_t cap) {
+    auto& as = d->async;
+    if (!as.active) return kError;
+    if (d->gone) { as.active = false; return kError; }
+    ehci::Controller& c = *d->hc;
+    const uint32_t tok = as.td->token;
+    if (tok & ehci::QTD_HALT) {
+        as.active = false;
+        return (tok & (ehci::QTD_BABBLE | ehci::QTD_DBE | ehci::QTD_XACT)) ? kError : kStall;
+    }
+    if (tok & ehci::QTD_ACTIVE) {
+        // Розклад міг вимкнутися від простою — тоді дані ніколи не прийдуть.
+        c.last_use = timer::ticks();
+        if (!(ehci::rd(c, ehci::OP_CMD) & ehci::CMD_ASE)) { ehci::lock(c); ehci::schedule_on(c); ehci::unlock(c); }
+        return kPending;
+    }
+    as.active = false;
+    uint32_t n = as.len - ((tok >> 16) & 0x7FFF);
+    if (n > cap) n = cap;
+    for (uint32_t off = 0; off < n; off += 4096) {
+        const uint32_t k = n - off < 4096 ? n - off : 4096;
+        ehci::copy(static_cast<uint8_t*>(buf) + off, as.data[off / 4096], k);
+    }
+    return int(n);
+}
+
+void bulk_in_cancel(Device* d) {
+    auto& as = d->async;
+    if (!as.active) return;
+    ehci::Controller& c = *d->hc;
+    ehci::lock(c);
+    if (!d->gone && as.qh) ehci::cancel(c, as.qh);
+    as.active = false;
+    ehci::unlock(c);
 }
 
 bool clear_halt(Device* d, uint8_t ep) {

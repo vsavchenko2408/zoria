@@ -23,11 +23,12 @@ done  v0.19 taskbar of open programs, network icon and menu
 done  v0.20 USB 2.0 (EHCI), USB flash drives (read FAT32/ext2), notifications
 done  v0.21 resizable windows, interface size 75/100/125%
 done  v0.22 battery and clock panels in the tray, calendar, time zone
-now   v0.23 Wi-Fi RTL8188EU: firmware, radio init, network scan (untested on hardware)
+done  v0.23 Wi-Fi RTL8188EU: firmware, radio init, network scan
+now   v0.24 Wi-Fi connection: WPA2, CCMP, saved networks; internet over Wi-Fi
 
 next  object shell: commands pass tables, not text
 next  sandbox: programs see only what they are given
 next  port C/C++ programs
-next  Wi-Fi: sending frames, connecting, WPA2; then a browser
+next  a simple browser
 next  SD card reader (SDXC, exFAT)
 next  C++ compiler

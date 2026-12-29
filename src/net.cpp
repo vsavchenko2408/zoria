@@ -434,12 +434,30 @@ void handle_frame(const uint8_t* f, uint16_t len) {
     else if (p[9] == PROTO_TCP && g_configured) handle_tcp(src, p + ihl, uint16_t(total - ihl));
 }
 
+Device* volatile g_pending = nullptr;     // підключили (Wi-Fi) — підхопимо в потоці
+volatile bool g_drop = false;             // від'єднали — забути адресу
+
+void reset_link() {
+    g_configured = false;
+    g_dhcp = Dhcp::Idle;
+    g_dhcp_next = 0;
+    for (auto& e : g_arp) e.valid = false;
+}
+
 void net_thread(void*) {
     g_dev = e1000::probe();
-    if (!g_dev) return;                                  // мережевого пристрою немає
-    g_dev->mac(g_mac);
+    if (g_dev) g_dev->mac(g_mac);
     static uint8_t frame[2048];
     for (;;) {
+        if (g_drop) { g_drop = false; g_dev = nullptr; reset_link(); }
+        if (g_pending) {
+            g_dev = g_pending;
+            g_pending = nullptr;
+            g_dev->mac(g_mac);
+            reset_link();
+        }
+        if (!g_dev) { sched::sleep_ms(100); continue; }
+        if (!g_dev->link_up() && g_configured) reset_link();   // зв'язок пропав — потім знову DHCP
         uint16_t n;
         int budget = 64;
         while (budget-- && (n = g_dev->receive(frame, sizeof(frame))) > 0) handle_frame(frame, n);
@@ -453,6 +471,8 @@ void net_thread(void*) {
 
 // ---- публічне --------------------------------------------------------------------------
 void start() { sched::spawn("net", net_thread, nullptr, true); }
+void attach(Device* d) { g_pending = d; }
+void detach(Device* d) { if (g_dev == d || g_pending == d) { g_pending = nullptr; g_drop = true; } }
 
 Config config() {
     Config c{};

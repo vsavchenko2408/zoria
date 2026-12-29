@@ -8,16 +8,18 @@
 // Прошивка — rtlwifi/rtl8188eufw.bin з linux-firmware (ліцензія Realtek дозволяє
 // поширювати без змін; текст — /initrd/firmware/LICENCE.rtlwifi-firmware.txt).
 //
-// Що вміє ця версія: увімкнути адаптер, завантажити прошивку, прочитати MAC-адресу,
-// налаштувати радіо і слухати ефір на каналах 1–13 (пасивний пошук мереж за маяками).
-// Чого ще немає: відправлення кадрів, підключення, WPA2, калібрування IQK.
+// Що вміє: увімкнути адаптер, завантажити прошивку, прочитати MAC-адресу, налаштувати радіо,
+// шукати мережі (маяки на каналах 1–13), приймати й відправляти кадри 802.11.
+// Протокол підключення і WPA2 — у wlan.cpp. Калібрування IQK поки немає.
 #include "wifi.hpp"
+#include "wifi_hw.hpp"
 #include "usbdev.hpp"
 #include "scheduler.hpp"
 #include "timer.hpp"
 #include "console.hpp"
 #include "lock.hpp"
 #include "vfs.hpp"
+#include "crc32.hpp"
 
 #define BIT(n) (1u << (n))
 #define GENMASK(h, l) (((~0u) << (l)) & (~0u >> (31 - (h))))
@@ -456,6 +458,8 @@ bool init_device() {
     uint32_t v = read32(REG_RESPONSE_RATE_SET);
     v = (v & ~RESPONSE_RATE_BITMAP_ALL) | RESPONSE_RATE_RRSR_CCK_ONLY_1M;
     write32(REG_RESPONSE_RATE_SET, v);
+    write16(REG_RETRY_LIMIT, uint16_t((0x30 << RETRY_LIMIT_SHORT_SHIFT) | (0x30 << RETRY_LIMIT_LONG_SHIFT)));
+    write16(REG_SPEC_SIFS, uint16_t(0x0a | (0x10 << 8)));
     write16(REG_MAC_SPEC_SIFS, 0x100a);
     write16(REG_SIFS_CCK, 0x100a);
     write16(REG_SIFS_OFDM, 0x100a);
@@ -510,9 +514,9 @@ bool init_device() {
 
 // ---- Прийом і розбір маяків ----------------------------------------------------------
 uint8_t g_rx[16384];
-uint64_t g_frames = 0, g_beacons = 0;
+uint64_t g_frames = 0, g_beacons = 0, g_tx_frames = 0, g_tx_errors = 0;
 
-void add_network(const uint8_t* bssid, const char* ssid, int ssid_len, int channel, int rssi, bool privacy, bool rsn) {
+void add_network(const uint8_t* bssid, const char* ssid, int ssid_len, int channel, int rssi, bool privacy, bool rsn, uint8_t group) {
     IrqGuard g;
     for (int i = 0; i < g_net_count; ++i) {
         Network& n = g_nets[i];
@@ -533,6 +537,7 @@ void add_network(const uint8_t* bssid, const char* ssid, int ssid_len, int chann
     n.rssi = rssi;
     n.secured = privacy || rsn;
     n.wpa2 = rsn;
+    n.group_cipher = group;
 }
 
 void parse_frame(const uint8_t* f, int len, int rssi, int current_channel) {
@@ -546,21 +551,26 @@ void parse_frame(const uint8_t* f, int len, int rssi, int current_channel) {
     const char* ssid = "";
     int ssid_len = 0, channel = current_channel;
     bool rsn = false;
+    uint8_t group = 4;
     for (int i = 36; i + 2 <= len;) {
         const int id = f[i], l = f[i + 1];
         if (i + 2 + l > len) break;
         if (id == 0) { ssid = reinterpret_cast<const char*>(f + i + 2); ssid_len = l; }
         if (id == 3 && l >= 1) channel = f[i + 2];
-        if (id == 48) rsn = true;
+        if (id == 48) {
+            rsn = true;
+            if (l >= 6 && f[i + 4] == 0x00 && f[i + 5] == 0x0f && f[i + 6] == 0xac) group = f[i + 7];
+        }
         i += 2 + l;
     }
-    add_network(bssid, ssid, ssid_len, channel, rssi, cap & 0x10, rsn);
+    add_network(bssid, ssid, ssid_len, channel, rssi, cap & 0x10, rsn, group);
 }
 
-// Прочитати одну передачу з вхідного ендпоінта і розібрати кадри в ній.
-void receive_once(int channel, uint32_t timeout_ms) {
-    const int got = usb::bulk(g_dev, g_ep_in, g_rx, sizeof(g_rx), timeout_ms);
-    if (got < 24) return;
+// Розібрати одну передачу USB: кадри з дескрипторами RX (16 байтів + 8 службових).
+int g_channel_now = 1;
+bool g_fcs = false;
+int g_fcs_votes = 0, g_fcs_misses = 0;
+void process_rx(int got) {
     int off = 0;
     while (off + 24 <= got) {
         const uint8_t* d = g_rx + off;
@@ -589,14 +599,41 @@ void receive_once(int channel, uint32_t timeout_ms) {
                     rssi = (ps[4] >> 1) - 110;
                 }
             }
-            parse_frame(d + 24 + drvinfo + shift, pktlen, rssi, channel);
+            const uint8_t* frame = d + 24 + drvinfo + shift;
+            int flen = pktlen;
+            // Чи є наприкінці контрольна сума кадру (FCS)? Перевіряємо CRC32 на перших кадрах,
+            // а коли відповідь ясна — просто відрізаємо (або ні).
+            if (g_fcs_votes < 8 && flen > 28) {
+                const uint32_t want = frame[flen - 4] | (frame[flen - 3] << 8) | (frame[flen - 2] << 16) | (uint32_t(frame[flen - 1]) << 24);
+                if (crc32(frame, size_t(flen - 4)) == want) { ++g_fcs_votes; g_fcs = true; }
+                else if (++g_fcs_misses > 8) g_fcs_votes = 8;      // не сходиться — FCS немає
+            }
+            if (g_fcs && flen > 4) flen -= 4;
+            parse_frame(frame, flen, rssi, g_channel_now);
+            wlan_on_frame(frame, flen, rssi);
         }
-        // Наступний кадр вирівняно на 128 байтів (якщо агрегація все ж увімкнена).
         int next = 24 + drvinfo + shift + pktlen;
         next = (next + 127) & ~127;
         off += next;
     }
 }
+
+// Фоновий прийом: читання з IN-ендпоінта весь час запущене, ми лише перевіряємо, чи прийшло.
+bool g_rx_active = false;
+bool rx_poll() {
+    if (!g_rx_active) {
+        if (usb::bulk_in_start(g_dev, g_ep_in, sizeof(g_rx)) != 0) return false;
+        g_rx_active = true;
+    }
+    const int r = usb::bulk_in_poll(g_dev, g_rx, sizeof(g_rx));
+    if (r == usb::kPending) return false;
+    g_rx_active = false;
+    if (r == usb::kStall) usb::clear_halt(g_dev, g_ep_in);
+    if (r > 0) process_rx(r);
+    return true;
+}
+
+volatile bool g_scan_paused = false;
 
 void do_scan() {
     g_scanning = true;
@@ -607,8 +644,10 @@ void do_scan() {
     }
     for (int ch = 1; ch <= 13 && !usb::gone(g_dev); ++ch) {
         set_channel(ch);
+        g_channel_now = ch;
         const uint64_t end = timer::ticks() + 15;      // ~150 мс: маяки йдуть щосто мс
-        while (timer::ticks() < end && !usb::gone(g_dev)) receive_once(ch, 30);
+        while (timer::ticks() < end && !usb::gone(g_dev))
+            if (!rx_poll()) sched::sleep_ms(1);
     }
     // Найсильніші — першими.
     {
@@ -631,15 +670,80 @@ void wifi_thread(void*) {
     g_ready = true;
     g_status = "ready";
     g_scan_requested = true;
+    unsigned idle = 0;
+    uint64_t last_tick = 0;
     for (;;) {
         if (usb::gone(g_dev)) break;
-        if (g_scan_requested) { g_scan_requested = false; do_scan(); }
-        sched::sleep_ms(100);
+        if (timer::ticks() != last_tick) { last_tick = timer::ticks(); wlan_tick(); }
+        if (g_scan_requested && !g_scan_paused) {
+            g_scan_requested = false;
+            do_scan();
+            wlan_scan_done();
+        }
+        bool got = false;
+        for (int i = 0; i < 32 && rx_poll(); ++i) got = true;
+        // Кадри йдуть — перевіряємо часто; тиша — спимо, щоб не тримати процесор.
+        if (got) idle = 0; else ++idle;
+        if (idle < 300) sched::yield(); else sched::sleep_ms(1);
     }
     g_ready = false;
+    wlan_adapter_gone();
 }
 
 } // namespace
+
+// ---- Для wlan.cpp ---------------------------------------------------------------------
+bool hw_ready() { return g_ready && g_dev && !usb::gone(g_dev); }
+const uint8_t* hw_mac() { return g_mac; }
+void hw_pause_scan(bool pause) { g_scan_paused = pause; }
+
+void hw_set_channel(int channel) {
+    set_channel(channel);
+    g_channel_now = channel;
+}
+
+void hw_join(const uint8_t bssid[6]) {
+    for (int i = 0; i < 6; ++i) write8(uint16_t(REG_BSSID + i), bssid[i]);
+    write8(REG_MSR, uint8_t((read8(REG_MSR) & 0x0c) | MSR_LINKTYPE_STATION));
+    write16(REG_BCN_INTERVAL, 100);
+    write8(REG_BEACON_CTRL, uint8_t(read8(REG_BEACON_CTRL) & ~BEACON_DISABLE_TSF_UPDATE));
+}
+
+void hw_leave() {
+    write8(REG_MSR, uint8_t(read8(REG_MSR) & 0x0c));
+    write8(REG_BEACON_CTRL, uint8_t(read8(REG_BEACON_CTRL) | BEACON_DISABLE_TSF_UPDATE));
+}
+
+// Відправлення: дескриптор TX на 32 байти (rtl8xxxu_fill_txdesc_v3 для 8188E) + кадр.
+bool hw_send(const uint8_t* frame, int len, bool mgmt) {
+    if (!hw_ready() || len < 24 || len > 2400) return false;
+    static uint8_t buf[2432 + 8];
+    static volatile bool busy = false;
+    for (;;) { { IrqGuard g; if (!busy) { busy = true; break; } } sched::yield(); }
+    for (int i = 0; i < 32; ++i) buf[i] = 0;
+    buf[0] = uint8_t(len); buf[1] = uint8_t(len >> 8);
+    buf[2] = 32;                                          // зсув кадру = розмір дескриптора
+    buf[3] = uint8_t(BIT(7) | BIT(3) | BIT(2) | ((frame[4] & 1) ? BIT(0) : 0));   // OWN, FIRST, LAST, BMC
+    auto put = [&](int off, uint32_t v) { buf[off] = uint8_t(v); buf[off + 1] = uint8_t(v >> 8); buf[off + 2] = uint8_t(v >> 16); buf[off + 3] = uint8_t(v >> 24); };
+    put(4, uint32_t(mgmt ? 0x12 : 0x00) << 8);            // черга: керування або звичайна (BE)
+    put(8, BIT(6) | BIT(24) | BIT(25));                   // AGG_BREAK, антени A і B
+    const uint16_t seq = uint16_t((frame[22] | (frame[23] << 8)) >> 4);
+    put(12, uint32_t(seq) << 16);
+    put(16, BIT(8));                                      // швидкість задає драйвер
+    if (mgmt) put(20, 0x00 | (6u << 18) | BIT(17));        // 1 Мбіт/с, до 6 повторів
+    else put(20, 0x08 | 0x0001ff00);                      // 24 Мбіт/с з відкатом на нижчі
+    buf[30] = 0; buf[31] = uint8_t(BIT(29) >> 24);        // антена C (txdw7, біт 13)
+    uint16_t csum = 0;
+    for (int i = 0; i < 32; i += 2) csum ^= uint16_t(buf[i] | (buf[i + 1] << 8));
+    buf[28] = uint8_t(csum); buf[29] = uint8_t(csum >> 8);
+    for (int i = 0; i < len; ++i) buf[32 + i] = frame[i];
+    const int total = 32 + len;
+    bool ok = usb::bulk(g_dev, g_ep_out[0], buf, uint32_t(total), 500) == total;
+    if (ok && total % 512 == 0) usb::bulk(g_dev, g_ep_out[0], buf, 0, 500);   // пакет нульової довжини
+    if (ok) ++g_tx_frames; else ++g_tx_errors;
+    busy = false;
+    return ok;
+}
 
 bool probe(usb::Device* d) {
     const usb::DeviceInfo info = usb::info(d);
@@ -673,6 +777,8 @@ bool probe(usb::Device* d) {
 void detach(usb::Device* d) {
     if (d != g_dev) return;
     g_ready = false;
+    g_rx_active = false;
+    wlan_adapter_gone();
     g_status = "no adapter";
 }
 
@@ -691,7 +797,11 @@ int networks(Network* out, int max) {
 void print_log() {
     console.print("Wi-Fi: ").print(status()).print('\n');
     for (int i = 0; i < g_log_count; ++i) console.print("  ").print(g_log[i]).print('\n');
-    if (g_dev) console.print("  frames received ").dec(g_frames).print(", beacons ").dec(g_beacons).print('\n');
+    if (g_dev) console.print("  frames received ").dec(g_frames).print(", beacons ").dec(g_beacons)
+                      .print(", sent ").dec(g_tx_frames).print(", send errors ").dec(g_tx_errors).print('\n');
+    console.print("  connection: ").print(connect_status());
+    if (connected()) console.print(" to ").print(connected_ssid());
+    console.print('\n');
     Network nets[kMaxNets];
     const int n = networks(nets, kMaxNets);
     for (int i = 0; i < n; ++i) {

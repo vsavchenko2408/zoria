@@ -30,6 +30,8 @@ int  win_present(const uint32_t* pixels, int x, int y, int w, int h);
 int  win_event(struct zevent* ev, int timeout_ms);   /* 1 — є подія, 0 — минув час */
 void win_close(void);
 int  win_resizable(int min_w, int min_h);   /* дозволити тягнути за кут; далі чекайте EV_RESIZE */
+int  wifi_network(int index, struct zwifi_net* out);
+int  wifi_connect(int index, const char* password);
 int  spawn(const char* path, const char* args);      /* запустити іншу програму окремо */
 
 /* ---- математика (zmath.c): x87 і SSE2 процесора ---- */

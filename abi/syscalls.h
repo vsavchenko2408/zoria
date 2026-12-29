@@ -32,6 +32,15 @@
                                окремо (без терміналу), як з меню                     */
 #define SYS_WIN_RESIZABLE 19 /* (int min_w, int min_h): вікно можна тягнути за кут;
                                новий розмір приходить подією EV_RESIZE               */
+#define SYS_WIFI_NETWORK 20  /* (int index, struct zwifi_net* out) -> 0: мережа зі списку пошуку */
+#define SYS_WIFI_CONNECT 21  /* (int index, const char* password) -> 0: почати підключення   */
+
+struct zwifi_net {
+    char ssid[33];
+    int rssi;        /* дБм */
+    int secured;     /* потрібен пароль */
+    int saved;       /* пароль уже збережено */
+};
 
 /* Події вікна */
 #define EV_MOUSE_MOVE 1

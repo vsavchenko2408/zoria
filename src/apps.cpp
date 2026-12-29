@@ -439,9 +439,34 @@ gui::Desktop::PopupItem info(const char* a, const char* b = "", const char* c = 
     return it;
 }
 
-void connect_network(int) {
-    gui::desktop.notify("Wi-Fi", "Connecting comes in the next version of Zoria.");
+void connect_network(int index) {
+    static wifi::Network nets[16];
+    const int n = wifi::networks(nets, 16);
+    if (index < 0 || index >= n) return;
+    if (wifi::connected() && !nets[index].ssid[0]) return;
+    if (!nets[index].secured) { wifi::connect(index, ""); gui::desktop.notify("Wi-Fi", "Connecting..."); return; }
+    if (wifi::is_saved(nets[index].ssid)) { wifi::connect_saved(index); gui::desktop.notify("Wi-Fi", "Connecting..."); return; }
+    // Пароль ще не відомий — вікно для пароля.
+    char args[24] = "wifipass ";
+    int k = 9;
+    if (index >= 10) args[k++] = char('0' + index / 10);
+    args[k++] = char('0' + index % 10);
+    args[k] = 0;
+    shell::spawn_detached("/initrd/bin/wifipass", args, "/home");
 }
+void wifi_disconnect(int) { wifi::disconnect(); gui::desktop.notify("Wi-Fi", "Disconnected."); }
+void wifi_forget(int) {
+    static char ssid[33];
+    const char* s = wifi::connected_ssid();
+    int i = 0;
+    for (; s[i] && i < 32; ++i) ssid[i] = s[i];
+    ssid[i] = 0;
+    wifi::disconnect();
+    wifi::forget(ssid);
+    gui::desktop.notify("Wi-Fi", "The network was forgotten.");
+}
+void wifi_event(const char* title, const char* text) { gui::desktop.notify(title, text); }
+int strcmp_k(const char* a, const char* b) { while (*a && *a == *b) { ++a; ++b; } return *a - *b; }
 void rescan(int) {
     wifi::request_scan();
     gui::desktop.notify("Wi-Fi", "Searching for networks (about 3 seconds)...");
@@ -460,6 +485,11 @@ int network_popup(gui::Desktop::PopupItem* items, int max) {
     } else {
         static wifi::Network nets[16];
         const int count = wifi::networks(nets, 9);
+        if (wifi::connected()) {
+            put(info("  connected to ", wifi::connected_ssid()));
+        } else if (wifi::connecting()) {
+            put(info("  ", wifi::connect_status(), "..."));
+        }
         if (wifi::scanning()) put(info("  searching for networks..."));
         else if (!count) put(info("  no networks found"));
         for (int i = 0; i < count; ++i) {
@@ -474,7 +504,8 @@ int network_popup(gui::Desktop::PopupItem* items, int max) {
             if (r >= 100) r = 99;
             it.label[n++] = char('0' + r / 10);
             it.label[n++] = char('0' + r % 10);
-            const char* tail = nets[i].secured ? " lock" : " open";
+            const bool here = wifi::connected() && !strcmp_k(nets[i].ssid, wifi::connected_ssid());
+            const char* tail = here ? " <<" : wifi::is_saved(nets[i].ssid) ? " ok" : nets[i].secured ? " lock" : " open";
             for (; *tail; ++tail) it.label[n++] = *tail;
             it.label[n] = 0;
             it.enabled = true;
@@ -484,9 +515,19 @@ int network_popup(gui::Desktop::PopupItem* items, int max) {
         }
         gui::Desktop::PopupItem again{};
         copy_label(again.label, "Scan again");
-        again.enabled = !wifi::scanning();
+        again.enabled = !wifi::scanning() && !wifi::connected();
         again.fn = rescan;
-        put(again);
+        if (again.enabled) put(again);
+        if (wifi::connected()) {
+            gui::Desktop::PopupItem d{};
+            copy_label(d.label, "Disconnect");
+            d.enabled = true; d.fn = wifi_disconnect;
+            put(d);
+            gui::Desktop::PopupItem f{};
+            copy_label(f.label, "Forget this network");
+            f.enabled = true; f.fn = wifi_forget;
+            put(f);
+        }
     }
     sep();
     const net::Config c = net::config();
@@ -542,6 +583,14 @@ void stick_event(int slot, bool added, const char* mount, const char* detail) {
 
 int network_state() {
     const net::Config c = net::config();
+    if (wifi::connected()) {
+        // Сила сигналу мережі, до якої підключені (з останнього пошуку).
+        static wifi::Network nets[16];
+        const int n = wifi::networks(nets, 16);
+        int rssi = -70;
+        for (int i = 0; i < n; ++i) if (!strcmp_k(nets[i].ssid, wifi::connected_ssid())) rssi = nets[i].rssi;
+        return rssi > -55 ? 5 : rssi > -65 ? 4 : rssi > -75 ? 3 : 2;
+    }
     if (c.device && c.configured) return 5;
     if (c.device || wifi::present()) return 1;
     return 0;
@@ -720,6 +769,7 @@ void start_desktop(Framebuffer* screen) {
     gui::desktop.set_network_popup(network_popup);
     gui::desktop.set_network_state(network_state);
     usbmsd::set_event_handler(stick_event);
+    wifi::set_event_handler(wifi_event);
     gui::Desktop::TrayPanel bat;
     bat.w = 312; bat.h = 190; bat.draw = draw_battery_panel;
     gui::desktop.set_battery_panel(bat);
@@ -737,6 +787,16 @@ void start_desktop(Framebuffer* screen) {
 void run_autostart() {
     load_autostart();
     if (g_scale != 100) gui::desktop.set_scale(g_scale);
+    if (g_config_dir[0]) {               // збережені мережі Wi-Fi — поруч з іншими налаштуваннями
+        vfs::mkdir(g_config_dir);
+        char path[64];
+        int n = 0;
+        for (; g_config_dir[n]; ++n) path[n] = g_config_dir[n];
+        const char* f = "/wifi";
+        for (int k = 0; f[k]; ++k) path[n++] = f[k];
+        path[n] = 0;
+        wifi::set_store(path);
+    }
     for (const auto& it : g_auto) {
         if (it.key[0] == 'm') { if (!it.on && g_sysmon->visible) gui::desktop.toggle(g_sysmon); }
         else if (!it.on) continue;

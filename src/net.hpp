@@ -15,6 +15,10 @@ struct Config {
 };
 
 void start();                                  // знайти пристрій і запустити потік "net"
+// Пристрій, що з'явився пізніше (Wi-Fi після підключення) або зник.
+class Device;
+void attach(Device* d);
+void detach(Device* d);
 Config config();
 void format_ip(uint32_t ip, char out[16]);
 bool parse_ip(const char* s, uint32_t& ip);
