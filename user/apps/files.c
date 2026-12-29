@@ -1,8 +1,9 @@
 /* files — файловий менеджер Zoria.
  * Подвійний клік: папка — відкрити, програма з /initrd/bin — запустити, текст — переглянути,
- * BMP — показати картинку. Кнопки: Up, New folder, Delete, Copy, Paste.
+ * BMP, PNG, JPEG, GIF — показати картинку. Кнопки: Up, New folder, Delete, Copy, Paste.
  * Клавіші: стрілки — вибір, Enter — відкрити, Backspace — на рівень вище, Esc — вихід. */
 #include "../include/zgfx.h"
+#include "../include/zimage.h"
 
 #define W (cv.w)          /* вікно можна розтягувати — розмір береться з полотна */
 #define H (cv.h)
@@ -196,7 +197,9 @@ static void draw_list(void) {
 }
 
 /* ---------- перегляд ---------- */
-static void free_view(void) { if (view_data) free(view_data); view_data = 0; view_len = 0; view_top = 0; }
+static zimage view_img;            /* розпакована PNG/JPEG/GIF */
+static char view_img_err[100] = "";
+static void free_view(void) { if (view_data) free(view_data); view_data = 0; view_len = 0; view_top = 0; zimg_free(&view_img); view_img_err[0] = 0; }
 
 static char* read_file(const char* path, long limit, long* out_len) {
     unsigned long size = 0; int d = 0;
@@ -253,6 +256,36 @@ static void draw_text_view(void) {
 static void draw_image_view(void) {
     gfx_fill_rect(&cv, 0, LIST_Y, W, LIST_H, RGB(20, 19, 30));
     const unsigned char* b = (const unsigned char*)view_data;
+    if (view_img.px || view_img_err[0]) {
+        if (!view_img.px) { snprintf(status, sizeof status, "%s", view_img_err); gfx_show(&cv, 0, LIST_Y, W, LIST_H); return; }
+        const int bw = view_img.w, bh = view_img.h, aw = W - 20, ah = LIST_H - 10;
+        int dw = bw, dh = bh;
+        if (dw > aw) { dh = (int)((long)dh * aw / dw); dw = aw; }
+        if (dh > ah) { dw = (int)((long)dw * ah / dh); dh = ah; }
+        if (dw < 1) dw = 1;
+        if (dh < 1) dh = 1;
+        const int x0 = (W - dw) / 2, y0 = LIST_Y + (LIST_H - dh) / 2;
+        for (int y = 0; y < dh; ++y) {
+            const uint32_t* src = view_img.px + (long)((long)y * bh / dh) * bw;
+            uint32_t* dst = cv.px + (y0 + y) * W + x0;
+            for (int x = 0; x < dw; ++x) {
+                uint32_t p = src[(long)x * bw / dw];
+                unsigned a = p >> 24;
+                /* прозорі місця — шахова дошка, як у переглядачах */
+                uint32_t bg = (((x >> 3) ^ (y >> 3)) & 1) ? RGB(60, 58, 72) : RGB(44, 42, 56);
+                if (a == 255) dst[x] = p & 0xFFFFFF;
+                else {
+                    unsigned r = (((p >> 16) & 255) * a + ((bg >> 16) & 255) * (255 - a)) / 255;
+                    unsigned g = (((p >> 8) & 255) * a + ((bg >> 8) & 255) * (255 - a)) / 255;
+                    unsigned bl = ((p & 255) * a + (bg & 255) * (255 - a)) / 255;
+                    dst[x] = (r << 16) | (g << 8) | bl;
+                }
+            }
+        }
+        snprintf(status, sizeof status, "%d x %d", bw, bh);
+        gfx_show(&cv, 0, LIST_Y, W, LIST_H);
+        return;
+    }
     if (view_len < 54 || b[0] != 'B' || b[1] != 'M') { strcpy(status, "Not a BMP picture"); return; }
     unsigned off = *(const unsigned*)(b + 10);
     int bw = *(const int*)(b + 18), bh = *(const int*)(b + 22);
@@ -318,10 +351,18 @@ static void open_selected(void) {
         draw_status();
         return;
     }
-    if (ends_with(e->name, ".bmp")) {
+    const int pic = ends_with(e->name, ".png") || ends_with(e->name, ".jpg") || ends_with(e->name, ".jpeg") || ends_with(e->name, ".gif");
+    if (ends_with(e->name, ".bmp") || pic) {
         free_view();
-        view_data = read_file(path, 8 * 1024 * 1024, &view_len);
+        view_data = read_file(path, 16 * 1024 * 1024, &view_len);
         if (!view_data) { strcpy(status, "Cannot read the file"); draw_status(); return; }
+        if (pic) {
+            strcpy(status, "Opening the picture...");
+            draw_status();
+            if (zimg_decode((const unsigned char*)view_data, view_len, &view_img, view_img_err, sizeof view_img_err) != 0 && !view_img_err[0])
+                strcpy(view_img_err, "Cannot open this picture");
+            free(view_data); view_data = 0;
+        }
         strcpy(view_title, e->name);
         mode = MODE_IMAGE;
         redraw();

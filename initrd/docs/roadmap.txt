@@ -31,7 +31,8 @@ done  v0.26 own HTTPS: TLS 1.3 (X25519, AES-GCM, SHA-256) in web, get command
 Browser first:
 done  v0.27 certificate checking (RSA, ECDSA, Mozilla roots); mouse wheel, maximize
 done  v0.28 Cyrillic and other letters in the font (UTF-8 in terminal and programs)
-now   pictures in web (PNG/JPEG/GIF), forms
+done  v0.29 pictures in web and Files (PNG, JPEG, GIF)
+now   forms in web (search boxes, Ukrainian keyboard layout); WebP pictures later
 After the browser - what makes Zoria not a Linux clone:
 next  sandbox: each program gets explicit permissions (network, folders);
       Zoria asks you when a program wants more

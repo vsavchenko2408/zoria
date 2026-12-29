@@ -1,11 +1,12 @@
-/* web — простий браузер Зорі. HTTP і HTML без JavaScript і CSS: заголовки, абзаци,
- * списки, посилання, жирний текст, <pre>. Сторінки HTTPS поки відкриваються через
- * FrogFind (http://frogfind.com) — він сам забирає сторінку і віддає простий HTML.
+/* web — простий браузер Зорі. HTTP і HTTPS (власний TLS 1.3), HTML без JavaScript і CSS:
+ * заголовки, абзаци, списки, посилання, жирний текст, <pre>, картинки PNG/JPEG/GIF.
+ * Картинки завантажуються після сторінки, по одній між подіями — вікно не "зависає".
  *
  * Керування: клік по адресі — ввести адресу або пошуковий запит, Enter — перейти;
  * клік по посиланню — перейти; стрілки ↑↓ і пробіл — прокрутка; Backspace — назад. */
 #include "../include/zgfx.h"
 #include "../include/ztls.h"
+#include "../include/zimage.h"
 
 #define BAR 40
 #define STATUS 20
@@ -54,6 +55,7 @@ typedef struct {
     int brk;           /* розрив перед словом */
     int indent;        /* відступ (списки, цитати) */
     int space_before;  /* між словами в рядку був пробіл */
+    int img;           /* номер картинки або -1 */
     /* після розкладки */
     int x, y, w, h;
 } Word;
@@ -65,11 +67,47 @@ static int g_ntext = 0, g_captext = 0;
 static char** g_links = 0;
 static int g_nlinks = 0, g_caplinks = 0;
 static int g_doc_h = 0, g_scroll = 0;
+
+/* ---------- картинки ---------- */
+typedef struct {
+    char* url;
+    int state;             /* 0 — чекає, 1 — є, 2 — не вдалося */
+    int attr_w, attr_h;    /* з атрибутів width/height (0 — немає) */
+    zimage img;            /* вже зменшена до ширини вікна (не більше) */
+} Img;
+static Img* g_imgs = 0;
+static int g_nimgs = 0, g_capimgs = 0, g_img_next = 0;
+static long g_img_pixels = 0;
+#define MAX_IMAGES 80
+#define MAX_IMG_PIXELS (12L * 1024 * 1024)    /* разом на сторінку: ~48 МБ */
+
+static void images_clear(void) {
+    for (int i = 0; i < g_nimgs; ++i) { free(g_imgs[i].url); zimg_free(&g_imgs[i].img); }
+    g_nimgs = g_img_next = 0;
+    g_img_pixels = 0;
+}
+
+static int add_image(const char* url, int aw, int ah) {
+    if (g_nimgs >= MAX_IMAGES) return -1;
+    if (g_nimgs == g_capimgs) {
+        int cap = g_capimgs ? g_capimgs * 2 : 32;
+        Img* n = (Img*)malloc(sizeof(Img) * (size_t)cap);
+        if (g_imgs) { memcpy(n, g_imgs, sizeof(Img) * (size_t)g_nimgs); free(g_imgs); }
+        g_imgs = n; g_capimgs = cap;
+    }
+    Img* im = &g_imgs[g_nimgs];
+    memset(im, 0, sizeof *im);
+    im->url = (char*)malloc(strlen(url) + 1);
+    strcpy(im->url, url);
+    im->attr_w = aw; im->attr_h = ah;
+    return g_nimgs++;
+}
 static char g_title[128] = "";
 
 static void page_clear(void) {
     for (int i = 0; i < g_nlinks; ++i) free(g_links[i]);
     g_nwords = g_ntext = g_nlinks = 0;
+    images_clear();
     g_scroll = 0;
     g_title[0] = 0;
 }
@@ -91,8 +129,8 @@ static int add_text(const char* s, int n) {
 
 static int pending_brk = BR_PARA, pending_space = 0, cur_indent = 0;
 
-static void add_word(const char* s, int n, int style, int link) {
-    if (n <= 0) return;
+static void add_word_img(const char* s, int n, int style, int link, int img) {
+    if (n <= 0 && img < 0) return;
     if (g_nwords == g_capwords) {
         int cap = g_capwords ? g_capwords * 2 : 4096;
         Word* w = (Word*)malloc(sizeof(Word) * (size_t)cap);
@@ -101,10 +139,12 @@ static void add_word(const char* s, int n, int style, int link) {
     }
     Word* w = &g_words[g_nwords++];
     w->text = add_text(s, n);
-    w->len = n; w->style = style; w->link = link;
+    w->len = n; w->style = style; w->link = link; w->img = img;
     w->brk = pending_brk; w->indent = cur_indent; w->space_before = pending_space;
     pending_brk = BR_NONE; pending_space = 0;
 }
+
+static void add_word(const char* s, int n, int style, int link) { add_word_img(s, n, style, link, -1); }
 
 static void brk(int kind) { if (kind > pending_brk) pending_brk = kind; pending_space = 0; }
 
@@ -227,6 +267,8 @@ static int entity(const char* s, int* cp) {     /* s після '&'; повер�
 }
 
 /* ---------- розбір HTML ---------- */
+static char g_url[1024];                 /* адреса поточної сторінки (визначено нижче) */
+static void resolve(const char* base, const char* href, char* out, int cap);
 static char word_buf[512];
 static int word_len = 0;
 static int style = 0, cur_link = -1, in_pre = 0, list_depth = 0;
@@ -377,14 +419,34 @@ static void parse_html(const char* s, int n) {
                 continue;
             }
             if (!strcmp(name, "img") && !closing) {
-                char alt[128];
-                if (attr(tag, tlen, "alt", alt, sizeof alt) && alt[0]) {
-                    int saved = style; style |= ST_ITALIC;
-                    char t[140]; snprintf(t, sizeof t, "[%s]", alt);
-                    put_text_utf8(t);
-                    flush_word();
-                    style = saved;
+                static char src[65536];            /* data: URI буває довгим */
+                char alt[128], v[32];
+                if (!attr(tag, tlen, "alt", alt, sizeof alt)) alt[0] = 0;
+                if (!attr(tag, tlen, "src", src, sizeof src)) src[0] = 0;
+                /* "Ліниві" картинки: справжня адреса в data-src, а в src — заглушка. */
+                char lazy[1024];
+                if ((!src[0] || !strncmp(src, "data:image/gif", 14) || !strncmp(src, "data:image/svg", 14))
+                    && attr(tag, tlen, "data-src", lazy, sizeof lazy) && lazy[0]) snprintf(src, sizeof src, "%s", lazy);
+                int aw = 0, ah = 0;
+                if (attr(tag, tlen, "width", v, sizeof v) && !strchr(v, '%')) aw = atoi(v);
+                if (attr(tag, tlen, "height", v, sizeof v) && !strchr(v, '%')) ah = atoi(v);
+                int idx = -1;
+                if (src[0] && strncmp(src, "data:image/svg", 14) && !(aw == 1 && ah == 1)) {
+                    if (!strncmp(src, "data:", 5) || !strncmp(g_url, "about:", 6)) idx = add_image(src, aw, ah);
+                    else { char full[1100]; resolve(g_url, src, full, sizeof full); idx = add_image(full, aw, ah); }
                 }
+                int saved = style; style |= ST_ITALIC;
+                if (alt[0]) {                      /* підпис — одним словом, разом із пробілами */
+                    char t[140]; snprintf(t, sizeof t, "[%s]", alt);
+                    for (char* q = t; *q; ++q) if (*q == '\n' || *q == '\r' || *q == '\t') *q = ' ';
+                    int saved_pre = in_pre; in_pre = 1;
+                    put_text_utf8(t);
+                    in_pre = saved_pre;
+                }
+                /* Слово-картинка: поки не завантажилась — показуємо підпис (alt). */
+                add_word_img(word_buf, word_len, style, cur_link, idx);
+                word_len = 0;
+                style = saved;
                 continue;
             }
             if ((!strcmp(name, "input") || !strcmp(name, "button")) && !closing) {
@@ -418,6 +480,27 @@ static void parse_plain(const char* s, int n) {
 /* ---------- розкладка і малювання ---------- */
 static int word_scale(const Word* w) { return (w->style & (ST_H1 | ST_H2)) ? 2 : 1; }
 
+/* Розмір картинки на сторінці (0 — показуємо як текст-підпис). */
+static int img_box(const Word* w, int avail, int* bw, int* bh) {
+    if (w->img < 0) return 0;
+    const Img* im = &g_imgs[w->img];
+    int nw, nh;
+    if (im->state == 1) {
+        nw = im->img.w; nh = im->img.h;
+        if (im->attr_w > 0 && im->attr_h > 0) { nw = im->attr_w; nh = im->attr_h; }
+        else if (im->attr_w > 0) { nh = (int)((long)nh * im->attr_w / (nw ? nw : 1)); nw = im->attr_w; }
+        else if (im->attr_h > 0) { nw = (int)((long)nw * im->attr_h / (nh ? nh : 1)); nh = im->attr_h; }
+    } else if (im->state == 0 && im->attr_w > 0 && im->attr_h > 0) { nw = im->attr_w; nh = im->attr_h; }   /* місце наперед */
+    else return 0;
+    if (avail < 16) avail = 16;
+    if (nw > avail) { nh = (int)((long)nh * avail / nw); nw = avail; }
+    if (nw < 1) nw = 1;
+    if (nh < 1) nh = 1;
+    if (nh > 4000) nh = 4000;
+    *bw = nw; *bh = nh;
+    return 1;
+}
+
 static void layout(void) {
     int x = MARGIN, y = 10, line_h = LINE_H;
     const int right = W - MARGIN - 12;
@@ -426,6 +509,8 @@ static void layout(void) {
         int sc = word_scale(w);
         int ww = w->len * 8 * sc, wh = sc == 2 ? 22 : LINE_H;
         if (w->style & ST_H3) wh = 18;
+        int ib = 0, ibw, ibh;
+        if (w->img >= 0 && img_box(w, right - MARGIN - w->indent, &ibw, &ibh)) { ww = ibw; wh = ibh + 4; ib = 1; }
         if (w->brk) {
             y += line_h + (w->brk == BR_PARA ? 8 : 0);
             x = MARGIN + w->indent;
@@ -439,7 +524,7 @@ static void layout(void) {
             if (wh > line_h) line_h = wh;
         }
         /* Дуже довге слово (адреса, <pre>) — обрізаємо по краю. */
-        if (x + ww > right && !(w->style & ST_PRE)) ww = right - x > 8 ? right - x : 8;
+        if (!ib && x + ww > right && !(w->style & ST_PRE)) ww = right - x > 8 ? right - x : 8;
         w->x = x; w->y = y; w->w = ww; w->h = wh;
         x += ww;
     }
@@ -490,12 +575,53 @@ static void draw_status(void) {
     gfx_show(&cv, 0, H - STATUS, W, STATUS);
 }
 
+/* Намалювати картинку в прямокутнику dw x dh (найближчий піксель, з прозорістю), лише в межах сторінки. */
+static void blit_img(const zimage* im, int x, int y, int dw, int dh) {
+    int y0 = y < VIEW_Y ? VIEW_Y : y, y1 = y + dh > VIEW_Y + VIEW_H ? VIEW_Y + VIEW_H : y + dh;
+    int x0 = x < 0 ? 0 : x, x1 = x + dw > W - 10 ? W - 10 : x + dw;
+    for (int yy = y0; yy < y1; ++yy) {
+        const uint32_t* row = im->px + (long)((long)(yy - y) * im->h / dh) * im->w;
+        uint32_t* dst = cv.px + (long)yy * W;
+        for (int xx = x0; xx < x1; ++xx) {
+            uint32_t p = row[(long)(xx - x) * im->w / dw];
+            unsigned a = p >> 24;
+            if (a == 255) dst[xx] = p & 0xFFFFFF;
+            else if (a) {
+                uint32_t b = dst[xx];
+                unsigned r = (((p >> 16) & 255) * a + ((b >> 16) & 255) * (255 - a)) / 255;
+                unsigned g = (((p >> 8) & 255) * a + ((b >> 8) & 255) * (255 - a)) / 255;
+                unsigned bl = ((p & 255) * a + (b & 255) * (255 - a)) / 255;
+                dst[xx] = (r << 16) | (g << 8) | bl;
+            }
+        }
+    }
+}
+
 static void draw_page(void) {
     gfx_fill_rect(&cv, 0, VIEW_Y, W, VIEW_H, C_BG);
     for (int i = 0; i < g_nwords; ++i) {
         Word* w = &g_words[i];
         int y = VIEW_Y + w->y - g_scroll;
         if (y + w->h < VIEW_Y || y >= VIEW_Y + VIEW_H) continue;
+        if (w->img >= 0) {
+            int bw, bh;
+            const Img* im = &g_imgs[w->img];
+            if (img_box(w, w->w, &bw, &bh) && im->state == 1) {
+                blit_img(&im->img, w->x, y + 2, w->w, w->h - 4);
+                if (w->link >= 0) {             /* картинка-посилання: тонка рамка знизу */
+                    int ly = y + w->h - 2;
+                    if (ly >= VIEW_Y && ly < VIEW_Y + VIEW_H) gfx_fill_rect(&cv, w->x, ly, w->w, 1, C_LINK);
+                }
+                continue;
+            }
+            if (im->state == 0 && img_box(w, w->w, &bw, &bh)) {   /* ще вантажиться: сіра рамка */
+                int top = y + 2 < VIEW_Y ? VIEW_Y : y + 2, bot = y + w->h - 2 > VIEW_Y + VIEW_H ? VIEW_Y + VIEW_H : y + w->h - 2;
+                if (bot > top) {
+                    gfx_fill_rect(&cv, w->x, top, w->w, bot - top, RGB(232, 229, 222));
+                }
+                continue;
+            }
+        }
         int sc = word_scale(w);
         uint32_t col = (w->style & ST_LINK) ? C_LINK : (w->style & ST_CODE) ? C_CODE
                      : (w->style & (ST_H1 | ST_H2 | ST_H3)) ? C_HEAD : C_TEXT;
@@ -523,7 +649,8 @@ static void draw_page(void) {
     gfx_show(&cv, 0, VIEW_Y, W, VIEW_H);
 }
 
-static void set_status(const char* s) { snprintf(g_status, sizeof g_status, "%s", s); draw_status(); }
+static int g_quiet = 0;            /* під час завантаження картинок рядок стану не чіпаємо */
+static void set_status(const char* s) { if (g_quiet) return; snprintf(g_status, sizeof g_status, "%s", s); draw_status(); }
 
 static void scroll_by(int dy) {
     int max = g_doc_h - VIEW_H; if (max < 0) max = 0;
@@ -630,8 +757,9 @@ static int http_get(const Url* u, char** body, int* status, char* location, char
     }
     char req[1600];
     int rl = snprintf(req, sizeof req,
-        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria/0.28 (web)\r\nAccept: text/html, text/plain;q=0.9, */*;q=0.1\r\n"
-        "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", u->path, u->host);
+        "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Zoria/0.29 (web)\r\nAccept: %s\r\n"
+        "Accept-Encoding: identity\r\nConnection: close\r\n\r\n", u->path, u->host,
+        g_quiet ? "image/png, image/jpeg, image/gif;q=0.9, */*;q=0.1" : "text/html, text/plain;q=0.9, */*;q=0.1");
     if (tls) ztls_write(tls, req, rl); else tcp_send(s, req, rl);
     if (!g_resp) g_resp = (char*)malloc(MAX_PAGE + 1);
     int got = 0;
@@ -683,6 +811,86 @@ static int http_get(const Url* u, char** body, int* status, char* location, char
     }
     *body = b;
     return blen;
+}
+
+/* ---------- завантаження картинок ---------- */
+static long base64_decode(const char* s, unsigned char* out, long cap) {
+    long n = 0; uint32_t acc = 0; int bits = 0;
+    for (; *s && *s != '"' && *s != '\''; ++s) {
+        int c = *s, v;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+' || c == '-') v = 62;
+        else if (c == '/' || c == '_') v = 63;
+        else if (c == '=') break;
+        else continue;                                   /* пробіли, переноси */
+        acc = (acc << 6) | (uint32_t)v; bits += 6;
+        if (bits >= 8) { bits -= 8; if (n < cap) out[n++] = (unsigned char)(acc >> bits); }
+    }
+    return n;
+}
+
+static char g_page_status[300] = "";
+static void layout(void);
+static void draw_page(void);
+
+/* Завантажити й розпакувати наступну картинку з черги. */
+static void load_next_image(void) {
+    Img* im = &g_imgs[g_img_next++];
+    char st[120];
+    snprintf(st, sizeof st, "Loading pictures %d/%d...", g_img_next, g_nimgs);
+    set_status(st);
+    const unsigned char* data = 0; long len = 0;
+    unsigned char* tmp = 0;
+    if (!strncmp(im->url, "data:", 5)) {
+        const char* comma = strchr(im->url, ',');
+        if (!comma || !strstr_k(im->url, ";base64")) { im->state = 2; return; }
+        long cap = (long)strlen(comma) * 3 / 4 + 4;
+        tmp = (unsigned char*)malloc((size_t)cap);
+        len = base64_decode(comma + 1, tmp, cap);
+        data = tmp;
+    } else {
+        char url[1100];
+        snprintf(url, sizeof url, "%s", im->url);
+        for (int hop = 0; ; ++hop) {
+            Url u;
+            if (hop > 4 || !parse_url(url, &u)) { im->state = 2; return; }
+            char* body; int status = 0; char location[1024], ctype[128];
+            g_quiet = 1;
+            int n = http_get(&u, &body, &status, location, ctype);
+            g_quiet = 0;
+            if (n < 0) { im->state = 2; return; }
+            if (status >= 300 && status < 400 && location[0]) {
+                char next[1100]; resolve(url, location, next, sizeof next);
+                snprintf(url, sizeof url, "%s", next);
+                continue;
+            }
+            if (status != 200) { im->state = 2; return; }
+            data = (const unsigned char*)body; len = n;
+            break;
+        }
+    }
+    zimage full; char err[100];
+    int r = zimg_decode(data, len, &full, err, sizeof err);
+    if (tmp) free(tmp);
+    if (r != 0) { im->state = 2; return; }
+    /* Зберігаємо не більшою, ніж її покажемо: менше пам'яті й швидше малювати. */
+    int tw = full.w, th = full.h, avail = W - 2 * MARGIN - 12;
+    if (avail > 1200) avail = 1200;
+    if (im->attr_w > 0 && im->attr_w < tw) { th = (int)((long)th * im->attr_w / tw); tw = im->attr_w; }
+    if (tw > avail) { th = (int)((long)th * avail / tw); tw = avail; }
+    if (tw < 1) tw = 1;
+    if (th < 1) th = 1;
+    if (g_img_pixels + (long)tw * th > MAX_IMG_PIXELS) { zimg_free(&full); im->state = 2; return; }
+    if (tw != full.w || th != full.h) {
+        zimage small;
+        if (zimg_scale(&full, &small, tw, th) != 0) { zimg_free(&full); im->state = 2; return; }
+        zimg_free(&full);
+        im->img = small;
+    } else im->img = full;
+    g_img_pixels += (long)tw * th;
+    im->state = 1;
 }
 
 /* ---------- навігація ---------- */
@@ -812,6 +1020,7 @@ static void navigate(const char* target, int add_history) {
         else if (status != 200) snprintf(st, sizeof st, "HTTP %d  %s", status, g_title);
         else snprintf(st, sizeof st, "%s  (%d KB, %d links)", g_title[0] ? g_title : url, n / 1024, g_nlinks);
         set_status(st);
+        snprintf(g_page_status, sizeof g_page_status, "%s", st);
         if (add_history && g_hist < 32) g_history[g_hist++] = dupn(g_url, (int)strlen(g_url));
         return;
     }
@@ -864,7 +1073,15 @@ int main(int argc, char** argv) {
     navigate(argc > 1 ? argv[1] : "about:home", 1);
     struct zevent ev;
     for (;;) {
-        win_event(&ev, -1);
+        /* Поки на сторінці є незавантажені картинки — беремо їх по одній, коли немає подій. */
+        if (g_img_next < g_nimgs) {
+            if (win_event(&ev, 0) == 0) {
+                load_next_image();
+                if (g_imgs[g_img_next - 1].state == 1) { layout(); scroll_by(0); }
+                if (g_img_next >= g_nimgs) set_status(g_page_status);
+                continue;
+            }
+        } else win_event(&ev, -1);
         if (ev.type == EV_CLOSE) break;
         if (ev.type == EV_RESIZE) {
             if (gfx_resize(&cv, ev.x, ev.y) == 0) {
