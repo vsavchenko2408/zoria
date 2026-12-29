@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
     static char buf[4096];
     long total = 0, shown = 0;
     int in_body = 0, nl = 0;
-    for (;;) {
+    while (!(headers_only && in_body)) {      /* з -h — лише заголовки, тіло не завантажуємо */
         long r = t ? ztls_read(t, buf, sizeof buf, 15000) : tcp_recv(s, buf, sizeof buf, 15000);
         if (r <= 0) break;
         total += r;
