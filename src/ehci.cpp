@@ -559,6 +559,61 @@ void init(uint8_t bus, uint8_t dev, uint8_t fn) {
     }
 }
 
+// Після сну контролер "забув" усе: скинути, наново побудувати чергу (пам'ять та сама),
+// старі пристрої вважати від'єднаними і знову перелічити підключені.
+void resume() {
+    for (int i = 0; i < g_count; ++i) {
+        Controller& c = g_hc[i];
+        if (!c.ok) continue;
+        pci::write32(c.bus, c.dev, c.fn, 0x04, pci::read32(c.bus, c.dev, c.fn, 0x04) | 0x06);
+        for (uint32_t p = 0; p < c.nports; ++p) {
+            usb::Device* d = c.devices[p];
+            if (!d) continue;
+            d->gone = true;
+            usbmsd::detach(d);
+            wifi::detach(d);
+            c.devices[p] = nullptr;
+            copy_str(c.port_note[p], "empty", 40);
+        }
+        bios_handoff(c);
+        wr(c, OP_CMD, rd(c, OP_CMD) & ~CMD_RUN);
+        for (int k = 0; k < 20 && !(rd(c, OP_STS) & STS_HALT); ++k) sched::sleep_ms(1);
+        wr(c, OP_CMD, CMD_RESET);
+        for (int k = 0; k < 250 && (rd(c, OP_CMD) & CMD_RESET); ++k) sched::sleep_ms(1);
+        wr(c, OP_INTR, 0);
+        wr(c, OP_STS, 0x3F);
+        zero(c.qhs, 4096);
+        zero(c.tds, 4096);
+        for (int k = 0; k < kQhs; ++k) c.qh_used[k] = false;
+        Qh* head = &c.qhs[0];
+        c.qh_used[0] = true;
+        head->info1 = QH_HEAD;
+        head->qtd_next = T_BIT;
+        head->alt_next = T_BIT;
+        head->token = QTD_HALT;
+        c.ring[0] = head;
+        c.ring_count = 1;
+        relink(c);
+        c.busy = false;
+        const uint32_t hcc = *reinterpret_cast<volatile uint32_t*>(c.cap + 8);
+        if (hcc & 1) wr(c, OP_SEGMENT, 0);
+        wr(c, OP_ASYNC, qh_phys(c, head));
+        wr(c, OP_CMD, CMD_ITC8 | CMD_RUN);
+        for (int k = 0; k < 20 && (rd(c, OP_STS) & STS_HALT); ++k) sched::sleep_ms(1);
+        wr(c, OP_CONFIGFLAG, 1);
+        sched::sleep_ms(5);
+        const uint32_t hcs = *reinterpret_cast<volatile uint32_t*>(c.cap + 4);
+        if (hcs & (1u << 4))
+            for (uint32_t p = 0; p < c.nports; ++p) port_write(c, p, (port_read(c, p) & ~PORT_RWC_BITS) | PORT_POWER);
+        sched::sleep_ms(100);
+        for (uint32_t p = 0; p < c.nports; ++p) {
+            const uint32_t v = port_read(c, p);
+            port_write(c, p, (v & ~PORT_RWC_BITS) | PORT_CSC);
+            connect(c, p);
+        }
+    }
+}
+
 void poll() {
     for (int i = 0; i < g_count; ++i) {
         Controller& c = g_hc[i];

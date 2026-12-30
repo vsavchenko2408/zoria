@@ -13,3 +13,25 @@ public:
 private:
     uint64_t flags_;
 };
+
+namespace sched { void yield(); }
+
+// Замок, що чекає, віддаючи процесор іншим (переривання не вимикає): для довгих операцій
+// з пристроєм, коли потрібен таймер (очікування з тайм-аутом).
+class Mutex {
+public:
+    void lock() { while (__atomic_exchange_n(&locked_, true, __ATOMIC_ACQUIRE)) sched::yield(); }
+    void unlock() { __atomic_store_n(&locked_, false, __ATOMIC_RELEASE); }
+private:
+    bool locked_ = false;
+};
+
+class MutexGuard {
+public:
+    explicit MutexGuard(Mutex& m) : m_(m) { m_.lock(); }
+    ~MutexGuard() { m_.unlock(); }
+    MutexGuard(const MutexGuard&) = delete;
+    MutexGuard& operator=(const MutexGuard&) = delete;
+private:
+    Mutex& m_;
+};

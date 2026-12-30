@@ -270,8 +270,9 @@ bool init_uhci(Uhci& c) {
     io::outw(uint16_t(c.io + USBINTR), 0);
     io::outw(uint16_t(c.io + USBCMD), 0);
 
-    const uint64_t frames_phys = pmm::alloc_page_below(0x100000000ull);
-    c.pool_phys = pmm::alloc_page_below(0x100000000ull);
+    const uint64_t frames_phys = c.frames ? reinterpret_cast<uint64_t>(c.frames) - pmm::hhdm_offset()   // після сну — та сама пам'ять
+                                          : pmm::alloc_page_below(0x100000000ull);
+    if (!c.pool_phys) c.pool_phys = pmm::alloc_page_below(0x100000000ull);
     if (!frames_phys || !c.pool_phys) return false;
     c.frames = pmm::phys_to_virt<uint32_t>(frames_phys);
     c.pool = pmm::phys_to_virt<Pool>(c.pool_phys);
@@ -345,6 +346,18 @@ void scan_controllers() {
 } // namespace
 
 void start() { sched::spawn("usb", usb_thread, nullptr, true); }
+
+void resume() {
+    ehci::resume();
+    for (int i = 0; i < g_uhci_count; ++i) {
+        Uhci& c = g_uhci[i];
+        for (int p = 0; p < 2; ++p) c.mice[p].active = false;
+        if (!init_uhci(c)) continue;
+        sched::sleep_ms(50);
+        for (int p = 0; p < 2; ++p)
+            if (io::inw(port_reg(c, p)) & PORT_CCS) { port_write(c, p, 0, PORT_CSC); attach(c, p); }
+    }
+}
 
 void print_status() {
     console.print("USB: ").dec(uint64_t(ehci::count())).print(" EHCI (USB 2.0), ")

@@ -6,6 +6,7 @@
 namespace usb {
 
 void start();          // знайти контролери і запустити фоновий потік "usb"
+void resume();         // після сну: контролери наново, пристрої перелічити
 void print_status();   // команда usb
 
 } // namespace usb

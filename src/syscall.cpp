@@ -61,7 +61,7 @@ int64_t sys_write(proc::Process* p, uint64_t fd, uint64_t buf, uint64_t len) {
             const char c = data[i];
             if (c == '\b') console.backspace();
             // Байти 0x80+ — UTF-8 (консоль складає їх у літери кирилиці тощо).
-            else console.print((c == '\n' || (c >= ' ' && c <= '~') || (c & 0x80)) ? c : (c == '\t' ? ' ' : '?'));
+            else console.print((c == '\n' || c == '\r' || c == '\t' || (c >= ' ' && c <= '~') || (c & 0x80)) ? c : '?');
         }
         if (fd == STDERR) console.set_color({220, 220, 220});
         return int64_t(len);
@@ -386,6 +386,14 @@ void dispatch(InterruptFrame* f) {
         case SYS_AUDIO_WRITE:
             if (!user_range(a, b)) { r = E_BADPTR; break; }
             r = hda::write(reinterpret_cast<const void*>(a), b, p->thread->id);
+            if (r == -1) r = E_FAIL;
+            break;
+        case SYS_AUDIO_READ:
+            if (!a) { hda::stop_recording(p->thread->id); r = 0; break; }
+            if (!user_range(a, b)) { r = E_BADPTR; break; }
+            if (!hda::can_record()) { r = E_FAIL; break; }
+            if (!perms::need_cap(p->perms, perms::Mic)) { r = E_DENIED; break; }
+            r = hda::read(reinterpret_cast<void*>(a), b, p->thread->id);
             if (r == -1) r = E_FAIL;
             break;
         case SYS_AUDIO_VOLUME:

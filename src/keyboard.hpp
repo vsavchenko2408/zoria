@@ -13,6 +13,7 @@ enum Key : int {
 };
 
 void init();
+void reinit();           // після сну: контролер i8042 наново
 void on_irq();           // викликається з переривання IRQ1
 int  get_char();         // наступний символ або -1, якщо черга порожня
 bool take_interrupt();   // чи натискали Ctrl+C (і скинути прапорець)

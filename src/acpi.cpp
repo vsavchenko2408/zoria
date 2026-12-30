@@ -312,6 +312,21 @@ uacpi_status atk_notify(uacpi_handle, uacpi_namespace_node*, uacpi_u64 value) {
     return UACPI_STATUS_OK;
 }
 
+void (*g_lid_fn)(bool) = nullptr;
+uacpi_namespace_node* g_lid = nullptr;
+uacpi_status lid_notify(uacpi_handle, uacpi_namespace_node*, uacpi_u64) {
+    uacpi_u64 v = 1;
+    if (g_lid && uacpi_eval_simple_integer(g_lid, "_LID", &v) == UACPI_STATUS_OK && g_lid_fn) g_lid_fn(v != 0);
+    return UACPI_STATUS_OK;
+}
+void find_lid() {
+    uacpi_find_devices("PNP0C0D", [](void*, uacpi_namespace_node* n, uacpi_u32) {
+        if (!g_lid) g_lid = n;
+        return UACPI_ITERATION_DECISION_CONTINUE;
+    }, nullptr);
+    if (g_lid) uacpi_install_notify_handler(g_lid, lid_notify, nullptr);
+}
+
 void find_atk() {
     static const char* const ids[] = {"ATK0101", "ATK0100"};
     for (const char* id : ids) {
@@ -408,6 +423,7 @@ void acpi_thread(void*) {
     cpufreq::init();   // таблиця частот процесора (_PDC + _PSS)
     find_backlight();
     find_atk();
+    find_lid();
 
     g_status = "ready";
     g_ready = true;
@@ -489,6 +505,7 @@ bool reboot() {
 }
 
 void set_hotkey_handler(void (*fn)(uint32_t)) { g_hotkey_fn = fn; }
+void set_lid_handler(void (*fn)(bool)) { g_lid_fn = fn; }
 HotkeyInfo hotkey_info() { return HotkeyInfo{g_atk != nullptr, g_atk_hid, g_atk_init}; }
 
 } // namespace acpi

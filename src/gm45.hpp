@@ -27,6 +27,9 @@ unsigned backlight_percent();
 unsigned backlight_user_percent();
 void set_backlight_percent(unsigned percent, bool remember);
 void remember_backlight();
+// Сон: копія регістрів дисплея перед S3 і відновлення після (BIOS екран не вмикає).
+void save_display();
+bool restore_display();
 // Запасний шлях через байт LBPC (PCI 0xF4).
 uint8_t lbpc();
 void set_lbpc(uint8_t v);

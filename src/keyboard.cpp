@@ -1,5 +1,6 @@
 #include "keyboard.hpp"
 #include "io.hpp"
+#include "timer.hpp"
 #include "power.hpp"
 
 namespace keyboard {
@@ -55,6 +56,7 @@ volatile int g_buf[kBufSize];
 volatile unsigned g_head = 0, g_tail = 0;
 
 bool g_shift = false, g_caps = false, g_ctrl = false, g_alt = false, g_extended = false;
+uint64_t g_ignore_until = 0;
 bool g_combo_used = false;   // у цьому натисканні Alt+Shift уже перемкнули розкладку
 volatile bool g_interrupt = false;
 
@@ -74,8 +76,28 @@ void init() {
     for (int i = 0; i < 32 && (io::inb(STATUS) & 1); ++i) io::inb(DATA);
 }
 
+// Після сну контролер клавіатури (i8042) скинуто: знову ввімкнути переклад кодів (набір 2 -> 1),
+// переривання IRQ1 і такт клавіатури, а саму клавіатуру — розбудити.
+void reinit() {
+    auto wait_write = [] { for (int i = 0; i < 100000 && (io::inb(STATUS) & 2); ++i) {} };
+    auto wait_read = [] { for (int i = 0; i < 100000; ++i) if (io::inb(STATUS) & 1) return true; return false; };
+    for (int i = 0; i < 32 && (io::inb(STATUS) & 1); ++i) io::inb(DATA);
+    wait_write(); io::outb(STATUS, 0xAE);              // увімкнути порт клавіатури
+    wait_write(); io::outb(STATUS, 0x20);              // прочитати конфігурацію
+    uint8_t cfg = wait_read() ? io::inb(DATA) : 0x45;
+    cfg |= 0x01 | 0x40;                                // IRQ1 і переклад
+    cfg &= ~0x10;                                      // такт клавіатури
+    wait_write(); io::outb(STATUS, 0x60);
+    wait_write(); io::outb(DATA, cfg);
+    wait_write(); io::outb(DATA, 0xF4);                // клавіатурі: надсилати натискання
+    if (wait_read()) io::inb(DATA);                    // 0xFA
+    g_extended = false; g_shift = false; g_ctrl = false; g_alt = false;
+    g_ignore_until = timer::ticks() + timer::kHz / 3;  // залишки від пробудження — не літери
+}
+
 void on_irq() {
     const uint8_t sc = io::inb(DATA);
+    if (timer::ticks() < g_ignore_until) return;
     power::note_input();
 
     if (sc == 0xE0) { g_extended = true; return; } // префікс розширеної клавіші

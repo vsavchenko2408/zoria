@@ -5,18 +5,20 @@
 #   spawn        — запускати інші програми
 #   read:/тека   — читати файли в теці (і глибше)
 #   rw:/тека     — читати й змінювати файли в теці
-#   /usb*, /hd*  — "*" у кінці: усі теки, що так починаються (усі флешки, усі диски)
+#   /usb*, /sd*, /hd* — "*" у кінці: усі теки, що так починаються (флешки, SD-картки, диски)
+#   mic          — запис з мікрофона
 # Чого тут немає — програма попросить, і Zoria запитає вас у вікні.
 # Тека налаштувань /hdXpY/zoria (там і ключ Wi-Fi) недоступна жодній програмі.
 
 web       net  read:/initrd/etc  rw:/home/Downloads
 get       net  read:/initrd/etc
-files     spawn  rw:/home  rw:/usb*  rw:/hd*  read:/initrd
-notes     rw:/home  rw:/usb*
-paint     rw:/home
-sysinfo   read:/home  read:/initrd  read:/usb*
+files     spawn  rw:/home  rw:/usb*  rw:/sd*  rw:/hd*  read:/initrd
+notes     rw:/home  rw:/usb*  rw:/sd*
+paint     rw:/home  rw:/usb*  rw:/sd*
+sysinfo   read:/home  read:/initrd  read:/usb*  read:/sd*
 wifipass  wifi
 calc
-zcc       read:/initrd  rw:/home  rw:/usb*  rw:/hd*
-edit      spawn  rw:/home  rw:/usb*  rw:/hd*  read:/initrd
-play      read:/home  read:/usb*  read:/hd*  read:/initrd
+zcc       read:/initrd  rw:/home  rw:/usb*  rw:/sd*  rw:/hd*
+edit      spawn  rw:/home  rw:/usb*  rw:/sd*  rw:/hd*  read:/initrd
+play      read:/home  read:/usb*  read:/sd*  read:/hd*  read:/initrd
+rec       mic  rw:/home  rw:/usb*  rw:/hd*  rw:/sd*

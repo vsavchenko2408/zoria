@@ -23,8 +23,16 @@ uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
 } // namespace
 
+uint64_t g_low_page = 0;     // сторінка нижче 1 МБ (для трампліна пробудження після сну)
+
 void init(const limine_memmap_response* memmap, uint64_t hhdm_offset) {
     g_hhdm = hhdm_offset;
+    for (uint64_t i = 0; i < memmap->entry_count && !g_low_page; ++i) {
+        const auto* e = memmap->entries[i];
+        if (e->type != LIMINE_MEMMAP_USABLE || e->base >= 0x9F000) continue;
+        uint64_t p = align_up(e->base < 0x8000 ? 0x8000 : e->base, kPageSize);
+        if (p + kPageSize <= e->base + e->length && p + kPageSize <= 0x9F000) g_low_page = p;
+    }
 
     // 1. Знайти найвищу адресу звичайної RAM — під неї рахуємо розмір карти.
     uint64_t top = 0;
@@ -87,6 +95,8 @@ uint64_t alloc_page() {
     }
     return 0; // пам'ять скінчилась
 }
+
+uint64_t low_page() { return g_low_page; }
 
 uint64_t alloc_page_below(uint64_t limit) {
     IrqGuard guard;

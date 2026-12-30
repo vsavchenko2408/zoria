@@ -18,6 +18,16 @@
 #include "usbmsd.hpp"
 #include "wifi.hpp"
 #include "hda.hpp"
+#include "sdhci.hpp"
+#include "suspend.hpp"
+
+namespace apps {
+namespace {
+bool g_lid_sleep = false;            // засинати, коли закривають кришку (вмикається командою lid on)
+void request_sleep();
+bool save_autostart();
+}
+}
 
 namespace apps {
 
@@ -84,6 +94,15 @@ bool TerminalWindow::on_close() {
     closing = true;
     gui::desktop.defer(close_pending_terminals);
     return true;
+}
+
+void sleep_now() { request_sleep(); }
+bool lid_sleep() { return g_lid_sleep; }
+void set_lid_sleep(bool on) { g_lid_sleep = on; save_autostart(); }
+
+Console* first_terminal_console() {
+    for (int i = 0; i < kMaxTerminals; ++i) if (g_terminals[i]) return g_terminals[i]->con();
+    return nullptr;
 }
 
 void open_terminal() {
@@ -236,6 +255,8 @@ void load_autostart() {
         }
         if (j - i == 5 && buf[i] == 'd' && buf[i + 1] == 's' && buf[i + 2] == 't' && buf[i + 3] == '=')
             rtc::set_zone(rtc::zone_offset_min(), buf[i + 4] == '1');
+        if (j - i == 10 && buf[i] == 'l' && buf[i + 1] == 'i' && buf[i + 2] == 'd' && buf[i + 8] == '=')     // lidsleep=1
+            g_lid_sleep = buf[i + 9] == '1';
         if (j - i >= 5 && buf[i] == 'v' && buf[i + 1] == 'o' && buf[i + 2] == 'l' && buf[i + 3] == '=') {   // vol=NN
             int v = 0;
             for (int64_t k = i + 4; k < j && buf[k] >= '0' && buf[k] <= '9'; ++k) v = v * 10 + (buf[k] - '0');
@@ -269,7 +290,7 @@ bool save_autostart() {
         Text t;
         const int off = rtc::zone_offset_min();
         t << "tz=" << (off < 0 ? "-" : "+") << uint64_t(off < 0 ? -off : off) << "\ndst=" << (rtc::zone_dst() ? "1" : "0") << "\n"
-          << "vol=" << uint64_t(hda::volume()) << "\n";
+          << "vol=" << uint64_t(hda::volume()) << "\n" << "lidsleep=" << (g_lid_sleep ? "1" : "0") << "\n";
         for (const char* k = t.c_str(); *k; ++k) text[n++] = *k;
     }
     vfs::Entry e;
@@ -493,6 +514,23 @@ void menu_calc()     { shell::launch("calc"); }
 void menu_files()    { shell::launch("files"); }
 void menu_web()      { shell::launch("web"); }
 void menu_code()     { shell::launch("edit"); }
+
+// ---- Сон ----
+volatile bool g_sleeping = false;
+void sleep_thread(void*) {
+    if (!suspend::enter()) {
+        const char* why = suspend::problem();
+        gui::desktop.notify("Sleep failed", why ? why : "unknown reason");
+    }
+    g_sleeping = false;
+}
+void request_sleep() {
+    if (g_sleeping) return;
+    g_sleeping = true;
+    sched::spawn("suspend", sleep_thread, nullptr, false);
+}
+void menu_sleep() { request_sleep(); }
+void lid_changed(bool open) { if (!open && g_lid_sleep) request_sleep(); }
 void menu_sysmon()   { gui::desktop.show(g_sysmon); }
 void menu_settings() { g_settings->refresh(); gui::desktop.show(g_settings); }
 void menu_reboot()   { shell::reboot(); }
@@ -656,6 +694,29 @@ void stick_event(int slot, bool added, const char* mount, const char* detail) {
     else put(detail);
     text[n] = 0;
     gui::desktop.notify("Flash drive connected", text, mount[0] ? open_stick : nullptr, slot);
+}
+
+char g_sd_mount[8];
+void open_sd(int) {
+    if (!g_sd_mount[0]) return;
+    char args[32] = "files /";
+    int n = 7;
+    for (int i = 0; g_sd_mount[i] && i < 7; ++i) args[n++] = g_sd_mount[i];
+    args[n] = 0;
+    shell::spawn_detached("/initrd/bin/files", args, "/home");
+}
+void sd_event(bool added, const char* mount, const char* detail) {
+    if (!added) { g_sd_mount[0] = 0; gui::desktop.notify("SD card removed", "You can insert another one."); return; }
+    int i = 0;
+    for (; mount[i] && i < 7; ++i) g_sd_mount[i] = mount[i];
+    g_sd_mount[i] = 0;
+    char text[64];
+    int n = 0;
+    auto put = [&](const char* s) { for (; *s && n < 63; ++s) text[n++] = *s; };
+    if (mount[0]) { put("/"); put(mount); put(", "); put(detail); put(" - click to open"); }
+    else put(detail);
+    text[n] = 0;
+    gui::desktop.notify("SD card inserted", text, mount[0] ? open_sd : nullptr, 0);
 }
 
 int network_state() {
@@ -906,17 +967,20 @@ void start_desktop(Framebuffer* screen) {
     gui::desktop.add_menu_item("Web", menu_web);
     gui::desktop.add_menu_item("Code editor", menu_code);
     acpi::set_hotkey_handler(volume_key);
+    acpi::set_lid_handler(lid_changed);
     gui::desktop.add_menu_item("Paint", menu_paint);
     gui::desktop.add_menu_item("Calculator", menu_calc);
     gui::desktop.add_menu_item(nullptr, nullptr);
     gui::desktop.add_menu_item("System monitor", menu_sysmon);
     gui::desktop.add_menu_item("Settings", menu_settings);
     gui::desktop.add_menu_item(nullptr, nullptr);
+    gui::desktop.add_menu_item("Sleep", menu_sleep);
     gui::desktop.add_menu_item("Restart", menu_reboot);
     gui::desktop.add_menu_item("Power off", menu_poweroff);
     gui::desktop.set_network_popup(network_popup);
     gui::desktop.set_network_state(network_state);
     usbmsd::set_event_handler(stick_event);
+    sdhci::set_event_handler(sd_event);
     wifi::set_event_handler(wifi_event);
     gui::Desktop::TrayPanel bat;
     bat.w = 312; bat.h = 190; bat.draw = draw_battery_panel;

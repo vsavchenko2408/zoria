@@ -49,6 +49,15 @@ int g_corb_n = 256, g_rirb_n = 256;
 uint16_t g_rirb_rp;
 
 uint32_t g_sd;                         // зсув дескриптора вихідного потоку
+uint32_t g_isd;                        // вхідного (мікрофон)
+int g_adc = -1;                        // перетворювач для запису
+char g_in_desc[48];
+uint8_t* g_in_page[kPages];
+uint32_t g_rpos;                       // що з вхідного кільця вже забрали
+bool g_rec;                            // запис іде
+uint32_t g_rec_owner; uint64_t g_rec_seen;
+constexpr uint32_t kRecQueue = 128 * 1024;
+uint8_t* g_rq; uint32_t g_rq_head, g_rq_len;
 uint8_t* g_ring_page[kPages];
 uint32_t g_wpos;                       // куди писати в кільце
 
@@ -203,6 +212,77 @@ void setup_output_pin(int pin, const char* name) {
     put('>'); put('0'); put('x'); put(hexd[(dac >> 4) & 15]); put(hexd[dac & 15]); put(')');
 }
 
+// Шлях від ADC до піна-входу: через селектори й мікшери.
+int find_in_path(int nid, int pin, int* path, int depth, int* via) {
+    Widget* w = widget(nid);
+    if (!w || depth > 5) return 0;
+    path[depth] = nid;
+    if (nid == pin) return depth + 1;
+    if (depth > 0 && w->type != 2 && w->type != 3) return 0;
+    for (int i = 0; i < w->nconn; ++i) {
+        via[depth] = i;
+        const int n = find_in_path(w->conn[i], pin, path, depth + 1, via);
+        if (n) return n;
+    }
+    return 0;
+}
+
+void set_in_amp(int nid, int index, int db) {        // вхідний підсилювач: db над 0 дБ (для мікрофона — підсилення)
+    Widget* w = widget(nid);
+    if (!w || !(w->caps & (1u << 1))) return;
+    uint32_t ac = (w->caps & (1u << 3)) && w->in_amp ? w->in_amp : g_afg_in_amp;
+    const uint32_t offset = ac & 0x7F, steps = (ac >> 8) & 0x7F, step_q = ((ac >> 16) & 0x7F) + 1;   // крок: step_q * 0,25 дБ
+    uint32_t gain = offset + uint32_t(db * 4) / step_q;
+    if (gain > steps) gain = steps;
+    verb4(nid, V_SET_AMP, uint16_t(0x4000 | 0x3000 | (uint32_t(index & 0xF) << 8) | gain));
+}
+
+// Мікрофон: спершу вбудований (фіксоване з'єднання), потім гніздо мікрофона, потім лінійний вхід.
+void setup_input() {
+    int best_pin = -1, best_score = 0;
+    for (int nid = g_first; nid < g_first + g_count; ++nid) {
+        Widget& w = g_w[nid];
+        if (w.type != 4 || !(w.pincaps & (1u << 5))) continue;    // пін, що вміє приймати
+        const uint32_t conn = w.config >> 30, dev = (w.config >> 20) & 0xF;
+        if (conn == 1) continue;
+        int score = 0;
+        if (dev == 0xA) score = conn == 2 ? 30 : 20;               // мікрофон: вбудований / гніздо
+        else if (dev == 0x8) score = 10;                            // лінійний вхід
+        if (!w.config) score = 5;                                   // без конфігурації (QEMU)
+        if (score > best_score) { best_score = score; best_pin = nid; }
+    }
+    if (best_pin < 0) return;
+    int path[8], via[8], n = 0;
+    for (int nid = g_first; nid < g_first + g_count && !n; ++nid)
+        if (g_w[nid].type == 1) n = find_in_path(nid, best_pin, path, 0, via);
+    if (!n) return;
+    g_adc = path[0];
+    for (int k = 0; k < n; ++k) {
+        const int nid = path[k];
+        Widget* w = widget(nid);
+        verb12(nid, V_SET_POWER, 0);
+        if (k + 1 < n) {
+            if (w->nconn > 1 && (w->type == 1 || w->type == 3)) verb12(nid, V_SET_SEL, uint8_t(via[k]));
+            if (w->type == 1 || w->type == 2 || w->type == 3) set_in_amp(nid, via[k], 0);
+        }
+        if (k > 0) unmute(nid, true, 0);
+    }
+    Widget* p = widget(best_pin);
+    uint8_t ctl = 0x20;                                // вхід увімкнено
+    const uint32_t vref = (p->pincaps >> 8) & 0xFF;
+    if (vref & (1u << 4)) ctl |= 0x04;                 // живлення мікрофона 80%
+    else if (vref & (1u << 1)) ctl |= 0x01;            // 50%
+    verb12(best_pin, V_SET_PIN_CTL, ctl);
+    set_in_amp(best_pin, 0, 20);                       // підсилення мікрофона +20 дБ
+    verb4(g_adc, V_SET_FMT, kFormat);
+    verb12(g_adc, V_SET_STREAM, 0x20);                 // потік 2
+    const uint32_t dev = (p->config >> 20) & 0xF, conn = p->config >> 30;
+    const char* name = dev == 0xA ? (conn == 2 ? "built-in mic" : "mic jack") : dev == 0x8 ? "line-in" : "input";
+    int len = 0;
+    for (const char* s = name; *s && len < 40; ++s) g_in_desc[len++] = *s;
+    g_in_desc[len] = 0;
+}
+
 bool setup_codec() {
     // Корінь кодеку (вузол 0): серед підвузлів шукаємо аудіо-функцію (тип 1).
     g_codec_id = param(0, 0x00);
@@ -247,6 +327,7 @@ bool setup_codec() {
             if (g_w[nid].type == 0 && g_ndacs < 8) { g_dacs[g_ndacs++] = nid; unmute(nid, true, 0); ++g_outputs; }
     }
     if (!g_ndacs) { g_problem = "no output found in the codec"; return false; }
+    setup_input();
     for (int i = 0; i < g_ndacs; ++i) {
         verb4(g_dacs[i], V_SET_FMT, kFormat);
         verb12(g_dacs[i], V_SET_STREAM, 0x10);         // потік 1, канал 0
@@ -255,7 +336,9 @@ bool setup_codec() {
 }
 
 // ---------------- контролер ----------------
+uint8_t g_bus, g_dev, g_fn;
 bool setup_controller(uint8_t bus, uint8_t dev, uint8_t fn) {
+    g_bus = bus; g_dev = dev; g_fn = fn;
     const uint32_t bar_lo = pci::read32(bus, dev, fn, 0x10);
     uint64_t bar = bar_lo & ~0xFull;
     if ((bar_lo & 0x6) == 0x4) bar |= uint64_t(pci::read32(bus, dev, fn, 0x14)) << 32;
@@ -283,7 +366,9 @@ bool setup_controller(uint8_t bus, uint8_t dev, uint8_t fn) {
     wr32(INTCTL, 0);                                   // без переривань
 
     // CORB і RIRB — по сторінці.
-    const uint64_t corb = pmm::alloc_page_below(0x100000000ull), rirb = pmm::alloc_page_below(0x100000000ull);
+    static uint64_t corb = 0, rirb = 0;              // після сну — ті самі сторінки
+    if (!corb) corb = pmm::alloc_page_below(0x100000000ull);
+    if (!rirb) rirb = pmm::alloc_page_below(0x100000000ull);
     if (!corb || !rirb) { g_problem = "out of memory"; return false; }
     g_corb = pmm::phys_to_virt<uint32_t>(corb); g_rirb = pmm::phys_to_virt<uint64_t>(rirb);
     for (int i = 0; i < 1024; ++i) g_corb[i] = 0;
@@ -314,6 +399,7 @@ bool setup_controller(uint8_t bus, uint8_t dev, uint8_t fn) {
     const int iss = (gcap >> 8) & 0xF, oss = (gcap >> 12) & 0xF;
     if (!oss) { g_problem = "controller has no output streams"; return false; }
     g_sd = 0x80 + uint32_t(iss) * 0x20;
+    g_isd = iss ? 0x80u : 0u;                          // перший вхідний потік (0 — немає)
     return true;
 }
 
@@ -326,11 +412,13 @@ bool setup_stream() {
     wr8(g_sd + SD_CTL, 0);
     wait_for([] { return (rd8(g_sd + SD_CTL) & 1) == 0; }, 10);
 
-    const uint64_t bdl = pmm::alloc_page_below(0x100000000ull);
+    static uint64_t bdl = 0;
+    const bool fresh = !bdl;
+    if (!bdl) bdl = pmm::alloc_page_below(0x100000000ull);
     if (!bdl) { g_problem = "out of memory"; return false; }
     auto* e = pmm::phys_to_virt<uint32_t>(bdl);
     for (int i = 0; i < kPages; ++i) {
-        const uint64_t pg = pmm::alloc_page_below(0x100000000ull);
+        const uint64_t pg = fresh ? pmm::alloc_page_below(0x100000000ull) : (uint64_t(e[i * 4 + 1]) << 32 | e[i * 4]);
         if (!pg) { g_problem = "out of memory"; return false; }
         g_ring_page[i] = pmm::phys_to_virt<uint8_t>(pg);
         for (int k = 0; k < 4096; ++k) g_ring_page[i][k] = 0;
@@ -346,6 +434,66 @@ bool setup_stream() {
     g_wpos = kAhead;                                   // спершу — тиша наперед
     wr8(g_sd + SD_CTL, 0x02);                          // RUN
     return true;
+}
+
+// Вхідний потік: таке саме кільце, але карта пише, а ми читаємо. Запускається, лише коли хтось записує.
+bool setup_in_stream() {
+    if (!g_isd || g_adc < 0) return false;
+    wr8(g_isd + SD_CTL, 1);
+    wait_for([] { return (rd8(g_isd + SD_CTL) & 1) != 0; }, 10);
+    wr8(g_isd + SD_CTL, 0);
+    wait_for([] { return (rd8(g_isd + SD_CTL) & 1) == 0; }, 10);
+    static uint64_t bdl = 0;
+    const bool fresh = !bdl;
+    if (!bdl) bdl = pmm::alloc_page_below(0x100000000ull);
+    if (!bdl) return false;
+    auto* e = pmm::phys_to_virt<uint32_t>(bdl);
+    for (int i = 0; i < kPages; ++i) {
+        const uint64_t pg = fresh ? pmm::alloc_page_below(0x100000000ull) : (uint64_t(e[i * 4 + 1]) << 32 | e[i * 4]);
+        if (!pg) return false;
+        g_in_page[i] = pmm::phys_to_virt<uint8_t>(pg);
+        e[i * 4 + 0] = uint32_t(pg); e[i * 4 + 1] = uint32_t(pg >> 32);
+        e[i * 4 + 2] = 4096; e[i * 4 + 3] = 0;
+    }
+    wr32(g_isd + SD_BDPL, uint32_t(bdl)); wr32(g_isd + SD_BDPU, 0);
+    wr32(g_isd + SD_CBL, kRing);
+    wr16(g_isd + SD_LVI, kPages - 1);
+    wr16(g_isd + SD_FMT, kFormat);
+    wr8(g_isd + SD_STS, 0x1C);
+    wr8(g_isd + SD_CTL + 2, 0x20);                     // номер потоку 2
+    if (!g_rq) g_rq = new uint8_t[kRecQueue];
+    return true;
+}
+bool g_in_ready;
+
+void rec_start() {
+    g_rq_head = g_rq_len = 0;
+    g_rpos = rd32(g_isd + SD_LPIB) % kRing;
+    wr8(g_isd + SD_CTL, 0x02);                         // RUN (кільце продовжує з того місця, де стало)
+    g_rec = true;
+}
+void rec_stop() {
+    wr8(g_isd + SD_CTL, 0);
+    g_rec = false;
+}
+
+// Забрати записане з кільця в чергу (старе витісняється, якщо програма не встигає).
+void rec_pull() {
+    const uint32_t lpib = rd32(g_isd + SD_LPIB) % kRing;
+    uint32_t avail = (lpib + kRing - g_rpos) % kRing;
+    avail &= ~3u;
+    while (avail) {
+        const uint32_t pg = (g_rpos / 4096) % kPages, off = g_rpos % 4096;
+        uint32_t k = 4096 - off; if (k > avail) k = avail;
+        IrqGuard guard;
+        for (uint32_t i = 0; i < k; ++i) {
+            if (g_rq_len == kRecQueue) { g_rq_head = (g_rq_head + 1) % kRecQueue; --g_rq_len; }
+            g_rq[(g_rq_head + g_rq_len) % kRecQueue] = g_in_page[pg][off + i];
+            ++g_rq_len;
+        }
+        g_rpos = (g_rpos + k) % kRing;
+        avail -= k;
+    }
 }
 
 // ---------------- потік, що доливає звук ----------------
@@ -393,6 +541,10 @@ void sound_thread(void*) {
                 ahead += k;
             }
         }
+        if (g_rec) {
+            rec_pull();
+            if (timer::ticks() - g_rec_seen > uint64_t(timer::kHz) * 2) rec_stop();   // ніхто не читає — вимкнути мікрофон
+        }
         sched::sleep_ms(10);
     }
 }
@@ -411,6 +563,7 @@ void init_thread(void*) {
                 if (!setup_codec()) break;
                 g_queue = new uint8_t[kQueue];
                 if (!setup_stream()) break;
+                g_in_ready = setup_in_stream();
                 g_problem = nullptr;
                 g_ready = true;
                 break;
@@ -434,6 +587,14 @@ int16_t sine64(int i) {                                // синус, 64 кро�
 } // namespace
 
 void start() { sched::spawn("sound", init_thread, nullptr, false); }
+
+void resume() {
+    if (!g_ready) return;
+    g_rec = false;
+    g_outputs = 0; g_ndacs = 0; g_out_desc[0] = 0; g_in_desc[0] = 0; g_adc = -1;
+    if (!setup_controller(g_bus, g_dev, g_fn) || !setup_codec() || !setup_stream()) { g_ready = false; return; }
+    g_in_ready = setup_in_stream();
+}
 bool ready() { return g_ready; }
 int volume() { return g_volume; }
 void set_volume(int v) { g_volume = v < 0 ? 0 : v > 100 ? 100 : v; g_muted = false; }
@@ -470,6 +631,39 @@ int64_t write(const void* data, uint64_t len, uint32_t owner) {
     return int64_t(done);
 }
 
+int64_t read(void* data, uint64_t len, uint32_t owner) {
+    if (!g_ready || !g_in_ready) return -1;
+    {
+        IrqGuard guard;
+        if (g_rec && g_rec_owner != owner && timer::ticks() - g_rec_seen < uint64_t(timer::kHz)) return -7;
+        g_rec_owner = owner;
+        g_rec_seen = timer::ticks();
+    }
+    if (!g_rec) rec_start();
+    len &= ~3ull;
+    if (len > kRecQueue / 2) len = kRecQueue / 2;
+    for (int wait = 0; wait < 100; ++wait) {          // до секунди чекати, поки щось запишеться
+        {
+            IrqGuard guard;
+            if (g_rq_len >= len || (g_rq_len && wait > 5)) {
+                uint32_t k = g_rq_len < len ? g_rq_len : uint32_t(len);
+                k &= ~3u;
+                auto* d = static_cast<uint8_t*>(data);
+                for (uint32_t i = 0; i < k; ++i) d[i] = g_rq[(g_rq_head + i) % kRecQueue];
+                g_rq_head = (g_rq_head + k) % kRecQueue;
+                g_rq_len -= k;
+                g_rec_seen = timer::ticks();
+                return k;
+            }
+        }
+        sched::sleep_ms(10);
+    }
+    return 0;
+}
+
+void stop_recording(uint32_t owner) { if (g_rec && g_rec_owner == owner) rec_stop(); }
+bool can_record() { return g_ready && g_in_ready; }
+
 void beep(int hz, int ms) {
     if (!g_ready || hz <= 0 || ms <= 0) return;
     // фаза в 1/65536 кроку таблиці
@@ -500,6 +694,8 @@ Info info() {
     i.codec_id = g_codec_id;
     i.outputs = g_outputs;
     for (int k = 0; k < 95 && g_out_desc[k]; ++k) i.out_desc[k] = g_out_desc[k];
+    for (int k = 0; k < 47 && g_in_desc[k]; ++k) i.in_desc[k] = g_in_desc[k];
+    i.can_record = g_in_ready;
     i.problem = g_problem;
     return i;
 }

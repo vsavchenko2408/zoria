@@ -297,4 +297,101 @@ unsigned backlight_user_percent() {
     return unsigned(g_bl_user * 100ull / g_bl_max);
 }
 
+// ---- Сон: зберегти й відновити дисплей ------------------------------------------------
+// Після S3 BIOS екран не вмикає (відеоадаптер знеструмлено). Тож перед сном знімаємо копію
+// регістрів дисплея, а після — записуємо назад у тому порядку, що й драйвер i915 у Linux
+// (i915_restore_display): GTT, генератор такту, таймінги, конвеєр, площина, порт LVDS, живлення панелі.
+namespace {
+struct Saved {
+    bool valid = false;
+    uint32_t pgetbl, vgacntrl, dpll[2], dpll_md[2], fp0[2], fp1[2];
+    uint32_t timing[2][7], pipeconf[2];
+    uint32_t dspcntr[2], dsplinoff[2], dspstride[2], dspsurf[2], dsptileoff[2];
+    uint32_t pfit, pfit_ratios, lvds, pp_on, pp_off, pp_div, pp_ctl, blc, blc2;
+    uint32_t dsparb, fw_blc, fw_blc2, fw_self;
+    uint8_t lbpc;
+    uint32_t* gtt = nullptr;      // записи GTT для кадру
+    uint32_t gtt_first = 0, gtt_count = 0;
+} g_saved;
+constexpr uint32_t PGETBL_CTL = 0x2020, VGACNTRL = 0x71400, PP_STATUS = 0x61200, PP_CONTROL = 0x61204;
+constexpr uint32_t DPLL(int p) { return 0x6014 + p * 4; }
+constexpr uint32_t DPLL_MD(int p) { return 0x601C + p * 4; }
+constexpr uint32_t FP0(int p) { return 0x6040 + p * 8; }
+constexpr uint32_t FP1(int p) { return 0x6044 + p * 8; }
+constexpr uint32_t kTimingOff[7] = {0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x1C};   // HTOTAL..VSYNC, PIPESRC
+void tiny_delay_us(int us) { for (int i = 0; i < us * 4; ++i) asm volatile("outb %%al, $0x80" : : "a"(0)); }
+}
+
+void save_display() {
+    if (!init_device()) return;
+    Saved& v = g_saved;
+    v.pgetbl = rd(PGETBL_CTL);
+    v.vgacntrl = rd(VGACNTRL);
+    for (int p = 0; p < 2; ++p) {
+        v.dpll[p] = rd(DPLL(p)); v.dpll_md[p] = rd(DPLL_MD(p)); v.fp0[p] = rd(FP0(p)); v.fp1[p] = rd(FP1(p));
+        for (int k = 0; k < 7; ++k) v.timing[p][k] = rd(HTOTAL(p) + kTimingOff[k]);
+        v.pipeconf[p] = rd(PIPECONF(p));
+        v.dspcntr[p] = rd(DSPCNTR(p)); v.dsplinoff[p] = rd(DSPLINOFF(p)); v.dspstride[p] = rd(DSPSTRIDE(p));
+        v.dspsurf[p] = rd(DSPSURF(p)); v.dsptileoff[p] = rd(DSPTILEOFF(p));
+    }
+    v.pfit = rd(PFIT_CONTROL); v.pfit_ratios = rd(PFIT_PGM_RATIOS); v.lvds = rd(LVDS);
+    v.pp_on = rd(0x61208); v.pp_off = rd(0x6120C); v.pp_div = rd(0x61210); v.pp_ctl = rd(PP_CONTROL);
+    v.blc = rd(BLC_PWM_CTL); v.blc2 = rd(0x61250);
+    v.dsparb = rd(0x70030); v.fw_blc = rd(0x20D8); v.fw_blc2 = rd(0x20DC); v.fw_self = rd(0x20E0);
+    v.lbpc = lbpc();
+    // Записи GTT для кадру (на випадок, якщо пам'ять GTT після сну не збереглась).
+    const State s = read_state();
+    if (s.plane >= 0) {
+        const uint64_t bytes = uint64_t(s.stride) * s.src_h;
+        v.gtt_first = s.surf / 4096;
+        v.gtt_count = uint32_t((bytes + 4095) / 4096);
+        delete[] v.gtt;
+        v.gtt = new uint32_t[v.gtt_count];
+        for (uint32_t i = 0; i < v.gtt_count; ++i) v.gtt[i] = gtt_entry(v.gtt_first + i);
+    }
+    v.valid = true;
+}
+
+bool restore_display() {
+    if (!g_saved.valid || !init_device()) return false;
+    const Saved& v = g_saved;
+    pci::write32(g.bus, g.dev, g.fn, 0x04, pci::read32(g.bus, g.dev, g.fn, 0x04) | 0x07);   // пам'ять, I/O, DMA
+    wr(PGETBL_CTL, v.pgetbl);
+    for (uint32_t i = 0; i < v.gtt_count; ++i) g.mmio[(kGttOffset / 4) + v.gtt_first + i] = v.gtt[i];
+    (void)rd(PGETBL_CTL);
+    wr(VGACNTRL, v.vgacntrl);
+    wr(0x61208, v.pp_on); wr(0x6120C, v.pp_off); wr(0x61210, v.pp_div);
+    wr(0x61250, v.blc2); wr(BLC_PWM_CTL, v.blc);
+    for (int p = 0; p < 2; ++p) {                  // генератори такту: спершу дільники, потім PLL
+        if (!(v.dpll[p] & (1u << 31))) continue;
+        wr(FP0(p), v.fp0[p]); wr(FP1(p), v.fp1[p]);
+        wr(DPLL(p), v.dpll[p] & ~(1u << 31));      // спершу вимкнений, з налаштуваннями
+        (void)rd(DPLL(p)); tiny_delay_us(150);
+        wr(DPLL(p), v.dpll[p]);
+        (void)rd(DPLL(p)); tiny_delay_us(150);
+        wr(DPLL_MD(p), v.dpll_md[p]);
+        wr(DPLL(p), v.dpll[p]);
+        (void)rd(DPLL(p)); tiny_delay_us(150);
+    }
+    for (int p = 0; p < 2; ++p)
+        for (int k = 0; k < 7; ++k) wr(HTOTAL(p) + kTimingOff[k], v.timing[p][k]);
+    wr(PFIT_PGM_RATIOS, v.pfit_ratios); wr(PFIT_CONTROL, v.pfit);
+    wr(0x70030, v.dsparb); wr(0x20D8, v.fw_blc); wr(0x20DC, v.fw_blc2); wr(0x20E0, v.fw_self);
+    wr(LVDS, v.lvds);                              // порт до панелі (з вибором конвеєра)
+    for (int p = 0; p < 2; ++p) {
+        wr(PIPECONF(p), v.pipeconf[p]);
+        if (v.pipeconf[p] & PIPE_ENABLE) wait_bits(PIPECONF(p), PIPE_STATE_ON, true, 100);
+    }
+    for (int pl = 0; pl < 2; ++pl) {
+        wr(DSPSTRIDE(pl), v.dspstride[pl]); wr(DSPLINOFF(pl), v.dsplinoff[pl]); wr(DSPTILEOFF(pl), v.dsptileoff[pl]);
+        wr(DSPCNTR(pl), v.dspcntr[pl]);
+        wr(DSPSURF(pl), v.dspsurf[pl]);            // запис адреси "фіксує" площину
+    }
+    wr(PP_CONTROL, v.pp_ctl);                      // живлення панелі
+    if (v.pp_ctl & 1) wait_bits(PP_STATUS, 1u << 31, true, 1000);
+    set_lbpc(v.lbpc);
+    wr(BLC_PWM_CTL, v.blc);
+    return true;
+}
+
 } // namespace gm45

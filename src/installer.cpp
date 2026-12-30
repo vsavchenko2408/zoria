@@ -367,6 +367,18 @@ bool install(int index, void (*log)(const char*)) {
     if (ok) { log("Writing Limine boot code (MBR + stage 2)...\n"); ok = write_bootloader(d); }
     ok = ok && d->flush();
     storage::rescan();
+    if (ok) {                                         // перечитати з диска й звірити з тим, що мали записати
+        log("Checking what was written...\n");
+        uint64_t ks = 0, is = 0;
+        uint8_t* k = read_whole(kpath, ks);
+        uint8_t* i = k ? read_whole(ipath, is) : nullptr;
+        bool same = k && i && ks == g_kernel_size && is == g_initrd_size;
+        for (uint64_t n = 0; same && n < ks; ++n) if (k[n] != g_kernel[n]) same = false;
+        for (uint64_t n = 0; same && n < is; ++n) if (i[n] != g_initrd[n]) same = false;
+        delete[] k; delete[] i;
+        if (!same) log("The files on the disk do not match the update!\n");
+        ok = same;
+    }
     log(ok ? "Install complete.\n" : "Install FAILED.\n");
     return ok;
 }

@@ -24,6 +24,7 @@
 #include "installer.hpp"
 #include "net.hpp"
 #include "hda.hpp"
+#include "sdhci.hpp"
 #include "usb.hpp"
 #include "cpufreq.hpp"
 #include "power.hpp"
@@ -123,7 +124,8 @@ void cmd_help() {   // терміналу 57 колонок — кожен ря�
            .print("  system  info fetch mem ps perms kill pci disks usb uptime\n")
            .print("  power   battery  cpu [auto|fast|slow]  brightness N\n")
            .print("  screen  clear  sysmon\n")
-           .print("  sound   sound  volume N  beep [HZ [MS]]  play FILE.wav\n")
+           .print("  sound   sound  volume N  beep [HZ [MS]]  play FILE.wav  rec FILE.wav\n")
+           .print("  power   suspend (sleep)  lid on|off  battery  reboot  poweroff\n")
            .print("  network net  wifi [scan]  ping HOST  dns NAME\n")
            .print("          http HOST [PATH]\n")
            .print("  disk    format hd0 (ERASES it)  install hd0\n")
@@ -750,6 +752,29 @@ void run_install(int index, const char* version) {
     if (!vfs::stat(g_cwd, e)) { const char* home = "/initrd"; for (int i = 0; i < 8; ++i) g_cwd[i] = home[i]; }
 }
 
+// Пункт меню "update from USB stick": окремий потік, не залежить від того, чи відкрито термінал.
+void boot_update_impl() {
+    for (int i = 0; i < 100 && storage::disk_count() == 0; ++i) sched::sleep_ms(100);   // диск міг ще не знайтись
+    sched::sleep_ms(1500);                                 // хай робочий стіл з'явиться — буде видно сповіщення
+    if (Console* c = apps::first_terminal_console()) sched::current()->con = c;   // хід роботи — у термінал
+    console.set_color(kAccent);
+    console.print("\nUpdate mode: installing Zoria v" ZORIA_VERSION " from the USB stick to hd0...\n");
+    console.set_color(kText);
+    if (storage::disk_count() == 0) {
+        console.print("No SATA disk found.\n");
+        gui::desktop.notify("Update FAILED", "No disk found. The old version is unchanged.");
+        return;
+    }
+    const bool ok = installer::install(0, install_log);
+    console.set_color(ok ? Color{90, 220, 120} : Color{255, 110, 100});
+    console.print(ok ? "Zoria v" ZORIA_VERSION " is installed. Remove the USB stick and restart.\n"
+                     : "Update FAILED - the old version is still installed. Try the 'update' command.\n");
+    console.set_color(kText);
+    gui::desktop.notify(ok ? "Update installed" : "Update FAILED",
+                 ok ? "Zoria v" ZORIA_VERSION " is on the disk. Remove the stick, restart."
+                    : "Old version unchanged. Try 'update' in Terminal.");
+}
+
 void finish_install(const char* answer) {
     const int index = g_confirm_disk;
     g_confirm_disk = -1;
@@ -914,6 +939,16 @@ void cmd_net() {
     console.print('\n');
 }
 
+void cmd_sdcard() {
+    const sdhci::Info s = sdhci::info();
+    if (!s.controller) return;
+    console.print("SD card reader ").hex(s.pci_id & 0xFFFF, 4).print(':').hex(s.pci_id >> 16, 4).print(": ");
+    if (!s.card) { console.print(s.problem ? s.problem : "no card").print('\n'); return; }
+    console.print(s.high_capacity ? "SDHC card, " : "SD card, ").dec(s.sectors / 2048).print(" MB");
+    if (s.mount[0]) console.print(", /").print(s.mount);
+    console.print('\n');
+}
+
 void cmd_sound() {
     const hda::Info i = hda::info();
     if (!i.controller) { console.print("Sound: no HD Audio controller found.\n"); return; }
@@ -926,7 +961,8 @@ void cmd_sound() {
     }
     console.print('\n');
     if (!i.ready) { console.print("  not working: ").print(i.problem ? i.problem : "?").print('\n'); return; }
-    console.print("  outputs: ").print(i.out_desc).print("\n  volume ").dec(uint64_t(hda::volume())).print('%');
+    console.print("  outputs: ").print(i.out_desc).print("\n  microphone: ").print(i.can_record ? (i.in_desc[0] ? i.in_desc : "yes") : "not found")
+           .print(i.can_record ? "  (rec FILE.wav to record)" : "").print("\n  volume ").dec(uint64_t(hda::volume())).print('%');
     if (hda::muted()) console.print(" (muted)");
     console.print("  (volume N to change, beep to test)\n");
     const acpi::HotkeyInfo hk = acpi::hotkey_info();
@@ -1094,7 +1130,7 @@ void execute(const char* line) {
     else if ((args = match(line, "format"))) cmd_format(args);
     else if ((args = match(line, "install"))) cmd_install(args);
     else if (equals(line, "pwd"))     console.print(g_cwd).print('\n');
-    else if (equals(line, "disks"))   storage::print_disks();
+    else if (equals(line, "disks"))   { storage::print_disks(); cmd_sdcard(); }
     else if (equals(line, "ps"))      cmd_ps();
     else if ((args = match(line, "perms"))) cmd_perms(args);
     else if ((args = match(line, "update"))) cmd_update(args);
@@ -1110,6 +1146,10 @@ void execute(const char* line) {
     else if (equals(line, "wifi scan")) { wifi::request_scan(); console.print("Scanning... run 'wifi' in a few seconds.\n"); }
     else if (equals(line, "net"))     cmd_net();
     else if (equals(line, "sound"))   cmd_sound();
+    else if (equals(line, "suspend")) { console.print("Going to sleep. Press the power button to wake up.\n"); console.flush(); apps::sleep_now(); }
+    else if (equals(line, "lid"))     console.print("Sleep when the lid closes: ").print(apps::lid_sleep() ? "on" : "off").print("  (lid on / lid off)\n");
+    else if (equals(line, "lid on"))  { apps::set_lid_sleep(true); console.print("Closing the lid will put Zoria to sleep.\n"); }
+    else if (equals(line, "lid off")) { apps::set_lid_sleep(false); console.print("Closing the lid does nothing.\n"); }
     else if (equals(line, "volume"))  cmd_volume("");
     else if ((args = match(line, "volume"))) cmd_volume(args);
     else if (equals(line, "beep"))    cmd_beep("");
@@ -1154,7 +1194,7 @@ void history_step(bool older) {
 // ---- Автодоповнення (Tab) -------------------------------------------------------
 constexpr const char* kCommands[] = {
     "help", "clear", "info", "sysmon", "mem", "ls", "cd", "cat", "pwd", "disks", "ps", "kill",
-    "time", "uptime", "fetch", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "wifi", "net", "ping", "dns", "http", "sound", "volume", "beep",
+    "time", "uptime", "fetch", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "wifi", "net", "ping", "dns", "http", "sound", "volume", "beep", "suspend", "lid",
     "mkdir", "touch", "rm", "cp", "df", "format", "install",
 };
 
@@ -1339,18 +1379,6 @@ void shell_thread(void* arg) {
     State* st = static_cast<State*>(arg);
     sched::current()->shell = st;
     if (!st->greeted) { st->greeted = true; welcome(); }
-    // Пункт меню "update from USB stick": ставимо цю версію на SSD без питань.
-    static bool update_done = false;
-    if (!update_done && installer::update_requested()) {
-        update_done = true;
-        console.show_cursor(false);
-        console.set_color(kAccent);
-        console.print("\nUpdate mode: installing Zoria v" ZORIA_VERSION " from the USB stick to hd0...\n");
-        console.set_color(kText);
-        if (storage::disk_count() > 0) run_install(0);
-        else console.print("No SATA disk found.\n");
-        prompt();
-    }
     for (;;) {
         int key;
         // Клавіші — цій оболонці, лише коли у фокусі її вікно.
@@ -1436,6 +1464,8 @@ bool spawn_detached(const char* path, const char* args, const char* cwd) {
     adopt_orphan(p);
     return true;
 }
+
+void boot_update_thread(void*) { boot_update_impl(); }
 
 bool launch(const char* name) {
     char path[vfs::kMaxPath];

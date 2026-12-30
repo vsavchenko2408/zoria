@@ -38,6 +38,8 @@ Thread* current();
 bool running();                                    // чи вже працює планувальник
 
 void yield();
+// Сон: поки пристрої прокидаються, працює лише один потік (решта чекає).
+void freeze_others(bool on);
 void sleep_ms(uint64_t ms);
 [[noreturn]] void exit();
 bool kill(uint32_t id);

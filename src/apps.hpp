@@ -23,6 +23,10 @@ private:
 };
 
 void open_terminal();
+Console* first_terminal_console();        // консоль першого відкритого терміналу (або nullptr)
+void sleep_now();                         // заснути (у своєму потоці)
+bool lid_sleep();                         // чи засинати, коли закривають кришку
+void set_lid_sleep(bool on);
 void run_autostart();     // після старту: відкрити вибране в Settings -> Start at boot
 
 // Системний монітор: час, час роботи, пам'ять. Оновлюється щосекунди.

@@ -32,6 +32,7 @@
 #include "usb.hpp"
 #include "net.hpp"
 #include "hda.hpp"
+#include "sdhci.hpp"
 #include "version.hpp"
 #include "acpi.hpp"
 
@@ -197,9 +198,12 @@ extern "C" [[noreturn]] void kmain() {
     usb::start();    // USB-миша — теж у фоновому потоці
     net::start();    // мережа: пошук карти, DHCP
     hda::start();    // звук (Intel HD Audio)
+    sdhci::start();  // кардрідер SD
     // Робочий стіл без терміналу; лише оновлення з флешки одразу показує термінал з ходом роботи.
-    if (installer::update_requested()) apps::open_terminal();
-    else apps::run_autostart();
+    if (installer::update_requested()) {
+        apps::open_terminal();
+        sched::spawn("update", shell::boot_update_thread, nullptr, false);
+    } else apps::run_autostart();
     gui::desktop.update();
 
     // Головний цикл: спимо (hlt), доки переривання не принесе натискання клавіші.

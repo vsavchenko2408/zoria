@@ -137,6 +137,35 @@ bool Disk::setup(int port, volatile uint32_t* regs, PortReport& rep) {
     return true;
 }
 
+bool Disk::resume() {
+    if (!regs_ || !mem_phys_) return false;
+    wr(regs_, PORT_CMD, rd(regs_, PORT_CMD) & ~PORT_CMD_START);
+    wait_clear(regs_, PORT_CMD, PORT_CMD_LIST_ON, 500);
+    wr(regs_, PORT_CMD, rd(regs_, PORT_CMD) & ~PORT_CMD_FIS_RX);
+    wait_clear(regs_, PORT_CMD, PORT_CMD_FIS_ON, 500);
+    wr(regs_, PORT_LST_ADDR, uint32_t(mem_phys_ + kCmdList));
+    wr(regs_, PORT_LST_ADDR_HI, uint32_t((mem_phys_ + kCmdList) >> 32));
+    wr(regs_, PORT_FIS_ADDR, uint32_t(mem_phys_ + kFisArea));
+    wr(regs_, PORT_FIS_ADDR_HI, uint32_t((mem_phys_ + kFisArea) >> 32));
+    wr(regs_, PORT_SCR_ERR, 0xFFFFFFFF);
+    wr(regs_, PORT_IRQ_STAT, 0xFFFFFFFF);
+    wr(regs_, PORT_IRQ_MASK, 0);
+    wr(regs_, PORT_CMD, rd(regs_, PORT_CMD) | PORT_CMD_FIS_RX | PORT_CMD_POWER_ON | PORT_CMD_SPIN_UP | PORT_CMD_ICC_ACTIVE);
+    auto linked = [&] { return (rd(regs_, PORT_SCR_STAT) & 0xF) == 3; };
+    for (int i = 0; i < 50 && !linked(); ++i) timer::sleep_ms(10);
+    if (!linked()) {
+        wr(regs_, PORT_SCR_CTL, (rd(regs_, PORT_SCR_CTL) & ~0xFu) | 1);
+        timer::sleep_ms(10);
+        wr(regs_, PORT_SCR_CTL, rd(regs_, PORT_SCR_CTL) & ~0xFu);
+        for (int i = 0; i < 100 && !linked(); ++i) timer::sleep_ms(10);
+        wr(regs_, PORT_SCR_ERR, 0xFFFFFFFF);
+    }
+    if (!linked()) return false;
+    if (!wait_clear(regs_, PORT_TFDATA, ATA_BUSY | ATA_DRQ, 10000)) return false;
+    wr(regs_, PORT_CMD, rd(regs_, PORT_CMD) | PORT_CMD_START);
+    return true;
+}
+
 bool Disk::command(uint8_t ata_cmd, uint64_t lba, uint16_t count, uint32_t bytes, bool write) {
     if (!wait_clear(regs_, PORT_TFDATA, ATA_BUSY | ATA_DRQ, 1000)) return false;
     const uint32_t prd_count = (bytes + pmm::kPageSize - 1) / pmm::kPageSize; // 0 — команда без даних
@@ -255,6 +284,12 @@ bool init() {
         if (g_disks[g_disk_count].setup(p, regs, rep)) ++g_disk_count;
     }
     return true;
+}
+
+void resume() {
+    if (!g_hba) return;
+    wr(g_hba, HOST_CTL, rd(g_hba, HOST_CTL) | HOST_AHCI_EN);
+    for (int i = 0; i < g_disk_count; ++i) g_disks[i].resume();
 }
 
 int disk_count() { return g_disk_count; }

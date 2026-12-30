@@ -32,6 +32,8 @@ unsigned backlight_percent();
 // Fn-клавіші серії ThinkPad SL (гучність тощо): прошивка як у ASUS — пристрій ATK0100/ATK0101
 // надсилає ACPI-сповіщення з кодом клавіші (0x30 гучніше, 0x31 тихіше, 0x32 без звуку).
 void set_hotkey_handler(void (*fn)(uint32_t code));
+// Кришка ноутбука (PNP0C0D): викликається, коли її закрили (false) чи відкрили (true).
+void set_lid_handler(void (*fn)(bool open));
 struct HotkeyInfo { bool found; const char* hid; bool init_ok; };
 HotkeyInfo hotkey_info();
 

@@ -186,6 +186,11 @@ Console& Console::print(char c) {
     }
     utf8_need_ = 0;
     if (c == '\n') { newline(); return *this; }
+    if (c == '\r') { serial::put(c); col_ = 0; return *this; }          // на початок рядка (індикатори прогресу)
+    if (c == '\t') {                                                   // табуляція — до кратного 8
+        do { print(' '); } while (col_ % 8 && col_ < cols_);
+        return *this;
+    }
     serial::put(c);
     if (!fb_) return *this;
     if (col_ >= cols_) newline();

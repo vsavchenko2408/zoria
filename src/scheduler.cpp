@@ -47,6 +47,8 @@ void reap() {
     g_count = w;
 }
 
+Thread* g_only = nullptr;                 // заморозка на час сну/пробудження
+
 // Вибрати наступний потік по колу. Викликати з вимкненими перериваннями.
 void schedule() {
     if (!g_running) return;
@@ -54,7 +56,8 @@ void schedule() {
     while (start < g_count && g_threads[start] != g_current) ++start;
 
     Thread* next = nullptr;
-    for (int i = 1; i <= g_count; ++i) {
+    if (g_only) next = (g_only->state == State::Ready || g_only->state == State::Running) ? g_only : g_idle;   // заморозка
+    else for (int i = 1; i <= g_count; ++i) {
         Thread* t = g_threads[(start + i) % g_count];
         if (t != g_idle && (t->state == State::Ready || (t == g_current && t->state == State::Running))) {
             next = t;
@@ -162,6 +165,8 @@ void reap_dead() {
     reap();
 }
 bool running() { return g_running; }
+
+void freeze_others(bool on) { IrqGuard g; g_only = on ? g_current : nullptr; }
 
 void yield() {
     IrqGuard guard;

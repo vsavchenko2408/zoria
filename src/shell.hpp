@@ -14,5 +14,6 @@ bool launch(const char* name);           // запустити програму 
 bool spawn_detached(const char* path, const char* args, const char* cwd);   // те саме за шляхом
 void reap_orphans();                     // прибрати завершені програми без терміналу
 [[noreturn]] void reboot();
+void boot_update_thread(void*);          // пункт меню "update from USB stick": поставити цю версію на диск
 
 } // namespace shell

@@ -21,6 +21,7 @@ public:
     uint64_t sector_count() const override { return sectors_; }
     const char* model() const { return model_; }
     int port() const { return port_; }
+    bool resume();                       // після сну: знову налаштувати порт (пам'ять та сама)
 
 private:
     friend bool init();
@@ -40,6 +41,7 @@ private:
 
 bool init();                // знайти контролер і диски
 int disk_count();
+void resume();               // після сну: контролер і всі диски
 Disk* disk(int index);
 int report_count();
 const PortReport& report(int index);
