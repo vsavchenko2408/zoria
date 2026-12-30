@@ -406,7 +406,7 @@ void show(const Table& t) {
     console.print(' ');
     for (int c = 0; c < t.ncols; ++c) {
         char name[20]; scopy(name, t.cols[c].name, 20);
-        const bool shout = slen(name) <= 2;                 // "id" -> "ID", інакше лише перша велика
+        const bool shout = slen(name) <= 3;                 // "id" -> "ID", "cpu" -> "CPU", інакше лише перша велика
         for (int k = 0; name[k] && (k == 0 || shout); ++k) if (name[k] >= 'a' && name[k] <= 'z') name[k] = char(name[k] - 32);
         cell_out(name, width[c], t.cols[c].kind != Text);
     }
