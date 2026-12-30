@@ -288,13 +288,6 @@ void set_lbpc(uint8_t v) {
     pci::write32(g.bus, g.dev, g.fn, PCI_LBPC, (old & ~0xFFu) | v);
 }
 
-void backlight_registers(uint32_t& ctl, uint32_t& ctl2, uint8_t& lb) {
-    if (!init_device()) { ctl = ctl2 = 0; lb = 0; return; }
-    ctl = rd(BLC_PWM_CTL);
-    ctl2 = rd(0x61250);   // BLC_PWM_CTL2
-    lb = lbpc();
-}
-
 void remember_backlight() {   // яскравість могли змінити клавішами Fn (через BIOS) — запам'ятати її
     if (backlight_available()) g_bl_user = rd(BLC_PWM_CTL) & 0xFFFF;
 }

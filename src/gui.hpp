@@ -132,6 +132,11 @@ public:
     };
     void set_battery_panel(const TrayPanel& p) { panels_[1] = p; }
     void set_clock_panel(const TrayPanel& p) { panels_[2] = p; }
+    // Звук у треї: стан для значка (0 — звуку немає, 1 — вимкнено, 2..4 — тихо/середньо/гучно),
+    // панель за кліком і колесо миші над значком (+1 / -1).
+    void set_sound_tray(int (*state)(), const TrayPanel& panel, void (*wheel)(int)) {
+        snd_state_ = state; panels_[3] = panel; snd_wheel_ = wheel;
+    }
 
     using TrayState = int (*)();   // 0 — немає мережі, 1 — є пристрій без з'єднання, 2..5 — сила сигналу
     void set_network_state(TrayState f) { net_state_ = f; }
@@ -172,14 +177,15 @@ private:
     void open_network_popup();
 
     // Панелі трею.
-    TrayPanel panels_[3];
-    int panel_open_ = 0;                 // 0 — жодної, 1 — батарея, 2 — годинник
+    TrayPanel panels_[4];
+    int panel_open_ = 0;                 // 0 — жодної, 1 — батарея, 2 — годинник, 3 — звук
     Framebuffer panel_buf_;
     Rect panel_rect() const;
     void open_panel(int which);
     void close_panel();
     void render_panel();
     static void panel_click_trampoline(int packed);
+    static void sound_wheel_trampoline(int dir);
 
     // Сповіщення.
     Rect toast_rect() const;
@@ -197,6 +203,8 @@ private:
     void draw_taskbar();
     void draw_tray_network();
     void draw_tray_lang();                 // "EN" / "UK" — розкладка клавіатури
+    void draw_tray_sound();                // динамік із хвилями
+    int64_t snd_left() const { return lang_left() - kSndW; }
     int64_t lang_left() const { return tray_left() - kLangW; }
     int64_t tray_left() const;          // де починається трей (значок мережі)
     uint32_t taskbar_signature() const;
@@ -208,7 +216,10 @@ private:
     Framebuffer* screen_ = nullptr;
     Framebuffer back_;         // задній буфер
     static constexpr int64_t kMenuButtonW = 136, kMenuItemH = 34, kMenuSepH = 10;
-    static constexpr int64_t kTaskStart = 206, kNetIconW = 36, kLangW = 30;
+    static constexpr int64_t kTaskStart = 206, kNetIconW = 36, kLangW = 30, kSndW = 30;
+    int (*snd_state_)() = nullptr;
+    void (*snd_wheel_)(int) = nullptr;
+    int snd_state_drawn_ = -2;
     Popup menu_, netpop_;
     PopupFill net_fill_ = nullptr;
     TrayState net_state_ = nullptr;

@@ -331,7 +331,6 @@ struct Socket {
 };
 Socket g_sock[kMaxSockets];
 uint16_t g_next_port = 49152;
-bool g_chaos = false;                     // "net chaos" — навмисні втрати й перестановки (для перевірки)
 
 void tcp_output(Socket& s, uint8_t flags, uint32_t seq, const uint8_t* data, uint16_t len) {
     uint8_t t[28 + kSeg];
@@ -524,20 +523,7 @@ void handle_frame(const uint8_t* f, uint16_t len) {
     if (g_configured && dst != g_ip && dst != 0xFFFFFFFFu) return;
     if (p[9] == PROTO_ICMP) handle_icmp(src, p + ihl, uint16_t(total - ihl));
     else if (p[9] == PROTO_UDP) handle_udp(src, p + ihl, uint16_t(total - ihl));
-    else if (p[9] == PROTO_TCP && g_configured) {
-        if (!g_chaos) { handle_tcp(src, p + ihl, uint16_t(total - ihl)); return; }
-        // Перевірка стійкості: зрідка губимо або міняємо місцями сегменти, як буває у Wi-Fi.
-        static uint8_t held[2048]; static uint16_t held_len = 0; static uint32_t held_src = 0;
-        const uint32_t r = random32() % 100;
-        const uint16_t tl = uint16_t(total - ihl);
-        if (r < 4) return;                                       // загубили
-        if (r < 12 && !held_len && tl <= sizeof(held)) {         // притримати й віддати після наступного
-            copy(held, p + ihl, tl); held_len = tl; held_src = src;
-            return;
-        }
-        handle_tcp(src, p + ihl, tl);
-        if (held_len) { const uint16_t l = held_len; held_len = 0; handle_tcp(held_src, held, l); }
-    }
+    else if (p[9] == PROTO_TCP && g_configured) handle_tcp(src, p + ihl, uint16_t(total - ihl));
 }
 
 Device* volatile g_pending = nullptr;     // підключили (Wi-Fi) — підхопимо в потоці
@@ -580,7 +566,6 @@ void net_thread(void*) {
 
 // ---- публічне --------------------------------------------------------------------------
 void start() { sched::spawn("net", net_thread, nullptr, true); }
-bool toggle_chaos() { g_chaos = !g_chaos; return g_chaos; }
 void attach(Device* d) { g_pending = d; }
 void detach(Device* d) { if (g_dev == d || g_pending == d) { g_pending = nullptr; g_drop = true; } }
 

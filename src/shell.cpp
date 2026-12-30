@@ -895,11 +895,6 @@ void cmd_battery() {
                .dec(b.design).print(' ').print(u).print(")\n");
     if (b.minutes_left) console.print("  about ").dec(b.minutes_left / 60).print("h ").dec(b.minutes_left % 60, 2).print("m left\n");
     if (b.critical) console.print("  CRITICAL: plug in the charger!\n");
-    const acpi::Stats st = acpi::stats();
-    console.print("ACPI work: EC reads ").dec(st.ec_reads).print(", writes ").dec(st.ec_writes)
-           .print(", timeouts ").dec(st.ec_timeouts).print(", events ").dec(st.events).print('\n')
-           .print("  battery updates ").dec(st.refreshes).print(" (last ").dec(st.last_refresh_ms)
-           .print(" ms), capacity reads ").dec(st.capacity_reads).print(" (last ").dec(st.last_capacity_ms).print(" ms)\n");
 }
 
 // ---- Мережа ---------------------------------------------------------------------------
@@ -936,11 +931,9 @@ void cmd_sound() {
     console.print("  (volume N to change, beep to test)\n");
     const acpi::HotkeyInfo hk = acpi::hotkey_info();
     console.print("  volume keys: ");
-    if (!hk.found) console.print("no ATK hotkey device (keys not supported yet)\n");
+    if (!hk.found) console.print("not supported on this computer\n");
     else {
-        console.print(hk.hid).print(hk.init_ok ? ", enabled" : ", INIT failed").print(", ").dec(hk.count).print(" key events");
-        if (hk.count) console.print(", last 0x").hex(hk.last, 2);
-        console.print('\n');
+        console.print(hk.init_ok ? "working\n" : "found, but could not be enabled\n");
     }
 }
 
@@ -1059,18 +1052,8 @@ void cmd_cpu(const char* arg) {
 }
 
 void cmd_brightness(const char* arg) {
-    if (equals(arg, "info")) {   // діагностика: як цей ноутбук керує підсвіткою
-        uint32_t ctl, ctl2;
-        uint8_t lb;
-        gm45::backlight_registers(ctl, ctl2, lb);
-        console.print("BLC_PWM_CTL ").hex(ctl, 8).print("  CTL2 ").hex(ctl2, 8).print("  LBPC ").hex(lb, 2)
-               .print("\nACPI _BCL levels: ").dec(uint64_t(acpi::backlight_levels()))
-               .print("\nmethod: ").print(power::backlight_method_name()).print('\n');
-        return;
-    }
-    if (equals(arg, "levels")) { acpi::print_backlight_levels(); return; }
     if (power::backlight_method() == power::Backlight::None) {
-        console.print("Backlight control is not available (try 'brightness info').\n");
+        console.print("Backlight control is not available on this computer.\n");
         return;
     }
     if (arg[0]) {
@@ -1131,7 +1114,6 @@ void execute(const char* line) {
     else if ((args = match(line, "volume"))) cmd_volume(args);
     else if (equals(line, "beep"))    cmd_beep("");
     else if ((args = match(line, "beep"))) cmd_beep(args);
-    else if (equals(line, "net chaos")) console.print(net::toggle_chaos() ? "TCP test: losing ~4% and reordering ~8% of segments.\n" : "TCP test off.\n");
     else if ((args = match(line, "ping"))) cmd_ping(args);
     else if ((args = match(line, "dns")))  cmd_dns(args);
     else if ((args = match(line, "http"))) cmd_http(args);

@@ -48,20 +48,17 @@ constexpr uint8_t EC_OBF = 0x01, EC_IBF = 0x02, EC_SCI_EVT = 0x20;
 constexpr uint8_t EC_READ = 0x80, EC_WRITE = 0x81, EC_QUERY = 0x84;
 volatile bool g_ec_event = false;   // EC сигналізував подію (через GPE)
 volatile bool g_refresh_now = false;
-Stats g_stats{};                    // лічильники для команди "battery" (діагностика навантаження)
 
 bool ec_wait(uint8_t mask, bool set) {
     for (int i = 0; i < 100000; ++i) {                   // ~100 мс з урахуванням затримки порту
         if (((io::inb(g_ec_cmd) & mask) != 0) == set) return true;
         io::outb(0x80, 0);
     }
-    ++g_stats.ec_timeouts;
     return false;
 }
 
 bool ec_read(uint8_t reg, uint8_t& value) {
     IrqGuard g;                                          // одна транзакція — без втручання інших потоків
-    ++g_stats.ec_reads;
     if (!ec_wait(EC_IBF, false)) return false;
     io::outb(g_ec_cmd, EC_READ);
     if (!ec_wait(EC_IBF, false)) return false;
@@ -73,7 +70,6 @@ bool ec_read(uint8_t reg, uint8_t& value) {
 
 bool ec_write(uint8_t reg, uint8_t value) {
     IrqGuard g;
-    ++g_stats.ec_writes;
     if (!ec_wait(EC_IBF, false)) return false;
     io::outb(g_ec_cmd, EC_WRITE);
     if (!ec_wait(EC_IBF, false)) return false;
@@ -101,7 +97,6 @@ void process_ec_events() {
         if (!q) break;
         constexpr char hex[] = "0123456789ABCDEF";
         const char method[5] = {'_', 'Q', hex[q >> 4], hex[q & 0xF], '\0'};
-        ++g_stats.events;
         uacpi_eval(g_ec, method, nullptr, nullptr);   // якщо такого методу немає — нічого страшного
         g_refresh_now = true;
     }
@@ -187,8 +182,6 @@ bool g_cap_valid = false;
 bool read_capacity(uacpi_namespace_node* node, uint64_t& unit, uint64_t& full) {
     uacpi_object* obj = nullptr;
     uacpi_object_array a;
-    const uint64_t t0 = timer::ticks();
-    ++g_stats.capacity_reads;
     if (uacpi_eval_simple_package(node, "_BIX", &obj) == UACPI_STATUS_OK && uacpi_object_get_package(obj, &a) == UACPI_STATUS_OK) {
         unit = pkg_int(a, 1); full = pkg_int(a, 3);           // у _BIX на початку ще поле "revision"
         g_cap_design = pkg_int(a, 2);
@@ -204,7 +197,6 @@ bool read_capacity(uacpi_namespace_node* node, uint64_t& unit, uint64_t& full) {
         if (!full || full == 0xFFFFFFFF) full = pkg_int(a, 1); // design capacity
     }
     uacpi_object_unref(obj);
-    g_stats.last_capacity_ms = uint32_t((timer::ticks() - t0) * 1000 / timer::kHz);
     return true;
 }
 
@@ -247,8 +239,6 @@ bool read_battery(uacpi_namespace_node* node, Battery& b) {
 }
 
 void refresh() {
-    const uint64_t t0 = timer::ticks();
-    ++g_stats.refreshes;
     Battery b{};
     bool ok = false;
     for (int i = 0; i < g_battery_count && !ok; ++i) ok = read_battery(g_batteries[i], b);
@@ -257,7 +247,6 @@ void refresh() {
 #endif
     uacpi_u64 psr = 0;
     if (g_ac && uacpi_eval_simple_integer(g_ac, "_PSR", &psr) == UACPI_STATUS_OK) b.on_ac = psr != 0;
-    g_stats.last_refresh_ms = uint32_t((timer::ticks() - t0) * 1000 / timer::kHz);
     IrqGuard g;
     g_info = b;
     g_info_valid = ok;
@@ -272,7 +261,6 @@ uint64_t g_bcl[32];          // рівні за зростанням, без п�
 int g_bcl_count = 0;
 volatile int g_bcl_current = -1;
 uacpi_status g_bcm_status = UACPI_STATUS_OK;
-volatile uint64_t g_notify_count = 0, g_notify_last = 0;
 
 bool set_level(int i) {
     if (!g_lcd || i < 0 || i >= g_bcl_count) return false;
@@ -306,8 +294,6 @@ int current_level() {
 }
 
 uacpi_status backlight_notify(uacpi_handle, uacpi_namespace_node*, uacpi_u64 value) {
-    g_notify_count = g_notify_count + 1;
-    g_notify_last = value;
     if (!g_bcl_count) return UACPI_STATUS_OK;
     const int cur = current_level();
     if (value == 0x86 && cur + 1 < g_bcl_count) set_level(cur + 1);
@@ -320,11 +306,8 @@ void (*g_hotkey_fn)(uint32_t) = nullptr;
 uacpi_namespace_node* g_atk = nullptr;
 const char* g_atk_hid = nullptr;
 bool g_atk_init = false;
-volatile uint32_t g_hk_count = 0, g_hk_last = 0;
 
 uacpi_status atk_notify(uacpi_handle, uacpi_namespace_node*, uacpi_u64 value) {
-    g_hk_count = g_hk_count + 1;
-    g_hk_last = uint32_t(value);
     if (g_hotkey_fn) g_hotkey_fn(uint32_t(value));
     return UACPI_STATUS_OK;
 }
@@ -478,7 +461,6 @@ void poweroff() {
     for (;;) asm volatile("cli; hlt");
 }
 
-Stats stats() { return g_stats; }
 
 int backlight_levels() { return g_lcd ? g_bcl_count : 0; }
 
@@ -495,24 +477,6 @@ unsigned backlight_percent() {
     return hi > lo ? unsigned((cur - lo) * 100 / (hi - lo)) : 100;
 }
 
-void print_backlight_levels() {
-    if (!g_lcd) { console.print("No ACPI backlight (_BCL/_BCM).\n"); return; }
-    console.print("_BCL levels:");
-    for (int i = 0; i < g_bcl_count; ++i) {
-        console.print(' ');
-        if (i == g_bcl_current) console.print('[');
-        console.dec(g_bcl[i]);
-        if (i == g_bcl_current) console.print(']');
-    }
-    uacpi_u64 bqc = 0;
-    const bool have_bqc = uacpi_eval_simple_integer(g_lcd, "_BQC", &bqc) == UACPI_STATUS_OK;
-    console.print("\n_BQC: ");
-    if (have_bqc) console.dec(bqc); else console.print("none");
-    console.print("  last _BCM: ").print(uacpi_status_to_string(g_bcm_status))
-           .print("\nbrightness key events: ").dec(g_notify_count);
-    if (g_notify_count) console.print(" (last 0x").hex(g_notify_last, 2).print(')');
-    console.print('\n');
-}
 
 bool ec_info(uint16_t& data_port, uint16_t& cmd_port) {
     data_port = g_ec_data;
@@ -525,6 +489,6 @@ bool reboot() {
 }
 
 void set_hotkey_handler(void (*fn)(uint32_t)) { g_hotkey_fn = fn; }
-HotkeyInfo hotkey_info() { return HotkeyInfo{g_atk != nullptr, g_atk_hid, g_atk_init, g_hk_count, g_hk_last}; }
+HotkeyInfo hotkey_info() { return HotkeyInfo{g_atk != nullptr, g_atk_hid, g_atk_init}; }
 
 } // namespace acpi

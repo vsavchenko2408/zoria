@@ -19,7 +19,6 @@ struct Config {
 };
 
 void start();                                  // знайти пристрій і запустити потік "net"
-bool toggle_chaos();                           // перевірка TCP: губити й переставляти сегменти
 // Пристрій, що з'явився пізніше (Wi-Fi після підключення) або зник.
 class Device;
 void attach(Device* d);

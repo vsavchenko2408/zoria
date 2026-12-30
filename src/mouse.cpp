@@ -43,7 +43,6 @@ void push(int dx, int dy, uint8_t buttons, int wheel) {
     g_queue[g_head] = {dx, dy, buttons, wheel};
     g_head = next;
 }
-volatile uint64_t g_irqs = 0, g_packets = 0;
 unsigned g_index = 0;
 
 } // namespace
@@ -77,7 +76,6 @@ bool init() {
 }
 
 void on_irq() {
-    g_irqs = g_irqs + 1;
     const uint8_t status = io::inb(STATUS);
     if (!(status & 0x01)) return;
     const uint8_t b = io::inb(DATA);
@@ -99,7 +97,6 @@ void on_irq() {
     // Просте прискорення: швидкий рух — далі.
     auto accel = [](int v) { return (v > 4 || v < -4) ? v * 2 : v; };
 
-    g_packets = g_packets + 1;
     g_ps2_buttons = flags & 0x07;
     int wheel = 0;
     if (g_packet_size == 4) wheel = -int(int8_t(uint8_t(g_packet[3] << 4)) >> 4);   // 4 біти зі знаком, + — до себе
@@ -119,8 +116,6 @@ void push_usb(int dx, int dy, uint8_t buttons, int wheel) {
     power::note_input();
 }
 
-uint64_t irq_count() { return g_irqs; }
-uint64_t packet_count() { return g_packets; }
 
 bool get_event(Event& e) {
     if (g_tail == g_head) return false;

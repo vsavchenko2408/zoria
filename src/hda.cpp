@@ -210,18 +210,7 @@ bool setup_codec() {
     const int fs = int((root >> 16) & 0xFF), fn = int(root & 0xFF);
     g_afg = -1;
     for (int i = fs; i < fs + fn; ++i) if ((param(i, P_FG_TYPE) & 0xFF) == 1) { g_afg = i; break; }
-    if (g_afg < 0) {
-        static char msg[80] = "codec has no audio function: nodes ";
-        const char* hx = "0123456789abcdef";
-        int k = 35;
-        for (int s = 28; s >= 0; s -= 4) msg[k++] = hx[(root >> s) & 15];
-        msg[k++] = ' ';
-        const uint32_t t = param(fs, P_FG_TYPE);
-        for (int s = 28; s >= 0; s -= 4) msg[k++] = hx[(t >> s) & 15];
-        msg[k] = 0;
-        g_problem = msg;
-        return false;
-    }
+    if (g_afg < 0) { g_problem = "codec has no audio function"; return false; }
     verb12(g_afg, V_SET_POWER, 0);
     timer::sleep_ms(10);
     g_afg_out_amp = param(g_afg, P_OUT_AMP);

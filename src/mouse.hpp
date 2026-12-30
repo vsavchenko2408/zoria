@@ -17,7 +17,5 @@ void on_irq();           // викликається з переривання I
 bool get_event(Event& e);
 void push_usb(int dx, int dy, uint8_t buttons, int wheel = 0);   // від драйвера USB (y — вже вниз, wheel >0 — вгору)
 bool ps2_has_wheel();     // тачпад/миша PS/2 увімкнула режим IntelliMouse (4 байти)
-uint64_t irq_count();     // для діагностики
-uint64_t packet_count();
 
 } // namespace mouse

@@ -236,6 +236,11 @@ void load_autostart() {
         }
         if (j - i == 5 && buf[i] == 'd' && buf[i + 1] == 's' && buf[i + 2] == 't' && buf[i + 3] == '=')
             rtc::set_zone(rtc::zone_offset_min(), buf[i + 4] == '1');
+        if (j - i >= 5 && buf[i] == 'v' && buf[i + 1] == 'o' && buf[i + 2] == 'l' && buf[i + 3] == '=') {   // vol=NN
+            int v = 0;
+            for (int64_t k = i + 4; k < j && buf[k] >= '0' && buf[k] <= '9'; ++k) v = v * 10 + (buf[k] - '0');
+            hda::set_volume(v);
+        }
         if (j - i >= 7 && buf[i] == 's' && buf[i + 1] == 'c' && buf[i + 5] == '=') {   // scale=NN
             int v = 0;
             for (int64_t k = i + 6; k < j && buf[k] >= '0' && buf[k] <= '9'; ++k) v = v * 10 + (buf[k] - '0');
@@ -248,7 +253,7 @@ void load_autostart() {
 bool save_autostart() {
     if (!g_config_dir[0]) return false;
     vfs::mkdir(g_config_dir);           // якщо вже є — нічого страшного
-    char path[64], text[128];
+    char path[64], text[192];
     config_path(path);
     int n = 0;
     for (const auto& it : g_auto) {
@@ -263,7 +268,8 @@ bool save_autostart() {
     {   // часовий пояс
         Text t;
         const int off = rtc::zone_offset_min();
-        t << "tz=" << (off < 0 ? "-" : "+") << uint64_t(off < 0 ? -off : off) << "\ndst=" << (rtc::zone_dst() ? "1" : "0") << "\n";
+        t << "tz=" << (off < 0 ? "-" : "+") << uint64_t(off < 0 ? -off : off) << "\ndst=" << (rtc::zone_dst() ? "1" : "0") << "\n"
+          << "vol=" << uint64_t(hda::volume()) << "\n";
         for (const char* k = t.c_str(); *k; ++k) text[n++] = *k;
     }
     vfs::Entry e;
@@ -813,24 +819,70 @@ bool clock_panel_click(int64_t x, int64_t y) {
 } // namespace
 
 // ---- Запуск робочого столу ---------------------------------------------------------
+// ---- Звук у треї: значок, панель із повзунком, колесо миші, клавіші гучності ----
+int sound_state() {
+    if (!hda::ready()) return 0;
+    if (hda::muted() || hda::volume() == 0) return 1;
+    const int v = hda::volume();
+    return v < 34 ? 2 : v < 67 ? 3 : 4;
+}
+
+constexpr int64_t kSndPanelW = 300, kSndPanelH = 150, kSliderY = 56;
+
+void draw_sound_panel(Framebuffer& fb) {
+    const int64_t w = fb.width();
+    fb.draw_text(16, 14, "Sound", kPanelText, 2);
+    if (!hda::ready()) {
+        fb.draw_text(16, 52, "No sound device found.", kPanelDim, 1);
+        return;
+    }
+    Text pct;
+    if (hda::muted()) pct << "off"; else pct << uint64_t(hda::volume()) << "%";
+    { int64_t n = 0; while (pct.c_str()[n]) ++n; fb.draw_text(w - 16 - n * 16, 14, pct.c_str(), kPanelAccent, 2); }
+    // Повзунок
+    const int64_t bar_w = w - 32;
+    const int64_t fill = bar_w * hda::volume() / 100;
+    fb.fill_rect(16, kSliderY, bar_w, 8, {50, 54, 76});
+    fb.fill_rect(16, kSliderY, fill, 8, hda::muted() ? Color{120, 115, 140} : Color{255, 150, 60});
+    fb.fill_rect(16 + fill - 5, kSliderY - 6, 10, 20, {255, 255, 255});
+    // Кнопки
+    fb.fill_rect(16, 88, 120, 26, hda::muted() ? Color{255, 140, 60} : Color{70, 66, 100});
+    fb.draw_text(hda::muted() ? 28 : 44, 97, hda::muted() ? "Sound on" : "Mute", {255, 255, 255}, 1);
+    fb.fill_rect(148, 88, 120, 26, {70, 66, 100});
+    fb.draw_text(176, 97, "Test beep", {255, 255, 255}, 1);
+    fb.draw_text(16, 128, "Tip: mouse wheel over the icon", kPanelDim, 1);
+}
+
+void sound_changed() { save_autostart(); }
+
+bool sound_panel_click(int64_t x, int64_t y) {
+    if (!hda::ready()) return false;
+    if (y >= kSliderY - 12 && y < kSliderY + 20) {
+        int64_t v = (x - 16) * 100 / (kSndPanelW - 32);
+        v = (v + 2) / 5 * 5;                          // кроком 5%
+        hda::set_volume(int(v < 0 ? 0 : v > 100 ? 100 : v));
+        sound_changed();
+        return true;
+    }
+    if (hit(x, y, 16, 88, 120, 26)) { hda::set_muted(!hda::muted()); return true; }
+    if (hit(x, y, 148, 88, 120, 26)) { hda::beep(660, 150); return false; }
+    return false;
+}
+
+void sound_wheel(int dir) {
+    if (!hda::ready()) return;
+    hda::set_volume(hda::volume() + dir * 5);
+    sound_changed();
+}
+
 // Клавіші гучності ThinkPad SL (сповіщення ATK від ACPI).
 void volume_key(uint32_t code) {
     if (code != 0x30 && code != 0x31 && code != 0x32) return;
     if (code == 0x32) hda::set_muted(!hda::muted());
-    else hda::set_volume(hda::volume() + (code == 0x30 ? 10 : -10));   // зміна гучності знімає "без звуку"
-    char text[32];
-    if (hda::muted()) {
-        const char* m = "Sound off (mute)";
-        int i = 0; for (; m[i]; ++i) text[i] = m[i]; text[i] = 0;
-    } else {
-        const int v = hda::volume();
-        int i = 0;
-        if (v >= 100) text[i++] = '1';
-        if (v >= 10) text[i++] = char('0' + (v / 10) % 10);
-        text[i++] = char('0' + v % 10);
-        text[i++] = '%'; text[i] = 0;
-    }
-    gui::desktop.notify("Volume", text);
+    else { hda::set_volume(hda::volume() + (code == 0x30 ? 10 : -10)); sound_changed(); }   // зміна гучності знімає "без звуку"
+    Text t;
+    if (hda::muted()) t << "Sound off (mute)"; else t << uint64_t(hda::volume()) << "%";
+    gui::desktop.notify("Volume", t.c_str());
     if (!hda::muted()) hda::beep(880, 60);            // коротке "тук" — чутно, яка гучність
 }
 
@@ -872,6 +924,9 @@ void start_desktop(Framebuffer* screen) {
     gui::Desktop::TrayPanel clk;
     clk.w = 312; clk.h = 64 + 30 + 16 + 6 * 22 + 8 + 100; clk.draw = draw_clock_panel; clk.click = clock_panel_click;
     gui::desktop.set_clock_panel(clk);
+    gui::Desktop::TrayPanel snd;
+    snd.w = kSndPanelW; snd.h = kSndPanelH; snd.draw = draw_sound_panel; snd.click = sound_panel_click;
+    gui::desktop.set_sound_tray(sound_state, snd, sound_wheel);
 
     // Системний журнал більше не малює на екран (там тепер робочий стіл).
     g_log_surface = Framebuffer(new uint32_t[912 * 640], 912, 640, 912 * 4);

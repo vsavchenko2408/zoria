@@ -135,6 +135,7 @@ void Desktop::init(Framebuffer* screen, const char* title) {
     draw_taskbar();
     draw_tray_network();
     draw_tray_lang();
+    draw_tray_sound();
     mx_ = int64_t(screen->width()) / 2;
     my_ = int64_t(screen->height()) / 2;
     flush_all();
@@ -320,6 +321,7 @@ void Desktop::open_network_popup() {
 Rect Desktop::panel_rect() const {
     const TrayPanel& p = panels_[panel_open_];
     int64_t x = lw() - p.w - 6;
+    if (panel_open_ == 3) x = snd_left() + kSndW - p.w;   // під значком звуку
     if (panel_open_ == 1) {                       // під значком батареї
         const int64_t bx = lw() - 8 * 2 * 8 - 16 - 150;
         x = bx + 140 - p.w;
@@ -356,7 +358,17 @@ void Desktop::open_panel(int which) {
 void Desktop::close_panel() {
     if (!panel_open_) return;
     invalidate(panel_rect());
+    const bool snd = panel_open_ == 3;
     panel_open_ = 0;
+    if (snd) draw_tray_sound();
+}
+
+void Desktop::sound_wheel_trampoline(int dir) {
+    Desktop& d = desktop;
+    if (d.snd_wheel_) d.snd_wheel_(dir);
+    IrqGuard g;
+    d.draw_tray_sound();
+    if (d.panel_open_ == 3) d.render_panel();
 }
 
 void Desktop::panel_click_trampoline(int packed) {
@@ -365,6 +377,7 @@ void Desktop::panel_click_trampoline(int packed) {
     if (d.panels_[d.panel_open_].click(packed & 0xFFFF, packed >> 16)) {
         IrqGuard g;
         d.render_panel();
+        if (d.panel_open_ == 3) d.draw_tray_sound();
     }
 }
 
@@ -441,6 +454,36 @@ void Desktop::draw_tray_network() {
     invalidate({x, 0, kNetIconW, kTopBarH});
 }
 
+void Desktop::draw_tray_sound() {
+    const int st = snd_state_ ? snd_state_() : 0;
+    snd_state_drawn_ = st;
+    const int64_t x = snd_left();
+    wallpaper_.gradient_rect(x, 0, kSndW, kTopBarH, {255, 160, 60}, {200, 70, 40});
+    if (panel_open_ == 3) wallpaper_.fill_rect(x + 2, 3, kSndW - 4, kTopBarH - 6, {150, 52, 28});
+    if (!snd_state_) { invalidate({x, 0, kSndW, kTopBarH}); return; }
+    const Color white{255, 255, 255}, dim{255, 215, 185};
+    const Color body = st == 0 ? dim : white;
+    // Динамік: квадратик і розтруб.
+    wallpaper_.fill_rect(x + 5, 13, 4, 6, body);
+    for (int i = 0; i < 5; ++i) wallpaper_.fill_rect(x + 9 + i, 13 - i, 1, 6 + 2 * i, body);
+    if (st <= 1) {                                  // немає звуку або вимкнено — хрестик
+        for (int i = 0; i < 6; ++i) {
+            wallpaper_.fill_rect(x + 17 + i, 13 + i, 2, 1, white);
+            wallpaper_.fill_rect(x + 22 - i, 13 + i, 2, 1, white);
+        }
+    } else {                                        // хвилі: скільки — така й гучність
+        for (int w = 0; w < st - 1; ++w) {
+            const int64_t r = 4 + w * 4, cx = x + 14;
+            for (int64_t dy = -r; dy <= r; ++dy) {
+                int64_t dx = 0;
+                while ((dx + 1) * (dx + 1) + dy * dy <= r * r) ++dx;
+                wallpaper_.fill_rect(cx + dx, 16 + dy, 1, 1, white);
+            }
+        }
+    }
+    invalidate({x, 0, kSndW, kTopBarH});
+}
+
 void Desktop::draw_tray_lang() {
     const int l = keyboard::layout();
     lang_drawn_ = l;
@@ -464,7 +507,7 @@ uint32_t Desktop::taskbar_signature() const {
 
 void Desktop::draw_taskbar() {
     task_sig_ = taskbar_signature();
-    const int64_t left = kTaskStart, right = lang_left() - 8;
+    const int64_t left = kTaskStart, right = snd_left() - 8;
     wallpaper_.gradient_rect(left, 0, right - left, kTopBarH, {255, 160, 60}, {200, 70, 40});
     // Кнопки в порядку відкриття (нижні вікна — першими), лише відкриті або згорнуті.
     task_count_ = 0;
@@ -600,6 +643,7 @@ void Desktop::set_scale(int percent) {
     draw_taskbar();
     draw_tray_network();
     draw_tray_lang();
+    draw_tray_sound();
     menu_.open = netpop_.open = false;
     panel_open_ = 0;
     toast_.shown = false;
@@ -689,6 +733,11 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
     const bool left_now = buttons & 1, left_before = buttons_ & 1;
     buttons_ = buttons;
 
+    // Колесо над значком звуку — гучність.
+    if (wheel && my_ < kTopBarH && mx_ >= snd_left() && mx_ < snd_left() + kSndW && snd_wheel_) {
+        if (deferred_count_ < kMaxDeferred) deferred_[deferred_count_++] = {nullptr, sound_wheel_trampoline, wheel > 0 ? 1 : -1};
+        return;
+    }
     // Колесо: вікну під курсором (меню й панелі колесо не прокручує).
     if (wheel && !menu_.open && !netpop_.open && !panel_open_ && my_ >= kTopBarH) {
         Window* w = window_at(mx_, my_);
@@ -710,7 +759,7 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
             return;
         }
         const int64_t cx = lw() - 8 * 2 * 8 - 16;
-        const bool on_icon = my_ < kTopBarH && mx_ >= cx - 150;   // клік по тому ж значку обробимо нижче
+        const bool on_icon = my_ < kTopBarH && (mx_ >= cx - 150 || (mx_ >= snd_left() && mx_ < snd_left() + kSndW));   // клік по тому ж значку обробимо нижче
         if (!on_icon) { close_panel(); if (my_ >= kTopBarH) return; }
     }
     if (pressed && toast_.shown && toast_rect().contains(mx_, my_)) {   // клік по сповіщенню
@@ -732,6 +781,8 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
         if (mx_ >= clock_x - 150 && mx_ < clock_x - 10) { open_panel(1); return; }   // батарея
         const int64_t ll = lang_left();
         if (mx_ >= ll && mx_ < ll + kLangW) { keyboard::toggle_layout(); draw_tray_lang(); return; }   // EN/UK
+        const int64_t sl = snd_left();
+        if (mx_ >= sl && mx_ < sl + kSndW && snd_state_) { open_panel(3); draw_tray_sound(); return; }   // звук
         const int64_t tl = tray_left();
         if (mx_ >= tl && mx_ < tl + kNetIconW) {         // значок мережі
             close_panel();
@@ -850,6 +901,7 @@ void Desktop::on_second() {
     if (panel_open_) render_panel();
     if (net_state_ && net_state_() != net_state_drawn_) draw_tray_network();
     if (keyboard::layout() != lang_drawn_) draw_tray_lang();
+    if (snd_state_ && snd_state_() != snd_state_drawn_) draw_tray_sound();
     for (int i = 0; i < count_; ++i) windows_[i]->on_second();
 }
 
