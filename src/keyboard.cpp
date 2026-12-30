@@ -78,6 +78,8 @@ void init() {
 
 // Після сну контролер клавіатури (i8042) скинуто: знову ввімкнути переклад кодів (набір 2 -> 1),
 // переривання IRQ1 і такт клавіатури, а саму клавіатуру — розбудити.
+void ignore_for_a_moment() { g_ignore_until = timer::ticks() + timer::kHz / 3; }
+
 void reinit() {
     auto wait_write = [] { for (int i = 0; i < 100000 && (io::inb(STATUS) & 2); ++i) {} };
     auto wait_read = [] { for (int i = 0; i < 100000; ++i) if (io::inb(STATUS) & 1) return true; return false; };
@@ -96,7 +98,9 @@ void reinit() {
 }
 
 void on_irq() {
+    const uint8_t st = io::inb(STATUS);
     const uint8_t sc = io::inb(DATA);
+    if (st & 0x20) return;                             // байт від миші (напр. її код 0x03 = клавіша "2"), не від клавіатури
     if (timer::ticks() < g_ignore_until) return;
     power::note_input();
 

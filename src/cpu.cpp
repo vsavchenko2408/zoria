@@ -8,6 +8,8 @@
 #include "scheduler.hpp"
 #include "syscall.hpp"
 #include "io.hpp"
+#include "smp.hpp"
+#include "lock.hpp"
 
 namespace {
 
@@ -22,7 +24,10 @@ uint64_t gdt[] = {
     0x00CF93000000FFFF, // 0x10: дані ядра
     0x00CFF3000000FFFF, // 0x18: дані користувача, кільце 3 (селектор 0x1B)
     0x00AFFB000000FFFF, // 0x20: код користувача, 64-біт, кільце 3 (селектор 0x23)
-    0, 0,               // 0x28: TSS (16 байтів, заповнюємо під час старту)
+    0, 0,               // 0x28: TSS ядра 0 (16 байтів, заповнюємо під час старту)
+    0, 0,               // 0x38: TSS ядра 1
+    0, 0,               // 0x48: TSS ядра 2
+    0, 0,               // 0x58: TSS ядра 3
 };
 
 // TSS у 64-бітному режимі потрібен для одного: коли програма (кільце 3) отримує
@@ -37,7 +42,7 @@ struct [[gnu::packed]] Tss {
     uint16_t iomap_base;
 };
 static_assert(sizeof(Tss) == 104);
-Tss tss;
+Tss tss[4];                 // свій для кожного ядра: у кожного свій стек ядра для переривань
 
 struct [[gnu::packed]] TablePointer {
     uint16_t limit;
@@ -57,7 +62,7 @@ struct [[gnu::packed]] IdtEntry {
 
 IdtEntry idt[256];
 
-extern "C" uint64_t isr_stub_table[48];
+extern "C" uint64_t isr_stub_table[50];
 extern "C" void isr_syscall();
 
 const char* const kExceptionNames[32] = {
@@ -108,11 +113,18 @@ const char* const kExceptionNames[32] = {
 extern "C" void interrupt_dispatch(InterruptFrame* frame) {
     const uint64_t v = frame->vector;
 
-    if (v < 32) panic(frame); // виняток процесора — помилка в ядрі або в програмі
-    if (v == 0x80) {          // системний виклик з програми
+    if (v == 0x80) {          // системний виклик з програми (сам бере замок, коли треба)
         syscall::dispatch(frame);
         return;
     }
+    IrqGuard guard;           // на двох ядрах — великий замок ядра
+    if (v < 32) panic(frame); // виняток процесора — помилка в ядрі або в програмі
+    if (v == 48) {            // таймер другого ядра
+        smp::lapic_eoi();
+        smp::ap_tick();
+        return;
+    }
+    if (v == 49) return;      // "фантомне" переривання APIC — нічого не робити
 
     const uint8_t irq = static_cast<uint8_t>(v - pic::kIrqBase);
     if (pic::is_spurious(irq)) return;
@@ -135,14 +147,14 @@ extern "C" void interrupt_dispatch(InterruptFrame* frame) {
 
 namespace cpu {
 
-void load_gdt() {
+void load_gdt_for(int index) {
     // Дескриптор TSS: база й межа розкидані по двох 8-байтових словах.
-    const uint64_t base = reinterpret_cast<uint64_t>(&tss);
+    const uint64_t base = reinterpret_cast<uint64_t>(&tss[index]);
     const uint64_t limit = sizeof(Tss) - 1;
-    tss.iomap_base = sizeof(Tss);
-    gdt[5] = (limit & 0xFFFF) | ((base & 0xFFFFFF) << 16) | (0x89ull << 40)   // 0x89: присутній, 64-бітний TSS
-           | (((limit >> 16) & 0xF) << 48) | (((base >> 24) & 0xFF) << 56);
-    gdt[6] = base >> 32;
+    tss[index].iomap_base = sizeof(Tss);
+    gdt[5 + index * 2] = (limit & 0xFFFF) | ((base & 0xFFFFFF) << 16) | (0x89ull << 40)   // 0x89: присутній, 64-бітний TSS
+                       | (((limit >> 16) & 0xF) << 48) | (((base >> 24) & 0xFF) << 56);
+    gdt[6 + index * 2] = base >> 32;
 
     static const TablePointer gdtr{sizeof(gdt) - 1, reinterpret_cast<uint64_t>(gdt)};
     asm volatile(
@@ -160,13 +172,20 @@ void load_gdt() {
         "mov %%ax, %%fs\n"
         "mov %%ax, %%gs\n"
         : : "m"(gdtr) : "rax", "memory");
-    asm volatile("ltr %w0" : : "r"(uint16_t(0x28)));   // завантажити TSS
+    asm volatile("ltr %w0" : : "r"(uint16_t(0x28 + index * 16)));   // завантажити TSS цього ядра
 }
 
-void set_kernel_stack(uint64_t top) { tss.rsp0 = top; }
+void load_gdt() { load_gdt_for(0); }
+
+void set_kernel_stack(uint64_t top) { tss[smp::cpu()].rsp0 = top; }
+
+void load_idt_only() {
+    static const TablePointer idtr{sizeof(idt) - 1, reinterpret_cast<uint64_t>(idt)};
+    asm volatile("lidt %0" : : "m"(idtr) : "memory");
+}
 
 void load_idt() {
-    for (int i = 0; i < 48; ++i) {
+    for (int i = 0; i < 50; ++i) {
         const uint64_t addr = isr_stub_table[i];
         idt[i] = {
             .offset_low = static_cast<uint16_t>(addr),

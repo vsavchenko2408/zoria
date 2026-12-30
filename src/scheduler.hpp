@@ -30,6 +30,7 @@ struct Thread {
     void* shell;            // стан оболонки, якщо це потік оболонки
     uint8_t* fpu;           // 512 байтів стану FPU/SSE (FXSAVE), вирівняні на 16
     uint8_t* fpu_raw;       // як виділено (для delete[])
+    int lock_depth;         // великий замок ядра: скільки IrqGuard було вкладено, коли потік зупинився
 };
 
 void init();                                       // поточний код стає потоком "kernel"
@@ -40,6 +41,9 @@ bool running();                                    // чи вже працює �
 void yield();
 // Сон: поки пристрої прокидаються, працює лише один потік (решта чекає).
 void freeze_others(bool on);
+bool is_idle();                                    // поточне ядро простоює
+void schedule_from_tick();                         // таймер другого ядра: облік і перемикання
+void ap_enter(int cpu_index);                      // друге ядро стало до роботи
 void sleep_ms(uint64_t ms);
 [[noreturn]] void exit();
 bool kill(uint32_t id);

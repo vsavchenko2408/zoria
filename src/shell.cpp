@@ -27,6 +27,7 @@
 #include "sdhci.hpp"
 #include "usb.hpp"
 #include "cpufreq.hpp"
+#include "smp.hpp"
 #include "power.hpp"
 #include "version.hpp"
 #include "oshell.hpp"
@@ -222,6 +223,7 @@ void cmd_fetch() {
     {
         char cpu[49]; sysinfo::cpu_name(cpu);
         add("CPU", cpu);
+        char c[24]; num(uint64_t(smp::count()), c); add("Cores", c, smp::count() > 1 ? " working" : " working (one)");
         const uint32_t mhz = cpufreq::current_mhz();
         if (mhz) { char m[24]; num(mhz, m); add("CPU speed", m, " MHz"); }
     }
@@ -1073,6 +1075,12 @@ void cmd_cpu(const char* arg) {
     else if (equals(arg, "fast")) cpufreq::set_mode(cpufreq::Mode::Fast);
     else if (equals(arg, "slow")) cpufreq::set_mode(cpufreq::Mode::Slow);
     else if (arg[0]) { console.print("Usage: cpu [auto|fast|slow]\n"); return; }
+    console.print("Cores working: ").dec(smp::count());
+    if (smp::count() > 1) {
+        console.print(" (core 2: busy ").dec(smp::busy_percent(1)).print("% now, ")
+               .dec(smp::work_seconds(1)).print(" s of work since start)");
+    } else if (smp::problem()) console.print(" (").print(smp::problem()).print(")");
+    console.print('\n');
     const cpufreq::Info i = cpufreq::info();
     if (!i.available) { console.print("CPU speed control: ").print(i.note).print('\n'); return; }
     console.print("CPU now ").dec(cpufreq::current_mhz()).print(" MHz, mode ")

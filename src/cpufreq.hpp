@@ -24,5 +24,6 @@ void tick(unsigned busy_percent);   // раз на секунду: вибрат�
 void set_mode(Mode m);
 Info info();
 uint32_t current_mhz();        // 0, якщо невідомо
+uint32_t control_value();      // значення для IA32_PERF_CTL (друге ядро повторює його) або 0
 
 } // namespace cpufreq

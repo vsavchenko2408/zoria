@@ -131,6 +131,8 @@ void tick(unsigned busy) {
     }
 }
 
+uint32_t control_value() { return g_available && g_current >= 0 ? uint32_t(g_control[g_current] & 0xFFFF) : 0; }
+
 void set_mode(Mode m) {
     g_mode = m;
     tick(m == Mode::Fast ? 100 : 0);

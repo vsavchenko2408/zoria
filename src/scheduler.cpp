@@ -3,6 +3,7 @@
 #include "lock.hpp"
 #include "cpu.hpp"
 #include "vmm.hpp"
+#include "smp.hpp"
 
 extern "C" void switch_context(uint64_t* save_rsp, uint64_t new_rsp);
 extern "C" void thread_trampoline();
@@ -16,8 +17,10 @@ constexpr uint64_t kStackSize = 32 * 1024;
 
 Thread* g_threads[kMaxThreads] = {};
 int g_count = 0;
-Thread* g_current = nullptr;
-Thread* g_idle = nullptr;
+Thread* g_cur[smp::kMaxCpus] = {};       // що виконує кожне ядро
+Thread* g_idle_of[smp::kMaxCpus] = {};   // простій кожного ядра
+#define g_current g_cur[smp::cpu()]
+#define g_idle g_idle_of[smp::cpu()]
 uint32_t g_next_id = 0;
 bool g_running = false;
 
@@ -34,7 +37,9 @@ void reap() {
     int w = 0;
     for (int r = 0; r < g_count; ++r) {
         Thread* t = g_threads[r];
-        if (t->state == State::Dead && t != g_current) {
+        bool running_somewhere = false;
+        for (int c = 0; c < smp::kMaxCpus; ++c) if (g_cur[c] == t) running_somewhere = true;
+        if (t->state == State::Dead && !running_somewhere) {
             if (t->on_reap) t->on_reap(t);   // наприклад, звільнити пам'ять програми
             delete[] t->stack;
             delete[] t->fpu_raw;
@@ -56,10 +61,12 @@ void schedule() {
     while (start < g_count && g_threads[start] != g_current) ++start;
 
     Thread* next = nullptr;
-    if (g_only) next = (g_only->state == State::Ready || g_only->state == State::Running) ? g_only : g_idle;   // заморозка
+    if (g_only) next = (smp::cpu() == 0 && (g_only->state == State::Ready || (g_only == g_current && g_only->state == State::Running))) ? g_only : g_idle;   // заморозка: лише головне ядро
     else for (int i = 1; i <= g_count; ++i) {
         Thread* t = g_threads[(start + i) % g_count];
-        if (t != g_idle && (t->state == State::Ready || (t == g_current && t->state == State::Running))) {
+        bool some_idle = false;
+        for (int c = 0; c < smp::kMaxCpus; ++c) if (g_idle_of[c] == t) some_idle = true;
+        if (!some_idle && (t->state == State::Ready || (t == g_current && t->state == State::Running))) {
             next = t;
             break;
         }
@@ -71,19 +78,23 @@ void schedule() {
 
     // Стек ядра для переривань з програми і адресний простір нового потоку.
     cpu::set_kernel_stack(next->kstack_top);
-    static uint64_t loaded_cr3 = 0;
     const uint64_t want = next->cr3 ? next->cr3 : vmm::kernel_cr3();
-    if (want != loaded_cr3) {
-        asm volatile("mov %0, %%cr3" : : "r"(want) : "memory");
-        loaded_cr3 = want;
-    }
+    asm volatile("mov %0, %%cr3" : : "r"(want) : "memory");
     if (prev->state == State::Running) prev->state = State::Ready;
     next->state = State::Running;
     g_current = next;
     asm volatile("fxsave64 (%0)" : : "r"(prev->fpu) : "memory");
     asm volatile("fxrstor64 (%0)" : : "r"(next->fpu) : "memory");
+    // Великий замок: скільки IrqGuard вкладено в цього потоку — зберігає він сам.
+    prev->lock_depth = (smp::g_on && g_big_lock.owner == smp::cpu()) ? g_big_lock.depth : 0;
     switch_context(&prev->rsp, next->rsp);
-    // Сюди потік prev повернеться, коли його знову оберуть.
+    // Сюди потік prev повернеться, коли його знову оберуть (можливо, вже на іншому ядрі).
+    // Замок тримає ядро, що перемкнуло на нас; глибина — та, з якою ми зупинялись.
+    Thread* me = g_current;
+    if (g_big_lock.owner == smp::cpu()) {
+        if (me->lock_depth > 0) g_big_lock.depth = me->lock_depth;
+        else { g_big_lock.depth = 1; big_lock_release(); }      // зупинявся без замка (ще до запуску другого ядра)
+    }
 }
 
 // Стан FPU/SSE кожного потоку: зберігаємо при кожному перемиканні (просто і надійно;
@@ -159,6 +170,30 @@ Thread* spawn(const char* name, EntryFn fn, void* arg, bool critical, uint64_t c
 }
 
 Thread* current() { return g_current; }
+bool is_idle() { return g_current == g_idle; }
+
+void schedule_from_tick() {
+    Thread* c = g_current;
+    if (c) { ++c->ticks_used; ++c->ticks_window; }
+    schedule();
+}
+
+// Друге ядро: поточний стек (з ap_main) стає його потоком-простоєм.
+void ap_enter(int cpu_index) {
+    IrqGuard guard;
+    Thread* old = g_idle_of[cpu_index];
+    if (old) old->state = State::Dead;           // попередній запуск (до сну)
+    auto* t = new Thread{};
+    t->id = g_next_id++;
+    copy_name(t->name, cpu_index == 1 ? "idle (core 2)" : "idle (core N)");
+    t->critical = true;
+    t->state = State::Running;
+    give_fpu_area(t);
+    t->kstack_top = 0;
+    g_idle_of[cpu_index] = t;
+    g_cur[cpu_index] = t;
+    if (g_count < kMaxThreads) g_threads[g_count++] = t;
+}
 
 void reap_dead() {
     IrqGuard guard;
@@ -184,6 +219,7 @@ void sleep_ms(uint64_t ms) {
 
 void exit() {
     asm volatile("cli");
+    big_lock_acquire();                          // не відпускаємо: перемикання передасть замок далі
     g_current->state = State::Dead;
     schedule();
     for (;;) asm volatile("hlt"); // сюди не повертаємось
@@ -227,7 +263,7 @@ int count() { return g_count; }
 const Thread* at(int index) { return index < g_count ? g_threads[index] : nullptr; }
 
 uint64_t idle_percent() {
-    return g_idle ? g_idle->ticks_last_window * 100 / timer::kHz : 100;
+    return g_idle_of[0] ? g_idle_of[0]->ticks_last_window * 100 / timer::kHz : 100;
 }
 
 } // namespace sched

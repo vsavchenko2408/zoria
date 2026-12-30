@@ -13,7 +13,9 @@ struct InterruptFrame {
 namespace cpu {
 
 void load_gdt();
+void load_gdt_for(int cpu_index);     // GDT і свій TSS для ядра cpu_index
 void load_idt();
+void load_idt_only();                 // лише lidt (таблицю вже заповнено) — для другого ядра
 void set_kernel_stack(uint64_t top);
 void enable_fpu();                     // дозволити FPU/SSE (для програм)   // TSS.rsp0: куди перейти зі стеку програми при перериванні
 

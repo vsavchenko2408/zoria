@@ -21,6 +21,7 @@
 #include "gm45.hpp"
 #include "cpufreq.hpp"
 #include "gui.hpp"
+#include "smp.hpp"
 #include <uacpi/sleep.h>
 
 extern "C" {
@@ -47,12 +48,13 @@ template <typename T> void put(uint64_t phys_base, const uint8_t* field, T v) {
 // Трамплін і його власні таблиці сторінок: нижні 2 МБ один-в-один (там трамплін) + верхня
 // половина ядра (туди стрибаємо). Таблиці мусять бути нижче 4 ГБ: CR3 пишеться в 32-бітному режимі.
 bool prepare_trampoline() {
-    if (g_tramp) return true;
+    static uint64_t pml4 = 0, pdpt = 0, pd = 0;
     const uint64_t low = pmm::low_page();
     const uint64_t size = uint64_t(tramp_end - tramp_start);
     if (!low || size > 4096) { g_problem = "no free memory below 1 MB for the wake-up code"; return false; }
-    const uint64_t pml4 = pmm::alloc_page_below(0x100000000ull), pdpt = pmm::alloc_page_below(0x100000000ull),
-                   pd = pmm::alloc_page_below(0x100000000ull);
+    if (!pml4) pml4 = pmm::alloc_page_below(0x100000000ull);
+    if (!pdpt) pdpt = pmm::alloc_page_below(0x100000000ull);
+    if (!pd) pd = pmm::alloc_page_below(0x100000000ull);
     if (!pml4 || !pdpt || !pd) { g_problem = "out of memory"; return false; }
     auto* t4 = pmm::phys_to_virt<uint64_t>(pml4);
     auto* t3 = pmm::phys_to_virt<uint64_t>(pdpt);
@@ -113,6 +115,14 @@ Mutex g_busy;
 
 } // namespace
 
+// Той самий трамплін запускає й друге ядро процесора (smp.cpp) — лише з іншою адресою переходу.
+unsigned long trampoline(unsigned long target) {
+    if (!prepare_trampoline()) return 0;
+    put<uint64_t>(g_tramp, tramp_efer, rdmsr(0xC0000080) & ~(1ull << 10));
+    put<uint64_t>(g_tramp, tramp_target, target);
+    return g_tramp;
+}
+
 bool supported() { return acpi::ready() && pmm::low_page() != 0; }
 const char* problem() { return g_problem; }
 int count() { return g_count; }
@@ -121,10 +131,9 @@ bool enter() {
     MutexGuard one(g_busy);
     g_problem = nullptr;
     if (!acpi::ready()) { g_problem = "ACPI is not ready"; return false; }
-    if (!prepare_trampoline()) return false;
-    put<uint64_t>(g_tramp, tramp_efer, rdmsr(0xC0000080) & ~(1ull << 10));   // EFER без біта LMA (лише читання)
-
     sched::freeze_others(true);
+    smp::park();                                     // друге ядро — зупинити (воно вимкнеться разом з процесором)
+    if (!trampoline(reinterpret_cast<uint64_t>(&suspend_resume64))) { smp::restart(); sched::freeze_others(false); return false; }
     for (int i = 0; i < ahci::disk_count(); ++i) ahci::disk(i)->flush();      // дані на диск до сну
     gm45::save_display();
     save_pci();
@@ -153,6 +162,7 @@ bool enter() {
         io::outb(0xA1, mask2);
         timer::init();
         uacpi_prepare_for_wake_from_sleep_state(UACPI_SLEEP_STATE_S3);
+        keyboard::ignore_for_a_moment();             // байти, що лежать у контролері з часу сну, — не натискання
         asm volatile("sti");
         uacpi_wake_from_sleep_state(UACPI_SLEEP_STATE_S3);
     }
@@ -169,6 +179,8 @@ bool enter() {
         sdhci::resume();
         ++g_count;
     }
+    smp::restart();                                  // друге ядро — знову до роботи
+    keyboard::ignore_for_a_moment();
     sched::freeze_others(false);
     gui::desktop.flush_all();
     return slept;
