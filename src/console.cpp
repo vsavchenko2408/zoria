@@ -39,7 +39,7 @@ void Console::resize() {
     if (!nc || !nr) return;
     // Нові клітинки — порожні.
     for (uint64_t r = 0; r < nr; ++r)
-        for (uint64_t c = (r < rows_ ? cols_ : 0); c < nc; ++c) cells_[r][c] = {' ', fg_};
+        for (uint64_t c = (r < rows_ ? cols_ : 0); c < nc; ++c) cells_[r][c] = {' ', fg_, bg_};
     // Курсор опинився нижче нового низу — прокрутити текст угору.
     if (row_ >= nr) {
         const uint64_t shift = row_ - nr + 1;
@@ -47,7 +47,7 @@ void Console::resize() {
         for (uint64_t r = 0; r + shift < rows_; ++r)
             for (uint64_t c = 0; c < w; ++c) cells_[r][c] = cells_[r + shift][c];
         for (uint64_t r = rows_ - shift; r < nr; ++r)
-            for (uint64_t c = 0; c < nc; ++c) cells_[r][c] = {' ', fg_};
+            for (uint64_t c = 0; c < nc; ++c) cells_[r][c] = {' ', fg_, bg_};
         row_ -= shift;
     }
     cols_ = nc;
@@ -106,7 +106,7 @@ bool Console::take_dirty(uint64_t& x, uint64_t& y, uint64_t& w, uint64_t& h) {
 void Console::clear() {
     view_ = 0;
     for (uint64_t r = 0; r < rows_; ++r)
-        for (uint64_t c = 0; c < cols_; ++c) cells_[r][c] = {' ', fg_};
+        for (uint64_t c = 0; c < cols_; ++c) cells_[r][c] = {' ', fg_, bg_};
     col_ = row_ = 0;
     if (fb_) {
         fb_->fill_rect(0, top_, fb_->width(), fb_->height() - top_, bg_);
@@ -117,7 +117,11 @@ void Console::clear() {
 void Console::draw_cell(uint64_t col, uint64_t row) {
     const Cell& cell = view_line(row)[col];
     fb_->draw_char(col * 8 * scale_, top_ + row * line_height() + scale_,
-                   cell.ch, cell.fg, bg_, scale_);
+                   cell.ch, cell.fg, cell.bg, scale_);
+    if (scale_ > 1 || line_height() > 8 * scale_) {             // проміжки між рядками — теж кольором тла клітинки
+        fb_->fill_rect(col * 8 * scale_, top_ + row * line_height(), 8 * scale_, scale_, cell.bg);
+        fb_->fill_rect(col * 8 * scale_, top_ + row * line_height() + 9 * scale_, 8 * scale_, scale_, cell.bg);
+    }
     mark(col * 8 * scale_, top_ + row * line_height(), 8 * scale_, line_height());
 }
 
@@ -127,7 +131,7 @@ void Console::redraw_all() {
     for (uint64_t r = 0; r < rows_; ++r) {
         const Cell* line = view_line(r);
         for (uint64_t c = 0; c < cols_; ++c)
-            if (line[c].ch != ' ') draw_cell(c, r);
+            if (line[c].ch != ' ' || line[c].bg.r != bg_.r || line[c].bg.g != bg_.g || line[c].bg.b != bg_.b) draw_cell(c, r);
     }
     if (view_ > 0) {                                        // смужка: скільки ще вгору
         const uint64_t h = fb_->height() - top_;
@@ -147,13 +151,13 @@ void Console::newline() {
     // Прокрутка: верхній рядок іде в історію, сітка зсувається на рядок вгору.
     if (hist_) {
         Cell* dst = hist_ + hist_next_ * kMaxCols;
-        for (uint64_t c = 0; c < kMaxCols; ++c) dst[c] = c < cols_ ? cells_[0][c] : Cell{' ', fg_};
+        for (uint64_t c = 0; c < kMaxCols; ++c) dst[c] = c < cols_ ? cells_[0][c] : Cell{' ', fg_, bg_};
         hist_next_ = (hist_next_ + 1) % kHistory;
         if (hist_count_ < kHistory) ++hist_count_;
     }
     for (uint64_t r = 1; r < rows_; ++r)
         for (uint64_t c = 0; c < cols_; ++c) cells_[r - 1][c] = cells_[r][c];
-    for (uint64_t c = 0; c < cols_; ++c) cells_[rows_ - 1][c] = {' ', fg_};
+    for (uint64_t c = 0; c < cols_; ++c) cells_[rows_ - 1][c] = {' ', fg_, bg_};
     row_ = rows_ - 1;
     if (fb_) redraw_all();
 }
@@ -179,7 +183,7 @@ Console& Console::print(char c) {
         }
         if (!fb_) return *this;
         if (col_ >= cols_) newline();
-        cells_[row_][col_] = {c, fg_};
+        cells_[row_][col_] = {c, fg_, cbg_};
         draw_cell(col_, row_);
         ++col_;
         return *this;
@@ -194,7 +198,7 @@ Console& Console::print(char c) {
     serial::put(c);
     if (!fb_) return *this;
     if (col_ >= cols_) newline();
-    cells_[row_][col_] = {c, fg_};
+    cells_[row_][col_] = {c, fg_, cbg_};
     draw_cell(col_, row_);
     ++col_;
     return *this;
@@ -205,7 +209,7 @@ void Console::backspace() {
     if (view_) back_to_live();
     if (col_ == 0) return;
     --col_;
-    cells_[row_][col_] = {' ', fg_};
+    cells_[row_][col_] = {' ', fg_, bg_};
     if (fb_) draw_cell(col_, row_);
     serial::put('\b'); serial::put(' '); serial::put('\b');
 }

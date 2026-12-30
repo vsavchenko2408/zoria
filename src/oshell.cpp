@@ -136,7 +136,7 @@ bool src_ls(Table& t, const char* arg) {
 }
 
 bool src_ps(Table& t) {
-    add_col(t, "id", Num); add_col(t, "name", Text); add_col(t, "state", Text); add_col(t, "cpu", Num); add_col(t, "time", Num);
+    add_col(t, "id", Num); add_col(t, "name", Text); add_col(t, "state", Text); add_col(t, "cpu", Num); add_col(t, "time", Num); add_col(t, "kind", Text);
     IrqGuard g;
     for (int i = 0; i < sched::count(); ++i) {
         const sched::Thread* th = sched::at(i);
@@ -149,6 +149,7 @@ bool src_ps(Table& t) {
         scopy(r->c[2].s, st, kTextLen);
         r->c[3].n = int64_t(th->ticks_last_window * 100 / timer::kHz);
         r->c[4].n = int64_t(th->ticks_used / timer::kHz);
+        scopy(r->c[5].s, th->critical ? "system" : "", kTextLen);   // системний потік не можна зупинити
     }
     return true;
 }
@@ -365,11 +366,17 @@ void show(const Table& t) {
         width[c] = chars(t.cols[c].name);
         for (int r = 0; r < t.nrows; ++r) { fmt_cell(t, t.rows[r], c, buf); const int w = chars(buf); if (w > width[c]) width[c] = w; }
     }
-    // Не влазить — звужуємо найширший текстовий стовпець.
-    for (;;) {
-        int total = 0;
+    // Не влазить — спершу тісніші проміжки, потім звужуємо найширший текстовий стовпець.
+    int gap = 2;
+    {
+        int total = 1;
         for (int c = 0; c < t.ncols; ++c) total += width[c] + 2;
-        if (total <= screen || screen <= 0) break;
+        if (total >= screen && screen > 0) gap = 1;
+    }
+    for (;;) {
+        int total = 1;                                       // відступ зліва
+        for (int c = 0; c < t.ncols; ++c) total += width[c] + gap;
+        if (total < screen || screen <= 0) break;            // "<": рядок на всю ширину перенісся б
         int widest = -1;
         for (int c = 0; c < t.ncols; ++c) if (t.cols[c].kind == Text && (widest < 0 || width[c] > width[widest])) widest = c;
         if (widest < 0 || width[widest] <= 6) break;
@@ -379,21 +386,47 @@ void show(const Table& t) {
         const int n = chars(s);
         if (right) for (int i = n; i < w; ++i) console.print(' ');
         int shown = 0;
+        const bool cut = n > w;
         for (const char* p = s; *p; ++p) {
-            if ((uint8_t(*p) & 0xC0) != 0x80) { if (shown == w) break; ++shown; }
+            if ((uint8_t(*p) & 0xC0) != 0x80) {
+                if (shown == w) break;
+                if (cut && shown == w - 1) { console.print('~'); ++shown; break; }   // обрізано
+                ++shown;
+            }
             console.print(*p);
         }
         if (!right) for (int i = shown; i < w; ++i) console.print(' ');
-        console.print("  ");
+        for (int i = 0; i < gap; ++i) console.print(' ');
     };
-    console.set_color(kAccent);
-    for (int c = 0; c < t.ncols; ++c) cell_out(t.cols[c].name, width[c], t.cols[c].kind != Text);
+    // Таблиця: заголовок на смужці, рядки через один трохи світліші, назви стовпців з великої літери.
+    const Color head_bg{52, 38, 32}, head_fg{255, 180, 90}, zebra{26, 29, 44}, plain{16, 18, 28};
+    int type_col = find_col(t, "type"), state_col = find_col(t, "state");
+    console.set_bg(head_bg);
+    console.set_color(head_fg);
+    console.print(' ');
+    for (int c = 0; c < t.ncols; ++c) {
+        char name[20]; scopy(name, t.cols[c].name, 20);
+        const bool shout = slen(name) <= 2;                 // "id" -> "ID", інакше лише перша велика
+        for (int k = 0; name[k] && (k == 0 || shout); ++k) if (name[k] >= 'a' && name[k] <= 'z') name[k] = char(name[k] - 32);
+        cell_out(name, width[c], t.cols[c].kind != Text);
+    }
+    console.reset_bg();
     console.print("\n");
-    console.set_color(kText);
     for (int r = 0; r < t.nrows; ++r) {
-        for (int c = 0; c < t.ncols; ++c) { fmt_cell(t, t.rows[r], c, buf); cell_out(buf, width[c], t.cols[c].kind != Text); }
+        console.set_bg((r & 1) ? zebra : plain);
+        const bool dir = type_col >= 0 && ieq(t.rows[r].c[type_col].s, "dir");
+        const bool run = state_col >= 0 && ieq(t.rows[r].c[state_col].s, "running");
+        console.print(' ');
+        for (int c = 0; c < t.ncols; ++c) {
+            console.set_color(c == 0 && dir ? kAccent : c == state_col && run ? Color{140, 230, 140}
+                              : t.cols[c].kind != Text ? Color{200, 200, 215} : kText);
+            fmt_cell(t, t.rows[r], c, buf);
+            cell_out(buf, width[c], t.cols[c].kind != Text);
+        }
+        console.reset_bg();
         console.print("\n");
     }
+    console.set_color(kText);
     if (t.truncated) { console.set_color(kDim); console.print("(only the first 1024 rows)\n"); console.set_color(kText); }
 }
 
@@ -413,6 +446,8 @@ bool handles(const char* line) {
     bool pipe = false;
     for (const char* p = line; *p; ++p) if (*p == '|') pipe = true;
     if (word_is(line, "nets", &r) || word_is(line, "mounts", &r)) return true;     // лише об'єктні
+    if (word_is(line, "ps", &r) && !*r) return true;                               // і без "|": усе одно таблиця
+    if (word_is(line, "ls", &r) && (!*r || *r != '-')) return true;
     return pipe && (word_is(line, "ls", &r) || word_is(line, "ps", &r));
 }
 

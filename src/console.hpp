@@ -10,6 +10,8 @@ public:
     void resize();   // поверхня змінила розмір: зберегти текст, підлаштувати сітку
 
     void set_color(Color fg) { fg_ = fg; }
+    void set_bg(Color bg) { cbg_ = bg; }   // тло наступних літер (таблиці); reset_bg — звичайне
+    void reset_bg() { cbg_ = bg_; }
     uint64_t columns() const { return cols_; }
     void clear();
     void backspace();
@@ -35,6 +37,7 @@ private:
     struct Cell {
         char ch;
         Color fg;
+        Color bg;
     };
     static constexpr uint64_t kMaxCols = 240, kMaxRows = 100;
 
@@ -54,6 +57,7 @@ private:
     unsigned scale_ = 1;
     Color fg_{220, 220, 220};
     Color bg_{16, 18, 28};
+    Color cbg_{16, 18, 28};                // тло, яким друкуємо зараз
     uint32_t utf8_cp_ = 0;                 // UTF-8: символ, що збирається з кількох байтів
     int utf8_need_ = 0;
     Cell* hist_ = nullptr;                 // kHistory x kMaxCols, кільце

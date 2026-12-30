@@ -977,6 +977,16 @@ void start_desktop(Framebuffer* screen) {
     gui::desktop.add_menu_item("Sleep", menu_sleep);
     gui::desktop.add_menu_item("Restart", menu_reboot);
     gui::desktop.add_menu_item("Power off", menu_poweroff);
+
+    using I = gui::Desktop::Icon;                     // значки на столі: подвійний клік відкриває
+    gui::desktop.add_icon("Terminal", I::Terminal, menu_terminal);
+    gui::desktop.add_icon("Files", I::Files, menu_files);
+    gui::desktop.add_icon("Web", I::Web, menu_web);
+    gui::desktop.add_icon("Code", I::Code, menu_code);
+    gui::desktop.add_icon("Paint", I::Paint, menu_paint);
+    gui::desktop.add_icon("Calculator", I::Calc, menu_calc);
+    gui::desktop.add_icon("Monitor", I::Monitor, menu_sysmon);
+    gui::desktop.add_icon("Settings", I::Settings, menu_settings);
     gui::desktop.set_network_popup(network_popup);
     gui::desktop.set_network_state(network_state);
     usbmsd::set_event_handler(stick_event);

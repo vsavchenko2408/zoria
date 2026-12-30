@@ -223,7 +223,7 @@ void cmd_fetch() {
     {
         char cpu[49]; sysinfo::cpu_name(cpu);
         add("CPU", cpu);
-        char c[24]; num(uint64_t(smp::count()), c); add("Cores", c, smp::count() > 1 ? " working" : " working (one)");
+        char c[24]; num(uint64_t(smp::count()), c); add("Cores", c);
         const uint32_t mhz = cpufreq::current_mhz();
         if (mhz) { char m[24]; num(mhz, m); add("CPU speed", m, " MHz"); }
     }

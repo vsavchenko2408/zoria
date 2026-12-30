@@ -141,10 +141,196 @@ void Desktop::init(Framebuffer* screen, const char* title) {
     flush_all();
 }
 
+// Фон: нічне небо з зорями, внизу праворуч — світанкове сяйво ("Зоря").
+// Рахується для кожного пікселя окремо, тож будь-який шматок можна перемалювати (під значком).
+void Desktop::paint_backdrop(int64_t x0, int64_t y0, int64_t w, int64_t h) {
+    const int64_t W = int64_t(wallpaper_.width()), H = int64_t(wallpaper_.height());
+    if (x0 < 0) { w += x0; x0 = 0; }
+    if (y0 < kTopBarH) { h -= kTopBarH - y0; y0 = kTopBarH; }
+    if (x0 + w > W) w = W - x0;
+    if (y0 + h > H) h = H - y0;
+    if (w <= 0 || h <= 0) return;
+    const Color top{22, 26, 58}, bottom{92, 42, 92}, glow{255, 150, 90};
+    const int64_t span = H - kTopBarH > 1 ? H - kTopBarH : 1;
+    const int64_t gx = W * 4 / 5, gy = H + H / 6, R = H * 3 / 4;   // центр сяйва — за нижнім краєм
+    const int64_t R2 = R * R;
+    for (int64_t y = y0; y < y0 + h; ++y) {
+        uint32_t* row = wallpaper_.row(uint64_t(y));
+        const int64_t t = (y - kTopBarH) * 256 / span;
+        const int64_t br = top.r + (bottom.r - top.r) * t / 256, bg = top.g + (bottom.g - top.g) * t / 256,
+                      bb = top.b + (bottom.b - top.b) * t / 256;
+        const int64_t dy = y - gy;
+        for (int64_t x = x0; x < x0 + w; ++x) {
+            int64_t r = br, g = bg, b = bb;
+            const int64_t dx = x - gx, d2 = dx * dx + dy * dy;
+            if (d2 < R2) {
+                const int64_t f = (R2 - d2) / (R2 / 256 + 1);       // 0..256
+                const int64_t a = f * f / 256 * 120 / 256;          // м'яко згасає до країв
+                r += (glow.r - r) * a / 256; g += (glow.g - g) * a / 256; b += (glow.b - b) * a / 256;
+            }
+            if (y < kTopBarH + span * 2 / 3) {                      // зорі — у верхній частині неба
+                uint32_t k = uint32_t(x) * 73856093u ^ uint32_t(y) * 19349663u;
+                k ^= k >> 13; k *= 0x5bd1e995u; k ^= k >> 15;
+                if (k % 1800 == 0) { const int64_t s = 150 + int64_t((k >> 20) % 100); r = g = s; b = s + 20 > 255 ? 255 : s + 20; }
+            }
+            row[x] = (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b);
+        }
+    }
+}
+
+namespace {
+
+// Плитка із заокругленими кутами.
+void round_tile(Framebuffer& fb, int64_t x, int64_t y, int64_t s, Color c) {
+    constexpr int64_t r = 8;
+    for (int64_t j = 0; j < s; ++j) {
+        int64_t inset = 0;
+        const int64_t e = j < r ? r - 1 - j : j >= s - r ? j - (s - r) : -1;
+        if (e >= 0) { while (inset < r && (r - inset) * (r - inset) + e * e > r * r) ++inset; }
+        // легкий градієнт: вгорі світліше
+        const Color cc{uint8_t(c.r + (255 - c.r) * (s - j) / (s * 6)), uint8_t(c.g + (255 - c.g) * (s - j) / (s * 6)),
+                       uint8_t(c.b + (255 - c.b) * (s - j) / (s * 6))};
+        fb.fill_rect(uint64_t(x + inset), uint64_t(y + j), uint64_t(s - 2 * inset), 1, cc);
+    }
+}
+
+void ring(Framebuffer& fb, int64_t cx, int64_t cy, int64_t r, int64_t th, Color c) {
+    for (int64_t y = -r; y <= r; ++y)
+        for (int64_t x = -r; x <= r; ++x) {
+            const int64_t d = x * x + y * y;
+            if (d <= r * r && d >= (r - th) * (r - th)) fb.put_pixel(uint64_t(cx + x), uint64_t(cy + y), c);
+        }
+}
+
+void disc(Framebuffer& fb, int64_t cx, int64_t cy, int64_t r, Color c) { ring(fb, cx, cy, r, r + 1, c); }
+
+void blend_rect(Framebuffer& fb, int64_t x, int64_t y, int64_t w, int64_t h, Color c, int a) {
+    for (int64_t j = y; j < y + h; ++j) {
+        if (j < 0 || j >= int64_t(fb.height())) continue;
+        uint32_t* row = fb.row(uint64_t(j));
+        for (int64_t i = x; i < x + w; ++i) {
+            if (i < 0 || i >= int64_t(fb.width())) continue;
+            const uint32_t p = row[i];
+            const int pr = int(p >> 16 & 255), pg = int(p >> 8 & 255), pb = int(p & 255);
+            row[i] = (uint32_t(pr + (c.r - pr) * a / 256) << 16) | (uint32_t(pg + (c.g - pg) * a / 256) << 8)
+                   | uint32_t(pb + (c.b - pb) * a / 256);
+        }
+    }
+}
+
+} // namespace
+
+constexpr int64_t kIconCellW = 96, kIconCellH = 90, kIconSize = 48;
+
+Rect Desktop::icon_cell(int i) const {
+    const int64_t per_col = (int64_t(wallpaper_.height()) - kTopBarH - 24) / kIconCellH;
+    const int64_t col = per_col > 0 ? i / per_col : 0, row = per_col > 0 ? i % per_col : i;
+    return Rect{16 + col * kIconCellW, kTopBarH + 16 + row * kIconCellH, kIconCellW, kIconCellH};
+}
+
+void Desktop::draw_icon(int i) {
+    const Rect cell = icon_cell(i);
+    paint_backdrop(cell.x, cell.y, cell.w, cell.h);
+    Framebuffer& fb = wallpaper_;
+    if (i == icon_sel_) blend_rect(fb, cell.x + 4, cell.y + 2, cell.w - 8, cell.h - 4, {255, 255, 255}, 50);
+    const int64_t x = cell.x + (cell.w - kIconSize) / 2, y = cell.y + 8, s = kIconSize;
+    blend_rect(fb, x + 2, y + 4, s, s, {0, 0, 0}, 70);             // тінь
+    const Color white{255, 255, 255};
+    switch (icons_[i].icon) {
+    case Icon::Terminal:
+        round_tile(fb, x, y, s, {34, 38, 54});
+        fb.fill_rect(uint64_t(x + 6), uint64_t(y + 6), uint64_t(s - 12), 4, {70, 76, 100});
+        fb.draw_text(uint64_t(x + 8), uint64_t(y + 18), ">_", {120, 240, 150}, 2);
+        break;
+    case Icon::Files:
+        round_tile(fb, x, y, s, {244, 176, 62});
+        fb.fill_rect(uint64_t(x + 8), uint64_t(y + 12), 14, 6, {200, 120, 30});
+        fb.fill_rect(uint64_t(x + 8), uint64_t(y + 17), uint64_t(s - 16), uint64_t(s - 26), {255, 214, 120});
+        fb.fill_rect(uint64_t(x + 8), uint64_t(y + 17), uint64_t(s - 16), 2, {255, 236, 180});
+        break;
+    case Icon::Web:
+        round_tile(fb, x, y, s, {56, 132, 226});
+        ring(fb, x + s / 2, y + s / 2, 16, 2, white);
+        fb.fill_rect(uint64_t(x + s / 2 - 15), uint64_t(y + s / 2), 30, 2, white);
+        fb.fill_rect(uint64_t(x + s / 2 - 12), uint64_t(y + s / 2 - 8), 24, 1, white);
+        fb.fill_rect(uint64_t(x + s / 2 - 12), uint64_t(y + s / 2 + 8), 24, 1, white);
+        fb.fill_rect(uint64_t(x + s / 2), uint64_t(y + s / 2 - 15), 2, 30, white);
+        break;
+    case Icon::Code:
+        round_tile(fb, x, y, s, {126, 92, 210});
+        fb.draw_text(uint64_t(x + 8), uint64_t(y + 16), "{}", white, 2);
+        break;
+    case Icon::Paint:
+        round_tile(fb, x, y, s, {232, 94, 122});
+        disc(fb, x + 16, y + 18, 6, {255, 230, 90});
+        disc(fb, x + 32, y + 18, 6, {120, 220, 255});
+        disc(fb, x + 24, y + 31, 6, {140, 240, 140});
+        break;
+    case Icon::Calc:
+        round_tile(fb, x, y, s, {72, 78, 96});
+        fb.fill_rect(uint64_t(x + 8), uint64_t(y + 7), uint64_t(s - 16), 9, {170, 230, 190});
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                fb.fill_rect(uint64_t(x + 8 + c * 11), uint64_t(y + 20 + r * 8), 9, 6, c == 2 && r == 2 ? Color{255, 160, 60} : Color{200, 204, 220});
+        break;
+    case Icon::Monitor:
+        round_tile(fb, x, y, s, {36, 156, 118});
+        for (int k = 0; k < 4; ++k) {
+            static const int hgt[4] = {12, 22, 16, 28};
+            fb.fill_rect(uint64_t(x + 9 + k * 8), uint64_t(y + s - 8 - hgt[k]), 6, uint64_t(hgt[k]), white);
+        }
+        break;
+    case Icon::Settings:
+        round_tile(fb, x, y, s, {108, 114, 132});
+        for (int k = 0; k < 8; ++k) {                                  // зубці
+            static const int ox[8] = {0, 11, 15, 11, 0, -11, -15, -11}, oy[8] = {-15, -11, 0, 11, 15, 11, 0, -11};
+            disc(fb, x + s / 2 + ox[k], y + s / 2 + oy[k], 4, white);
+        }
+        disc(fb, x + s / 2, y + s / 2, 12, white);
+        disc(fb, x + s / 2, y + s / 2, 5, {108, 114, 132});
+        break;
+    }
+    // Підпис по центру, з тінню для читабельності.
+    int n = 0; while (icons_[i].label[n]) ++n;
+    const int64_t tx = cell.x + (cell.w - n * 8) / 2, ty = y + s + 10;
+    fb.draw_text(uint64_t(tx + 1), uint64_t(ty + 1), icons_[i].label, {0, 0, 0}, 1);
+    fb.draw_text(uint64_t(tx), uint64_t(ty), icons_[i].label, {245, 240, 255}, 1);
+    invalidate(cell);
+}
+
+void Desktop::add_icon(const char* label, Icon icon, Action action) {
+    IrqGuard guard;
+    if (icon_count_ >= 12) return;
+    DeskIcon& d = icons_[icon_count_];
+    int k = 0;
+    for (; label[k] && k < 19; ++k) d.label[k] = label[k];
+    d.label[k] = 0;
+    d.icon = icon; d.action = action;
+    draw_icon(icon_count_++);
+}
+
+bool Desktop::icon_click(int64_t x, int64_t y) {
+    int hit = -1;
+    for (int i = 0; i < icon_count_; ++i) if (icon_cell(i).contains(x, y)) hit = i;
+    const uint64_t now = timer::ticks();
+    if (hit >= 0 && hit == icon_sel_ && now - icon_click_tick_ <= timer::kHz / 2) {   // подвійний клік — відкрити
+        defer(icons_[hit].action);
+        icon_click_tick_ = 0;
+        return true;
+    }
+    const int old = icon_sel_;
+    icon_sel_ = hit;
+    icon_click_tick_ = now;
+    if (old >= 0) draw_icon(old);
+    if (hit >= 0 && hit != old) draw_icon(hit);
+    return hit >= 0;
+}
+
 void Desktop::draw_background() {
     const int64_t w = wallpaper_.width(), h = wallpaper_.height();
-    wallpaper_.gradient_rect(0, kTopBarH, w, h - kTopBarH, {28, 32, 64}, {88, 40, 90});
+    paint_backdrop(0, kTopBarH, w, h - kTopBarH);
     wallpaper_.gradient_rect(0, 0, w, kTopBarH, {255, 160, 60}, {200, 70, 40});
+    for (int i = 0; i < icon_count_; ++i) draw_icon(i);
 }
 
 // Значок батареї: контур, "носик" і заливка за рівнем заряду.
@@ -544,6 +730,11 @@ void Desktop::draw_taskbar() {
 void Desktop::add(Window* w) {
     IrqGuard guard; // захист від втручання інших потоків
     if (count_ >= kMaxWindows) return;
+    {   // нове вікно — правіше від стовпця значків, якщо на екрані є місце
+        const Rect f = w->frame();
+        constexpr int64_t kIconsRight = 16 + kIconCellW + 8;
+        if (icon_count_ && f.x < kIconsRight && kIconsRight + f.w <= lw()) w->move_to(kIconsRight, f.y);
+    }
     windows_[count_++] = w;
     set_focus(w);
     invalidate(w->frame());
@@ -814,6 +1005,7 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
 
     if (left_now && !left_before) {                       // натиснули ліву кнопку
         Window* w = window_at(mx_, my_);
+        if (!w && my_ >= kTopBarH) icon_click(mx_, my_);   // порожній стіл — значки
         if (w) {
             raise(w);
             set_focus(w);

@@ -111,6 +111,9 @@ public:
     using Action = void (*)();
     using ActionArg = void (*)(int);
     void add_menu_item(const char* label, Action action);   // label == nullptr — роздільник
+    // Значки на робочому столі (подвійний клік — відкрити).
+    enum class Icon { Terminal, Files, Web, Code, Paint, Calc, Monitor, Settings };
+    void add_icon(const char* label, Icon icon, Action action);
     void defer(Action action);                              // виконати пізніше з update()
     void show(Window* w);                                   // показати (якщо сховане) і підняти
 
@@ -235,6 +238,14 @@ private:
     Deferred deferred_[kMaxDeferred] = {};
     int deferred_count_ = 0;
     Framebuffer wallpaper_;    // фон + верхня панель
+    struct DeskIcon { char label[20]; Icon icon; Action action; };
+    DeskIcon icons_[12];
+    int icon_count_ = 0, icon_sel_ = -1;
+    uint64_t icon_click_tick_ = 0;
+    Rect icon_cell(int i) const;
+    void paint_backdrop(int64_t x, int64_t y, int64_t w, int64_t h);   // фон без значків (будь-який шматок)
+    void draw_icon(int i);
+    bool icon_click(int64_t x, int64_t y);                // клік по порожньому столу: true, якщо по значку
     Window* windows_[kMaxWindows] = {};  // знизу вгору
     int count_ = 0;
     Window* focused_ = nullptr;
