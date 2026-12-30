@@ -931,7 +931,17 @@ void cmd_sound() {
     }
     console.print('\n');
     if (!i.ready) { console.print("  not working: ").print(i.problem ? i.problem : "?").print('\n'); return; }
-    console.print("  outputs: ").print(i.out_desc).print("\n  volume ").dec(uint64_t(hda::volume())).print("%  (volume N to change, beep to test)\n");
+    console.print("  outputs: ").print(i.out_desc).print("\n  volume ").dec(uint64_t(hda::volume())).print('%');
+    if (hda::muted()) console.print(" (muted)");
+    console.print("  (volume N to change, beep to test)\n");
+    const acpi::HotkeyInfo hk = acpi::hotkey_info();
+    console.print("  volume keys: ");
+    if (!hk.found) console.print("no ATK hotkey device (keys not supported yet)\n");
+    else {
+        console.print(hk.hid).print(hk.init_ok ? ", enabled" : ", INIT failed").print(", ").dec(hk.count).print(" key events");
+        if (hk.count) console.print(", last 0x").hex(hk.last, 2);
+        console.print('\n');
+    }
 }
 
 void cmd_volume(const char* arg) {

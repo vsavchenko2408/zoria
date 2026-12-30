@@ -36,4 +36,10 @@ bool set_backlight_percent(unsigned percent);
 unsigned backlight_percent();
 void print_backlight_levels();   // діагностика: brightness levels   // чи знайдено Embedded Controller
 
+// Fn-клавіші серії ThinkPad SL (гучність тощо): прошивка як у ASUS — пристрій ATK0100/ATK0101
+// надсилає ACPI-сповіщення з кодом клавіші (0x30 гучніше, 0x31 тихіше, 0x32 без звуку).
+void set_hotkey_handler(void (*fn)(uint32_t code));
+struct HotkeyInfo { bool found; const char* hid; bool init_ok; uint32_t count, last; };
+HotkeyInfo hotkey_info();
+
 } // namespace acpi

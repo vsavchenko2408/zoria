@@ -17,6 +17,7 @@
 #include "rtc.hpp"
 #include "usbmsd.hpp"
 #include "wifi.hpp"
+#include "hda.hpp"
 
 namespace apps {
 
@@ -812,6 +813,27 @@ bool clock_panel_click(int64_t x, int64_t y) {
 } // namespace
 
 // ---- Запуск робочого столу ---------------------------------------------------------
+// Клавіші гучності ThinkPad SL (сповіщення ATK від ACPI).
+void volume_key(uint32_t code) {
+    if (code != 0x30 && code != 0x31 && code != 0x32) return;
+    if (code == 0x32) hda::set_muted(!hda::muted());
+    else hda::set_volume(hda::volume() + (code == 0x30 ? 10 : -10));   // зміна гучності знімає "без звуку"
+    char text[32];
+    if (hda::muted()) {
+        const char* m = "Sound off (mute)";
+        int i = 0; for (; m[i]; ++i) text[i] = m[i]; text[i] = 0;
+    } else {
+        const int v = hda::volume();
+        int i = 0;
+        if (v >= 100) text[i++] = '1';
+        if (v >= 10) text[i++] = char('0' + (v / 10) % 10);
+        text[i++] = char('0' + v % 10);
+        text[i++] = '%'; text[i] = 0;
+    }
+    gui::desktop.notify("Volume", text);
+    if (!hda::muted()) hda::beep(880, 60);            // коротке "тук" — чутно, яка гучність
+}
+
 void start_desktop(Framebuffer* screen) {
     gui::desktop.init(screen, "v" ZORIA_VERSION);
     const int64_t sw = int64_t(screen->width()), sh = int64_t(screen->height());
@@ -831,6 +853,7 @@ void start_desktop(Framebuffer* screen) {
     gui::desktop.add_menu_item("Files", menu_files);
     gui::desktop.add_menu_item("Web", menu_web);
     gui::desktop.add_menu_item("Code editor", menu_code);
+    acpi::set_hotkey_handler(volume_key);
     gui::desktop.add_menu_item("Paint", menu_paint);
     gui::desktop.add_menu_item("Calculator", menu_calc);
     gui::desktop.add_menu_item(nullptr, nullptr);

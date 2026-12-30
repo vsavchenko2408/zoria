@@ -315,6 +315,41 @@ uacpi_status backlight_notify(uacpi_handle, uacpi_namespace_node*, uacpi_u64 val
     return UACPI_STATUS_OK;
 }
 
+// ---- Fn-клавіші через ATK (ThinkPad SL; так само у старих ASUS) ----
+void (*g_hotkey_fn)(uint32_t) = nullptr;
+uacpi_namespace_node* g_atk = nullptr;
+const char* g_atk_hid = nullptr;
+bool g_atk_init = false;
+volatile uint32_t g_hk_count = 0, g_hk_last = 0;
+
+uacpi_status atk_notify(uacpi_handle, uacpi_namespace_node*, uacpi_u64 value) {
+    g_hk_count = g_hk_count + 1;
+    g_hk_last = uint32_t(value);
+    if (g_hotkey_fn) g_hotkey_fn(uint32_t(value));
+    return UACPI_STATUS_OK;
+}
+
+void find_atk() {
+    static const char* const ids[] = {"ATK0101", "ATK0100"};
+    for (const char* id : ids) {
+        if (g_atk) break;
+        uacpi_find_devices(id, [](void* ctx, uacpi_namespace_node* n, uacpi_u32) {
+            if (!g_atk) { g_atk = n; g_atk_hid = static_cast<const char*>(ctx); }
+            return UACPI_ITERATION_DECISION_CONTINUE;
+        }, const_cast<char*>(id));
+    }
+    if (!g_atk) return;
+    uacpi_install_notify_handler(g_atk, atk_notify, nullptr);
+    // INIT(0) вмикає надсилання клавіш (так робить asus-laptop у Linux); у старих прошивках — без аргументу.
+    uacpi_object* arg = uacpi_object_create_integer(0);
+    if (arg) {
+        uacpi_object_array args{&arg, 1};
+        g_atk_init = uacpi_eval(g_atk, "INIT", &args, nullptr) == UACPI_STATUS_OK;
+        uacpi_object_unref(arg);
+    }
+    if (!g_atk_init) g_atk_init = uacpi_eval(g_atk, "INIT", nullptr, nullptr) == UACPI_STATUS_OK;
+}
+
 void find_backlight() {
     uacpi_namespace_for_each_child(uacpi_namespace_root(), [](void*, uacpi_namespace_node* n, uacpi_u32) {
         const uacpi_object_name name = uacpi_namespace_node_name(n);
@@ -389,6 +424,7 @@ void acpi_thread(void*) {
 
     cpufreq::init();   // таблиця частот процесора (_PDC + _PSS)
     find_backlight();
+    find_atk();
 
     g_status = "ready";
     g_ready = true;
@@ -487,5 +523,8 @@ bool ec_info(uint16_t& data_port, uint16_t& cmd_port) {
 bool reboot() {
     return g_ready && uacpi_reboot() == UACPI_STATUS_OK;
 }
+
+void set_hotkey_handler(void (*fn)(uint32_t)) { g_hotkey_fn = fn; }
+HotkeyInfo hotkey_info() { return HotkeyInfo{g_atk != nullptr, g_atk_hid, g_atk_init, g_hk_count, g_hk_last}; }
 
 } // namespace acpi

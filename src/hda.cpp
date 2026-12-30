@@ -57,6 +57,7 @@ uint8_t* g_queue;
 uint32_t g_q_head, g_q_len;
 uint32_t g_owner; uint64_t g_owner_seen;
 int g_volume = 70;
+bool g_muted = false;
 
 uint8_t  rd8(uint32_t r) { return g_mmio[r]; }
 uint16_t rd16(uint32_t r) { return *reinterpret_cast<volatile uint16_t*>(g_mmio + r); }
@@ -389,7 +390,7 @@ void sound_thread(void*) {
             }
             if (got) {
                 // гучність: квадрат (так чується рівніше), ціле множення
-                const int32_t vol = g_volume * g_volume;   // 0..10000
+                const int32_t vol = g_muted ? 0 : g_volume * g_volume;   // 0..10000
                 auto* s = reinterpret_cast<int16_t*>(chunk);
                 for (uint32_t i = 0; i < got / 2; ++i) s[i] = int16_t(int32_t(s[i]) * vol / 10000);
                 put_ring(g_wpos, chunk, got);
@@ -446,7 +447,9 @@ int16_t sine64(int i) {                                // синус, 64 кро�
 void start() { sched::spawn("sound", init_thread, nullptr, false); }
 bool ready() { return g_ready; }
 int volume() { return g_volume; }
-void set_volume(int v) { g_volume = v < 0 ? 0 : v > 100 ? 100 : v; }
+void set_volume(int v) { g_volume = v < 0 ? 0 : v > 100 ? 100 : v; g_muted = false; }
+bool muted() { return g_muted; }
+void set_muted(bool m) { g_muted = m; }
 
 int64_t write(const void* data, uint64_t len, uint32_t owner) {
     if (!g_ready) return -1;

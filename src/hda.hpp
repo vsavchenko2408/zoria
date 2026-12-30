@@ -16,6 +16,8 @@ int64_t write(const void* data, uint64_t len, uint32_t owner);
 int  volume();                        // 0..100
 void set_volume(int v);
 void beep(int hz, int ms);            // тон (синус) — для перевірки
+bool muted();
+void set_muted(bool m);
 
 // Для команди sound: що знайдено.
 struct Info {
