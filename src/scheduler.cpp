@@ -52,7 +52,8 @@ void reap() {
     g_count = w;
 }
 
-Thread* g_only = nullptr;                 // заморозка на час сну/пробудження
+Thread* g_only = nullptr;
+Thread* g_give = nullptr;                 // перше ядро віддає цей потік програми другому                 // заморозка на час сну/пробудження
 
 // Вибрати наступний потік по колу. Викликати з вимкненими перериваннями.
 void schedule() {
@@ -60,13 +61,19 @@ void schedule() {
     int start = 0;
     while (start < g_count && g_threads[start] != g_current) ++start;
 
+    Thread* const give = g_give;
+    g_give = nullptr;
     Thread* next = nullptr;
     if (g_only) next = (smp::cpu() == 0 && (g_only->state == State::Ready || (g_only == g_current && g_only->state == State::Running))) ? g_only : g_idle;   // заморозка: лише головне ядро
     else for (int i = 1; i <= g_count; ++i) {
         Thread* t = g_threads[(start + i) % g_count];
         bool some_idle = false;
         for (int c = 0; c < smp::kMaxCpus; ++c) if (g_idle_of[c] == t) some_idle = true;
-        if (!some_idle && (t->state == State::Ready || (t == g_current && t->state == State::Running))) {
+        // Код ядра виконується лише на першому ядрі (як на одноядерному комп'ютері — без нових гонок);
+        // друге бере тільки потоки, що зараз у коді програми.
+        const bool allowed = smp::cpu() == 0 || t->in_user;
+        if (t == give) continue;
+        if (!some_idle && allowed && (t->state == State::Ready || (t == g_current && t->state == State::Running))) {
             next = t;
             break;
         }
@@ -172,6 +179,12 @@ Thread* spawn(const char* name, EntryFn fn, void* arg, bool critical, uint64_t c
 Thread* current() { return g_current; }
 bool is_idle() { return g_current == g_idle; }
 
+// Новий потік починає не з кінця schedule(), а з thread_trampoline: замок, який передало
+// перемикання, треба відпустити тут (інакше потік тримав би його весь час роботи).
+extern "C" void thread_started() {
+    if (smp::g_on && g_big_lock.owner == smp::cpu()) { g_big_lock.depth = 1; big_lock_release(); }
+}
+
 void schedule_from_tick() {
     Thread* c = g_current;
     if (c) { ++c->ticks_used; ++c->ticks_window; }
@@ -206,6 +219,16 @@ void freeze_others(bool on) { IrqGuard g; g_only = on ? g_current : nullptr; }
 void yield() {
     IrqGuard guard;
     schedule();
+}
+
+void kicked() { schedule(); }
+
+void to_first_core() {
+    Thread* t = g_current;
+    if (!t) return;
+    t->in_user = false;
+    if (smp::cpu() != 0) smp::kick(0);             // хай перше ядро одразу підхопить
+    while (smp::cpu() != 0) yield();               // друге ядро цей потік більше не візьме — перше підхопить
 }
 
 void sleep_ms(uint64_t ms) {
@@ -255,6 +278,14 @@ void on_tick() {
     for (int i = 0; i < g_count; ++i) {
         Thread* t = g_threads[i];
         if (t->state == State::Sleeping && now >= t->wake_tick) t->state = State::Ready;
+    }
+    // Друге ядро простоює, а тут — код програми: віддати його туди.
+    Thread* c = g_current;
+    if (smp::count() > 1 && c && c->in_user && g_cur[1] && g_cur[1] == g_idle_of[1] && !g_only) {
+        g_give = c;                                // schedule() пропустить його й одразу забуде
+        smp::kick(1);                              // друге ядро візьме, щойно ми відпустимо замок
+        schedule();
+        return;
     }
     schedule(); // витіснення: час поточного потоку вийшов
 }

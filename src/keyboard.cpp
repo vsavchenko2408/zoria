@@ -80,7 +80,16 @@ void init() {
 // переривання IRQ1 і такт клавіатури, а саму клавіатуру — розбудити.
 void ignore_for_a_moment() { g_ignore_until = timer::ticks() + timer::kHz / 3; }
 
+void reinit_locked();
+
 void reinit() {
+    uint64_t flags;
+    asm volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");   // відповідь 0xFA — нам, а не обробнику IRQ1
+    reinit_locked();
+    if (flags & 0x200) asm volatile("sti");
+}
+
+void reinit_locked() {
     auto wait_write = [] { for (int i = 0; i < 100000 && (io::inb(STATUS) & 2); ++i) {} };
     auto wait_read = [] { for (int i = 0; i < 100000; ++i) if (io::inb(STATUS) & 1) return true; return false; };
     for (int i = 0; i < 32 && (io::inb(STATUS) & 1); ++i) io::inb(DATA);

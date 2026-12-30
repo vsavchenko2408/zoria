@@ -1,3 +1,3 @@
 // Номер версії Зорі — в одному місці.
 #pragma once
-#define ZORIA_VERSION "0.39"
+#define ZORIA_VERSION "0.40"

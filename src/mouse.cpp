@@ -47,7 +47,20 @@ unsigned g_index = 0;
 
 } // namespace
 
+bool init_locked();
+
 bool init() {
+    // Без переривань: інакше обробник IRQ12 забере відповіді миші (0xFA) на наші команди
+    // (так було після сну — при старті переривання ще вимкнені).
+    uint64_t flags;
+    asm volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+    g_index = 0;
+    const bool ok = init_locked();
+    if (flags & 0x200) asm volatile("sti");
+    return ok;
+}
+
+bool init_locked() {
     controller_cmd(0xA8);                 // увімкнути другий (aux) порт контролера
 
     controller_cmd(0x20);                 // прочитати байт конфігурації

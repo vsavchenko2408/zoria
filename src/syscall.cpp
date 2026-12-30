@@ -3,6 +3,7 @@
 #include "hda.hpp"
 #include "wifi.hpp"
 #include "syscall.hpp"
+#include "smp.hpp"
 #include "process.hpp"
 #include "userwin.hpp"
 #include "shell.hpp"
@@ -218,7 +219,24 @@ int64_t sys_listdir(proc::Process* p, uint64_t path_ptr, uint64_t buf, uint64_t 
 
 } // namespace
 
+void dispatch_body(InterruptFrame* f);
+
+// Системний виклик: код ядра — лише на першому ядрі. Програма з другого ядра переходить
+// на перше на час виклику, а після нього знову може працювати будь-де.
 void dispatch(InterruptFrame* f) {
+    // Прості виклики, що лише читають лічильники, — прямо тут, на будь-якому ядрі.
+    if (f->rax == SYS_UPTIME) { f->rax = timer::ticks() * 1000 / timer::kHz; return; }
+    if (f->rax == SYS_GETPID) { f->rax = sched::current()->id; return; }
+    if (f->rax == SYS_TIME && smp::cpu() != 0) {
+        if (const uint32_t t = rtc::recent_unix_time()) { f->rax = t; return; }
+    }
+    sched::to_first_core();
+    dispatch_body(f);
+    asm volatile("cli");
+    if (sched::Thread* t = sched::current()) t->in_user = true;
+}
+
+void dispatch_body(InterruptFrame* f) {
     proc::Process* p = proc::current();
     if (!p) { f->rax = uint64_t(E_FAIL); return; }
     asm volatile("sti");   // системний виклик може бути довгим — таймер має працювати

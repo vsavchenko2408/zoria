@@ -8,6 +8,7 @@
 #include "scheduler.hpp"
 #include "block.hpp"
 #include "fatfs.hpp"
+#include "exfat.hpp"
 #include "ext2fs.hpp"
 #include "vfs.hpp"
 #include "lock.hpp"
@@ -220,10 +221,11 @@ const char* g_why = "";
 bool try_mount(BlockDevice* part, int number) {
     vfs::FileSystem* fs = FatFs::try_mount(part);
     if (!fs) fs = Ext2Fs::try_mount(part);
+    if (!fs) fs = ExFatFs::try_mount(part);          // картки від 64 ГБ — лише читання
     if (!fs) {
         uint8_t b[512];
         if (part->read(0, 1, b)) {
-            if (b[3] == 'E' && b[4] == 'X' && b[5] == 'F' && b[6] == 'A' && b[7] == 'T') g_why = ", exFAT: not yet";
+            if (b[3] == 'E' && b[4] == 'X' && b[5] == 'F' && b[6] == 'A' && b[7] == 'T') g_why = ", exFAT: cannot read";
             if (b[3] == 'N' && b[4] == 'T' && b[5] == 'F' && b[6] == 'S') g_why = ", NTFS: not supported";
         }
         return false;

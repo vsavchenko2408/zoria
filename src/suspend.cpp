@@ -22,6 +22,7 @@
 #include "cpufreq.hpp"
 #include "gui.hpp"
 #include "smp.hpp"
+#include "serial.hpp"
 #include <uacpi/sleep.h>
 
 extern "C" {
@@ -80,12 +81,23 @@ bool prepare_trampoline() {
 
 // Конфігурація PCI: після сну адреси регістрів пристроїв можуть скинутися.
 struct PciSave { uint8_t bus, dev, fn; uint32_t regs[16]; };
+// Міст LPC (ISA): вище 64-го байта — адреса регістрів ACPI, номер IRQ для SCI, маршрути PIRQ.
+// Прошивка після сну не завжди їх повертає, а без них не приходять події ACPI (кнопка живлення, кришка).
+struct LpcSave { bool have; uint8_t bus, dev, fn; uint32_t regs[48]; };
+LpcSave g_lpc{};
 constexpr int kMaxPci = 64;
 PciSave g_pci[kMaxPci];
 int g_pci_count = 0;
 
+void slog_hex(const char* m, uint32_t a, uint32_t b, uint32_t c) {
+    auto hx = [](uint32_t v) { for (int i = 28; i >= 0; i -= 4) serial::put("0123456789abcdef"[(v >> i) & 15]); serial::put(' '); };
+    for (; *m; ++m) serial::put(*m);
+    hx(a); hx(b); hx(c); serial::put('\n');
+}
+
 void save_pci() {
     g_pci_count = 0;
+    g_lpc.have = false;
     for (uint16_t bus = 0; bus < 256; ++bus)
         for (uint8_t dev = 0; dev < 32; ++dev)
             for (uint8_t fn = 0; fn < 8; ++fn) {
@@ -95,6 +107,10 @@ void save_pci() {
                     PciSave& s = g_pci[g_pci_count++];
                     s.bus = uint8_t(bus); s.dev = dev; s.fn = fn;
                     for (int r = 0; r < 16; ++r) s.regs[r] = pci::read32(uint8_t(bus), dev, fn, uint8_t(r * 4));
+                    if (bus == 0 && (s.regs[2] >> 16) == 0x0601 && !g_lpc.have) {
+                        g_lpc.have = true; g_lpc.bus = 0; g_lpc.dev = dev; g_lpc.fn = fn;
+                        for (int r = 0; r < 48; ++r) g_lpc.regs[r] = pci::read32(0, dev, fn, uint8_t(0x40 + r * 4));
+                    }
                 }
                 if (fn == 0 && !(pci::read32(uint8_t(bus), dev, 0, 0x0C) & 0x00800000)) break;
             }
@@ -109,6 +125,15 @@ void restore_pci() {
         }
         pci::write32(s.bus, s.dev, s.fn, 0x04, s.regs[1] & 0xFFFF);
     }
+    if (g_lpc.have)
+        for (int r = 0; r < 48; ++r) {
+            const uint8_t off = uint8_t(0x40 + r * 4);
+            const uint32_t now = pci::read32(0, g_lpc.dev, g_lpc.fn, off);
+            if (now != g_lpc.regs[r]) {
+                slog_hex("[s3] lpc reg ", off, now, g_lpc.regs[r]);
+                pci::write32(0, g_lpc.dev, g_lpc.fn, off, g_lpc.regs[r]);
+            }
+        }
 }
 
 Mutex g_busy;
@@ -127,22 +152,29 @@ bool supported() { return acpi::ready() && pmm::low_page() != 0; }
 const char* problem() { return g_problem; }
 int count() { return g_count; }
 
+namespace { void slog(const char* m) { for (; *m; ++m) serial::put(*m); serial::put('\n'); } }
+
 bool enter() {
     MutexGuard one(g_busy);
     g_problem = nullptr;
     if (!acpi::ready()) { g_problem = "ACPI is not ready"; return false; }
     sched::freeze_others(true);
+    slog("[s3] park");
     smp::park();                                     // друге ядро — зупинити (воно вимкнеться разом з процесором)
     if (!trampoline(reinterpret_cast<uint64_t>(&suspend_resume64))) { smp::restart(); sched::freeze_others(false); return false; }
+    slog("[s3] flush");
     for (int i = 0; i < ahci::disk_count(); ++i) ahci::disk(i)->flush();      // дані на диск до сну
+    slog("[s3] savedisp");
     gm45::save_display();
     save_pci();
     const uint8_t mask1 = io::inb(0x21), mask2 = io::inb(0xA1);
+    const uint8_t elcr1 = io::inb(0x4D0), elcr2 = io::inb(0x4D1);   // які IRQ "за рівнем" (SCI ACPI) — після сну скидається
 
     bool slept = false;
     if (uacpi_set_waking_vector(g_tramp, 0) != UACPI_STATUS_OK) g_problem = "cannot set the wake-up address";
     else if (uacpi_prepare_for_sleep_state(UACPI_SLEEP_STATE_S3) != UACPI_STATUS_OK) g_problem = "this computer does not support sleep (S3)";
     else {
+    slog("[s3] S3");
         asm volatile("cli");
         if (suspend_save() == 0) {
             asm volatile("wbinvd" ::: "memory");      // кеш процесора — у пам'ять: він зникне
@@ -153,6 +185,7 @@ bool enter() {
             slept = true;                             // прокинулися через трамплін
         }
         // ---- Процесор ----
+    slog("[s3] woke");
         cpu::load_gdt();
         cpu::load_idt();
         cpu::enable_fpu();
@@ -160,6 +193,8 @@ bool enter() {
         pic::init();
         io::outb(0x21, mask1);
         io::outb(0xA1, mask2);
+        io::outb(0x4D0, elcr1);
+        io::outb(0x4D1, elcr2);
         timer::init();
         uacpi_prepare_for_wake_from_sleep_state(UACPI_SLEEP_STATE_S3);
         keyboard::ignore_for_a_moment();             // байти, що лежать у контролері з часу сну, — не натискання
@@ -169,6 +204,7 @@ bool enter() {
 
     if (slept) {
         // ---- Пристрої: усе, що вимикалось ----
+    slog("[s3] devices");
         keyboard::reinit();
         mouse::init();
         gm45::restore_display();
@@ -177,10 +213,13 @@ bool enter() {
         hda::resume();
         usb::resume();
         sdhci::resume();
+        acpi::after_wake();
         ++g_count;
     }
+    slog("[s3] restart");
     smp::restart();                                  // друге ядро — знову до роботи
     keyboard::ignore_for_a_moment();
+    slog("[s3] unfreeze");
     sched::freeze_others(false);
     gui::desktop.flush_all();
     return slept;

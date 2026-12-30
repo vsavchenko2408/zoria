@@ -1,5 +1,8 @@
 #include "version.hpp"
 #include "apps.hpp"
+#include "sysinfo.hpp"
+#include "keyboard.hpp"
+#include "smp.hpp"
 #include "perms.hpp"
 #include "cpufreq.hpp"
 #include "power.hpp"
@@ -306,10 +309,12 @@ namespace {
 
 class SettingsWindow : public gui::Window {
 public:
-    static constexpr int64_t kW = 440, kH = 382;
+    static constexpr int64_t kW = 660, kH = 420, kSideW = 192;
+    enum Page { PDisplay, PPower, PSound, PNetwork, PKeyboard, PStartup, PAbout, kPages };
     SettingsWindow(int64_t x, int64_t y) : Window("Settings", x, y, kW, kH, true) { refresh(); }
 
     void refresh();
+    void open_page(int p) { page_ = p; refresh(); }
     void on_second() override { if (visible) refresh(); }
     bool take_dirty(gui::Rect& r) override {
         if (!dirty_) return false;
@@ -320,8 +325,13 @@ public:
     void on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_t) override;
 
 private:
-    struct Button { int64_t x, y, w, h; const char* label; gui::Desktop::Action action; };
-    void button(const Button& b, bool active);
+    struct Button { int64_t x, y, w, h; gui::Desktop::Action action; };
+    // Кнопка: малює й запам'ятовує, куди клікати (список будується щоразу при малюванні).
+    void button(int64_t x, int64_t y, int64_t w, int64_t h, const char* label, bool active, gui::Desktop::Action a);
+    void heading(int64_t y, const char* text);
+    Button buttons_[32];
+    int nbuttons_ = 0;
+    int page_ = PDisplay;
 };
 
 SettingsWindow* g_settings = nullptr;
@@ -333,6 +343,16 @@ void cpu_auto()    { cpufreq::set_mode(cpufreq::Mode::Auto); settings_changed();
 void cpu_fast()    { cpufreq::set_mode(cpufreq::Mode::Fast); settings_changed(); }
 void cpu_slow()    { cpufreq::set_mode(cpufreq::Mode::Slow); settings_changed(); }
 void dim_toggle()  { power::set_dim_enabled(!power::dim_enabled()); settings_changed(); }
+void vol_down()    { hda::set_volume(hda::volume() > 5 ? hda::volume() - 5 : 0); save_autostart(); settings_changed(); }
+void vol_up()      { hda::set_volume(hda::volume() + 5 > 100 ? 100 : hda::volume() + 5); save_autostart(); settings_changed(); }
+void vol_mute()    { hda::set_muted(!hda::muted()); settings_changed(); }
+void vol_test()    { hda::beep(660, 200); }
+void lid_on()      { g_lid_sleep = true; save_autostart(); settings_changed(); }
+void lid_off()     { g_lid_sleep = false; save_autostart(); settings_changed(); }
+void kbd_en()      { keyboard::set_layout(0); settings_changed(); }
+void kbd_uk()      { keyboard::set_layout(1); settings_changed(); }
+void wifi_scan()   { wifi::request_scan(); settings_changed(); }
+void sleep_btn()   { request_sleep(); }
 template <int S> void set_scale() {
     g_scale = S;
     gui::desktop.set_scale(S);
@@ -344,105 +364,167 @@ template <int I> void auto_toggle() {
     save_autostart();
     settings_changed();
 }
+template <int P> void settings_page() { g_settings->open_page(P); gui::desktop.show(g_settings); }
 
-const struct { int64_t x, y, w, h; const char* label; void (*action)(); } kButtons[] = {
-    {200, 14, 40, 32, "-", bright_down},
-    {380, 14, 40, 32, "+", bright_up},
-    {200, 76, 72, 32, "Auto", cpu_auto},
-    {276, 76, 72, 32, "Fast", cpu_fast},
-    {352, 76, 72, 32, "Slow", cpu_slow},
-    {200, 150, 64, 32, "On", dim_toggle},
-    {200, 198, 72, 32, "75%", set_scale<75>},
-    {276, 198, 72, 32, "100%", set_scale<100>},
-    {352, 198, 72, 32, "125%", set_scale<125>},
-    {16, 288, 80, 28, "", auto_toggle<0>},
-    {100, 288, 80, 28, "", auto_toggle<1>},
-    {184, 288, 80, 28, "", auto_toggle<2>},
-    {268, 288, 80, 28, "", auto_toggle<3>},
-    {352, 288, 80, 28, "", auto_toggle<4>},
-};
+constexpr const char* kPageNames[SettingsWindow::kPages] = {"Display", "Power", "Sound", "Network", "Keyboard", "Startup", "About"};
+constexpr gui::Desktop::Icon kPageIcons[SettingsWindow::kPages] = {
+    gui::Desktop::Icon::Display, gui::Desktop::Icon::Power, gui::Desktop::Icon::Sound, gui::Desktop::Icon::Network,
+    gui::Desktop::Icon::Keyboard, gui::Desktop::Icon::Startup, gui::Desktop::Icon::Info};
+using PageAction = void (*)();
+constexpr PageAction kPageOpen[SettingsWindow::kPages] = {
+    settings_page<0>, settings_page<1>, settings_page<2>, settings_page<3>, settings_page<4>, settings_page<5>, settings_page<6>};
 
-void SettingsWindow::button(const Button& b, bool active) {
+void SettingsWindow::button(int64_t x, int64_t y, int64_t w, int64_t h, const char* label, bool active, gui::Desktop::Action a) {
     Framebuffer& c = content();
-    c.fill_rect(b.x, b.y, b.w, b.h, active ? Color{255, 140, 60} : Color{70, 64, 96});
+    c.fill_rect(x, y, w, h, active ? Color{255, 140, 60} : Color{70, 64, 96});
     uint64_t n = 0;
-    while (b.label[n]) ++n;
-    c.draw_text(b.x + (b.w - int64_t(n) * 16) / 2, b.y + 8, b.label, {255, 255, 255}, 2);
+    while (label[n]) ++n;
+    const unsigned sc = int64_t(n) * 16 + 8 <= w ? 2 : 1;
+    c.draw_text(x + (w - int64_t(n) * 8 * sc) / 2, y + (h - 8 * int64_t(sc)) / 2, label, {255, 255, 255}, sc);
+    if (a && nbuttons_ < 32) buttons_[nbuttons_++] = {x, y, w, h, a};
+}
+
+void SettingsWindow::heading(int64_t y, const char* text) {
+    content().draw_text(kSideW + 20, y, text, {200, 205, 225}, 2);
 }
 
 void SettingsWindow::refresh() {
     Framebuffer& c = content();
-    const Color label{200, 205, 225}, dim{140, 140, 170};
+    const Color dim{150, 146, 180}, text{220, 218, 240};
+    nbuttons_ = 0;
     c.fill({30, 28, 44});
 
-    // Яскравість: [-] смужка [+]
-    c.draw_text(16, 22, "Brightness", label, 2);
-    const bool have_bl = power::backlight_method() != power::Backlight::None;
-    if (have_bl) {
-        const unsigned pct = power::brightness();
-        button({200, 14, 40, 32, "-", nullptr}, false);
-        button({380, 14, 40, 32, "+", nullptr}, false);
-        c.fill_rect(248, 26, 124, 8, {50, 54, 76});
-        c.fill_rect(248, 26, 124 * pct / 100, 8, {255, 190, 80});
-        Text t; t << uint64_t(pct) << "%";
-        c.draw_text(248, 40, t.c_str(), dim, 1);
-    } else {
-        c.draw_text(200, 22, "not available", dim, 2);
+    // Бічна панель сторінок.
+    c.fill_rect(0, 0, kSideW, kH, {24, 22, 36});
+    for (int p = 0; p < kPages; ++p) {
+        const int64_t y = 10 + p * 44;
+        const bool on = p == page_;
+        if (on) { c.fill_rect(6, y, kSideW - 12, 40, {74, 62, 108}); c.fill_rect(6, y, 3, 40, {255, 140, 60}); }
+        gui::draw_icon_small(c, 16, y + 6, 28, kPageIcons[p], on ? Color{74, 62, 108} : Color{24, 22, 36});
+        c.draw_text(54, y + 12, kPageNames[p], on ? Color{255, 255, 255} : text, 2);
+        if (nbuttons_ < 32) buttons_[nbuttons_++] = {6, y, kSideW - 12, 40, kPageOpen[p]};
     }
+    const int64_t X = kSideW + 20, B = kSideW + 200;   // підпис / елементи керування
+    c.draw_text(X, 14, kPageNames[page_], {255, 180, 110}, 2);
+    c.fill_rect(X, 36, kW - X - 20, 1, {70, 64, 96});
 
-    // Частота процесора.
-    c.draw_text(16, 84, "CPU speed", label, 2);
-    const cpufreq::Info ci = cpufreq::info();
-    if (ci.available) {
-        button({200, 76, 72, 32, "Auto", nullptr}, ci.mode == cpufreq::Mode::Auto);
-        button({276, 76, 72, 32, "Fast", nullptr}, ci.mode == cpufreq::Mode::Fast);
-        button({352, 76, 72, 32, "Slow", nullptr}, ci.mode == cpufreq::Mode::Slow);
-        Text t; t << "now " << uint64_t(cpufreq::current_mhz()) << " MHz";
-        c.draw_text(200, 116, t.c_str(), dim, 1);
-    } else {
-        c.draw_text(200, 84, "not available", dim, 2);
+    switch (page_) {
+    case PDisplay: {
+        heading(62, "Brightness");
+        if (power::backlight_method() != power::Backlight::None) {
+            const unsigned pct = power::brightness();
+            button(B, 54, 40, 32, "-", false, bright_down);
+            c.fill_rect(B + 48, 66, 140, 8, {50, 54, 76});
+            c.fill_rect(B + 48, 66, 140 * pct / 100, 8, {255, 190, 80});
+            button(B + 196, 54, 40, 32, "+", false, bright_up);
+            Text t; t << uint64_t(pct) << "%";
+            c.draw_text(B + 48, 80, t.c_str(), dim, 1);
+        } else c.draw_text(B, 62, "not available", dim, 2);
+        heading(122, "Screen size");
+        const int sc = gui::desktop.scale();
+        button(B, 114, 72, 32, "75%", sc == 75, set_scale<75>);
+        button(B + 80, 114, 72, 32, "100%", sc == 100, set_scale<100>);
+        button(B + 160, 114, 72, 32, "125%", sc == 125, set_scale<125>);
+        heading(182, "Dim screen");
+        button(B, 174, 72, 32, power::dim_enabled() ? "On" : "Off", power::dim_enabled(), dim_toggle);
+        c.draw_text(B + 84, 184, "after 1 minute idle, on battery", dim, 1);
+        break;
     }
-
-    // Затемнення екрана.
-    c.draw_text(16, 158, "Dim screen", label, 2);
-    button({200, 150, 64, 32, power::dim_enabled() ? "On" : "Off", nullptr}, power::dim_enabled());
-    c.draw_text(276, 154, "after 1 min idle", dim, 1);
-    c.draw_text(276, 166, "on battery", dim, 1);
-
-    // Розмір усього на екрані.
-    c.draw_text(16, 206, "Screen size", label, 2);
-    const int sc = gui::desktop.scale();
-    button({200, 198, 72, 32, "75%", nullptr}, sc == 75);
-    button({276, 198, 72, 32, "100%", nullptr}, sc == 100);
-    button({352, 198, 72, 32, "125%", nullptr}, sc == 125);
-
-    // Автозапуск: кожна кнопка вмикає/вимикає програму після старту.
-    c.draw_text(16, 258, "Start at boot", label, 2);
-    c.draw_text(232, 262, g_config_dir[0] ? "(saved on disk)" : "(no disk: not saved)", dim, 1);
-    for (int i = 0; i < kAutoCount; ++i) {
-        const int64_t x = 16 + i * 84;
-        c.fill_rect(x, 288, 80, 28, g_auto[i].on ? Color{255, 140, 60} : Color{70, 64, 96});
-        uint64_t n = 0;
-        while (g_auto[i].label[n]) ++n;
-        c.draw_text(x + (80 - int64_t(n) * 8) / 2, 298, g_auto[i].label, {255, 255, 255}, 1);
+    case PPower: {
+        heading(62, "CPU speed");
+        const cpufreq::Info ci = cpufreq::info();
+        if (ci.available) {
+            button(B, 54, 72, 32, "Auto", ci.mode == cpufreq::Mode::Auto, cpu_auto);
+            button(B + 80, 54, 72, 32, "Fast", ci.mode == cpufreq::Mode::Fast, cpu_fast);
+            button(B + 160, 54, 72, 32, "Slow", ci.mode == cpufreq::Mode::Slow, cpu_slow);
+            Text t; t << "now " << uint64_t(cpufreq::current_mhz()) << " MHz, " << uint64_t(smp::count()) << " cores working";
+            c.draw_text(B, 94, t.c_str(), dim, 1);
+        } else c.draw_text(B, 62, "not available", dim, 2);
+        heading(134, "Closing lid");
+        button(B, 126, 112, 32, "Sleep", g_lid_sleep, lid_on);
+        button(B + 120, 126, 112, 32, "Nothing", !g_lid_sleep, lid_off);
+        heading(194, "Sleep now");
+        button(B, 186, 112, 32, "Sleep", false, sleep_btn);
+        c.draw_text(B + 124, 196, "wake: power button", dim, 1);
+        acpi::Battery b;
+        if (acpi::battery(b) && b.design && b.full <= b.design) {
+            heading(254, "Battery health");
+            Text h; h << uint64_t(b.full) * 100 / b.design << "% of the original capacity";
+            c.draw_text(B, 258, h.c_str(), text, 1);
+        }
+        break;
     }
-
-    // Відомості.
-    c.fill_rect(16, 328, kW - 32, 1, {70, 64, 96});
-    Text v; v << "Zoria OS v" << ZORIA_VERSION;
-    c.draw_text(16, 340, v.c_str(), label, 1);
-    acpi::Battery b;
-    if (acpi::battery(b) && b.design && b.full <= b.design) {
-        Text h; h << "Battery health " << uint64_t(b.full) * 100 / b.design << "% of design";
-        c.draw_text(16, 358, h.c_str(), dim, 1);
+    case PSound: {
+        heading(62, "Volume");
+        const int v = hda::volume();
+        button(B, 54, 40, 32, "-", false, vol_down);
+        c.fill_rect(B + 48, 66, 140, 8, {50, 54, 76});
+        c.fill_rect(B + 48, 66, 140 * v / 100, 8, hda::muted() ? Color{120, 115, 140} : Color{255, 150, 60});
+        button(B + 196, 54, 40, 32, "+", false, vol_up);
+        Text t; if (hda::muted()) t << "muted"; else t << uint64_t(v) << "%";
+        c.draw_text(B + 48, 80, t.c_str(), dim, 1);
+        heading(122, "Mute");
+        button(B, 114, 72, 32, hda::muted() ? "On" : "Off", hda::muted(), vol_mute);
+        button(B + 80, 114, 112, 32, "Test", false, vol_test);
+        const hda::Info hi = hda::info();
+        heading(182, "Microphone");
+        c.draw_text(B, 186, hi.can_record ? hi.in_desc : "not found", text, 1);
+        c.draw_text(B, 202, "record in Terminal: rec FILE.wav", dim, 1);
+        break;
+    }
+    case PNetwork: {
+        heading(62, "Wi-Fi");
+        if (!wifi::present()) c.draw_text(B, 66, wifi::status(), text, 1);
+        else if (wifi::connected()) { Text t; t << "connected to " << wifi::connected_ssid(); c.draw_text(B, 66, t.c_str(), text, 1); }
+        else if (wifi::connecting()) c.draw_text(B, 66, wifi::connect_status(), text, 1);
+        else c.draw_text(B, 66, "not connected", text, 1);
+        if (wifi::present()) button(B, 90, 160, 32, wifi::scanning() ? "Searching" : "Search", wifi::scanning(), wifi_scan);
+        c.draw_text(X, 150, "Choose a network: click the signal icon", dim, 1);
+        c.draw_text(X, 166, "at the right of the top bar.", dim, 1);
+        break;
+    }
+    case PKeyboard: {
+        heading(62, "Layout");
+        button(B, 54, 112, 32, "English", keyboard::layout() == 0, kbd_en);
+        button(B + 120, 54, 132, 32, "Ukrainian", keyboard::layout() == 1, kbd_uk);
+        c.draw_text(X, 110, "Switch while typing: Alt+Shift,", dim, 1);
+        c.draw_text(X, 126, "or click EN / UK in the top bar.", dim, 1);
+        break;
+    }
+    case PStartup: {
+        c.draw_text(X, 50, g_config_dir[0] ? "Programs that open after start (saved on disk):" : "No disk: these choices are not saved.", dim, 1);
+        static constexpr PageAction kToggle[] = {auto_toggle<0>, auto_toggle<1>, auto_toggle<2>, auto_toggle<3>, auto_toggle<4>};
+        for (int i = 0; i < kAutoCount && i < 5; ++i) {
+            const int64_t y = 70 + i * 40;
+            c.draw_text(X, y + 10, g_auto[i].label, text, 2);
+            button(B, y, 72, 32, g_auto[i].on ? "On" : "Off", g_auto[i].on, kToggle[i]);
+        }
+        break;
+    }
+    case PAbout: {
+        Text v; v << "Zoria OS v" << ZORIA_VERSION;
+        c.draw_text(X, 56, v.c_str(), {255, 255, 255}, 2);
+        c.draw_text(X, 80, "Own operating system, written from scratch in C++", dim, 1);
+        char cpu[49]; sysinfo::cpu_name(cpu);
+        c.draw_text(X, 110, "Processor", dim, 1); c.draw_text(B - 40, 110, cpu, text, 1);
+        Text cores; cores << uint64_t(smp::count());
+        c.draw_text(X, 130, "Cores working", dim, 1); c.draw_text(B - 40, 130, cores.c_str(), text, 1);
+        Text mem; mem << pmm::used_pages() * pmm::kPageSize / (1024 * 1024) << " MB used of " << pmm::total_pages() * pmm::kPageSize / (1024 * 1024) << " MB";
+        c.draw_text(X, 150, "Memory", dim, 1); c.draw_text(B - 40, 150, mem.c_str(), text, 1);
+        Text up; const uint64_t s = timer::ticks() / timer::kHz; up << s / 3600 << " h " << (s / 60) % 60 << " min";
+        c.draw_text(X, 170, "Running for", dim, 1); c.draw_text(B - 40, 170, up.c_str(), text, 1);
+        break;
+    }
     }
     mark_dirty({0, 0, kW, kH});
 }
 
 void SettingsWindow::on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_t) {
     if (kind != MouseDown) return;
-    for (const auto& b : kButtons)
-        if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) gui::desktop.defer(b.action);
+    for (int i = 0; i < nbuttons_; ++i) {
+        const Button& b = buttons_[i];
+        if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) { gui::desktop.defer(b.action); return; }
+    }
 }
 
 // ---- Запит дозволу: вікно ядра (програма не може його підробити чи натиснути) ----
@@ -514,6 +596,8 @@ void menu_calc()     { shell::launch("calc"); }
 void menu_files()    { shell::launch("files"); }
 void menu_web()      { shell::launch("web"); }
 void menu_code()     { shell::launch("edit"); }
+void menu_notes()    { shell::launch("notes"); }
+void menu_sysinfo()  { shell::launch("sysinfo"); }
 
 // ---- Сон ----
 volatile bool g_sleeping = false;
@@ -962,23 +1046,27 @@ void start_desktop(Framebuffer* screen) {
     gui::desktop.add(g_settings);
     gui::desktop.add(g_sysmon);
 
-    gui::desktop.add_menu_item("Terminal", menu_terminal);
-    gui::desktop.add_menu_item("Files", menu_files);
-    gui::desktop.add_menu_item("Web", menu_web);
-    gui::desktop.add_menu_item("Code editor", menu_code);
     acpi::set_hotkey_handler(volume_key);
     acpi::set_lid_handler(lid_changed);
-    gui::desktop.add_menu_item("Paint", menu_paint);
-    gui::desktop.add_menu_item("Calculator", menu_calc);
-    gui::desktop.add_menu_item(nullptr, nullptr);
-    gui::desktop.add_menu_item("System monitor", menu_sysmon);
-    gui::desktop.add_menu_item("Settings", menu_settings);
-    gui::desktop.add_menu_item(nullptr, nullptr);
-    gui::desktop.add_menu_item("Sleep", menu_sleep);
-    gui::desktop.add_menu_item("Restart", menu_reboot);
-    gui::desktop.add_menu_item("Power off", menu_poweroff);
 
-    using I = gui::Desktop::Icon;                     // значки на столі: подвійний клік відкриває
+    using I = gui::Desktop::Icon;
+    using D = gui::Desktop;
+    // Меню програм: категорії, як у Cinnamon.
+    gui::desktop.add_app("Calculator", "Add, subtract, multiply", D::CatAccessories, I::Calc, menu_calc);
+    gui::desktop.add_app("Notes", "Write and keep text notes", D::CatAccessories, I::Notes, menu_notes);
+    gui::desktop.add_app("Paint", "Draw pictures, save as BMP", D::CatAccessories, I::Paint, menu_paint);
+    gui::desktop.add_app("Code editor", "Write C programs, build with zcc", D::CatDevelopment, I::Code, menu_code);
+    gui::desktop.add_app("Terminal", "Commands and object tables", D::CatDevelopment, I::Terminal, menu_terminal);
+    gui::desktop.add_app("Web", "Browse websites", D::CatInternet, I::Web, menu_web);
+    gui::desktop.add_app("Files", "Disks, USB sticks, SD cards", D::CatSystem, I::Files, menu_files);
+    gui::desktop.add_app("System monitor", "Processor, memory, threads", D::CatSystem, I::Monitor, menu_sysmon);
+    gui::desktop.add_app("System info", "About this computer", D::CatSystem, I::Info, menu_sysinfo);
+    gui::desktop.add_session("Sleep", menu_sleep);
+    gui::desktop.add_session("Restart", menu_reboot);
+    gui::desktop.add_session("Power off", menu_poweroff);
+    // Окреме меню налаштувань (шестерня).
+    for (int pg = 0; pg < SettingsWindow::kPages; ++pg) gui::desktop.add_settings_item(kPageNames[pg], kPageIcons[pg], kPageOpen[pg]);
+                     // значки на столі: подвійний клік відкриває
     gui::desktop.add_icon("Terminal", I::Terminal, menu_terminal);
     gui::desktop.add_icon("Files", I::Files, menu_files);
     gui::desktop.add_icon("Web", I::Web, menu_web);

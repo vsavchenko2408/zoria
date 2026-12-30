@@ -154,6 +154,14 @@ int count() { return g_running; }
 const char* problem() { return g_problem; }
 void lapic_eoi() { if (g_lapic) lw(L_EOI, 0); }
 
+// Переривання іншому ядру (вектор 50): "переглянь, кому працювати".
+void kick(int c) {
+    if (!g_on || c < 0 || c >= g_running || c == cpu()) return;
+    wait_icr();
+    lw(L_ICR_HI, uint32_t(g_apic_ids[c]) << 24);
+    lw(L_ICR_LO, 0x4000 | 50);
+}
+
 uint64_t busy_percent(int c) {
     if (c < 0 || c >= kMaxCpus) return 0;
     return g_busy_last[c];

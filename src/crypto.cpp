@@ -354,6 +354,31 @@ void sha256_block(uint32_t h[8], const uint8_t* p) {
 }
 } // namespace
 
+void Sha256::update(const void* data, size_t n) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    total += n;
+    if (used) {
+        while (n && used < 64) { buf[used++] = *p++; --n; }
+        if (used < 64) return;
+        sha256_block(h, buf);
+        used = 0;
+    }
+    while (n >= 64) { sha256_block(h, p); p += 64; n -= 64; }
+    while (n) { buf[used++] = *p++; --n; }
+}
+
+void Sha256::final(uint8_t out[32]) {
+    const uint64_t bits = total * 8;
+    uint8_t pad = 0x80;
+    update(&pad, 1);
+    pad = 0;
+    while (used != 56) update(&pad, 1);
+    uint8_t len[8];
+    for (int i = 0; i < 8; ++i) len[i] = uint8_t(bits >> (56 - 8 * i));
+    update(len, 8);
+    for (int i = 0; i < 8; ++i) { out[4*i] = uint8_t(h[i] >> 24); out[4*i+1] = uint8_t(h[i] >> 16); out[4*i+2] = uint8_t(h[i] >> 8); out[4*i+3] = uint8_t(h[i]); }
+}
+
 void sha256(const void* data, size_t n, uint8_t out[32]) {
     uint32_t h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
     const auto* p = static_cast<const uint8_t*>(data);

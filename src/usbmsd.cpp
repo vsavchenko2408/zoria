@@ -4,6 +4,7 @@
 #include "usbdev.hpp"
 #include "block.hpp"
 #include "fatfs.hpp"
+#include "exfat.hpp"
 #include "ext2fs.hpp"
 #include "vfs.hpp"
 #include "scheduler.hpp"
@@ -127,6 +128,7 @@ bool g_exfat = false, g_ntfs = false;
 bool try_mount(BlockDevice* part, int slot, int number) {
     vfs::FileSystem* fs = FatFs::try_mount(part);
     if (!fs) fs = Ext2Fs::try_mount(part);
+    if (!fs) fs = ExFatFs::try_mount(part);          // картки від 64 ГБ — лише читання
     if (!fs) {
         // Чого не вміємо — запам'ятати, щоб сказати людині, а не мовчати.
         uint8_t b[512];
@@ -251,7 +253,7 @@ bool probe(usb::Device* d) {
     do { digits[k++] = char('0' + mb % 10); mb /= 10; } while (mb && k < 20);
     while (k && n < 40) note[n++] = digits[--k];
     note[n++] = ' '; note[n++] = 'M'; note[n++] = 'B';
-    const char* tail = g_mounted ? "" : g_exfat ? ", exFAT: not yet" : g_ntfs ? ", NTFS: not supported"
+    const char* tail = g_mounted ? "" : g_exfat ? ", exFAT: cannot read" : g_ntfs ? ", NTFS: not supported"
                                  : ", no FAT32/ext2 found";
     for (; *tail && n < 62; ++tail) note[n++] = *tail;
     note[n] = 0;

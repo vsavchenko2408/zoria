@@ -1,4 +1,5 @@
 #include "rtc.hpp"
+#include "timer.hpp"
 #include "io.hpp"
 
 namespace rtc {
@@ -160,10 +161,24 @@ DateTime local_now() {
             static_cast<uint8_t>(in_day / 60), static_cast<uint8_t>(in_day % 60), u.second};
 }
 
+namespace { volatile uint32_t g_cache_time = 0; volatile uint64_t g_cache_tick = 0; }
+
 uint32_t unix_time() {
     const DateTime u = now();
     const int64_t days = days_from_civil(u.year, u.month, u.day);
-    return uint32_t(((days * 24 + u.hour) * 60 + u.minute) * 60 + u.second);
+    const uint32_t t = uint32_t(((days * 24 + u.hour) * 60 + u.minute) * 60 + u.second);
+    g_cache_tick = timer::ticks();
+    g_cache_time = t;
+    return t;
+}
+
+// Без звертання до годинника CMOS (для другого ядра): останнє прочитане + скільки минуло.
+// 0 — якщо читали давно (понад хвилину) або ще ніколи.
+uint32_t recent_unix_time() {
+    const uint32_t t = g_cache_time;
+    const uint64_t at = g_cache_tick, now_t = timer::ticks();
+    if (!t || now_t < at || now_t - at > 60 * timer::kHz) return 0;
+    return t + uint32_t((now_t - at) / timer::kHz);
 }
 
 } // namespace rtc

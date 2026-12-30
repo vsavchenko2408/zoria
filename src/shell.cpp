@@ -28,6 +28,7 @@
 #include "usb.hpp"
 #include "cpufreq.hpp"
 #include "smp.hpp"
+#include "crypto.hpp"
 #include "power.hpp"
 #include "version.hpp"
 #include "oshell.hpp"
@@ -121,7 +122,7 @@ void cmd_help() {   // терміналу 57 колонок — кожен ря�
     console.set_color(kAccent);
     console.print("Commands:\n");
     console.set_color(kText);
-    console.print("  files   ls cd cat pwd mkdir touch rm cp df echo\n")
+    console.print("  files   ls cd cat pwd mkdir touch rm cp df echo sum\n")
            .print("  system  info fetch mem ps perms kill pci disks usb uptime\n")
            .print("  power   battery  cpu [auto|fast|slow]  brightness N\n")
            .print("  screen  clear  sysmon\n")
@@ -532,6 +533,32 @@ void cmd_cd(const char* arg) {
     vfs::Entry e;
     if (!vfs::stat(path, e) || !e.is_dir) { console.print("cd: no such folder: ").print(path).print('\n'); return; }
     for (int i = 0; i < vfs::kMaxPath; ++i) g_cwd[i] = path[i];
+}
+
+// sum ФАЙЛ — SHA-256 і швидкість читання (перевірити, що копія збігається з оригіналом).
+void cmd_sum(const char* arg) {
+    char path[vfs::kMaxPath];
+    vfs::resolve(g_cwd, arg, path);
+    vfs::Entry e;
+    if (!*arg || !vfs::stat(path, e) || e.is_dir) { console.print("Usage: sum FILE   (SHA-256 of the file)\n"); return; }
+    static uint8_t buf[64 * 1024];
+    crypto::Sha256 h;
+    uint64_t offset = 0;
+    const uint64_t t0 = timer::ticks();
+    for (;;) {
+        const int64_t n = vfs::read(path, offset, buf, sizeof(buf));
+        if (n < 0) { console.print("sum: read error at byte ").dec(offset).print('\n'); return; }
+        if (n == 0) break;
+        h.update(buf, size_t(n));
+        offset += uint64_t(n);
+    }
+    uint8_t d[32];
+    h.final(d);
+    for (int i = 0; i < 32; ++i) console.hex(d[i], 2);
+    const uint64_t ms = (timer::ticks() - t0) * 1000 / timer::kHz;
+    console.print("  ").dec(offset).print(" bytes");
+    if (ms) console.print(", ").dec(offset / ms).print(" KB/s");
+    console.print('\n');
 }
 
 void cmd_cat(const char* arg) {
@@ -1128,6 +1155,7 @@ void execute(const char* line) {
     else if (equals(line, "fetch") || equals(line, "fastfetch") || equals(line, "neofetch")) cmd_fetch();
     else if ((args = match(line, "echo"))) cmd_echo(args);
     else if ((args = match(line, "ls")))  cmd_ls(args);
+    else if ((args = match(line, "sum"))) cmd_sum(args);
     else if ((args = match(line, "cd")))  cmd_cd(args);
     else if ((args = match(line, "cat"))) cmd_cat(args);
     else if ((args = match(line, "mkdir"))) cmd_mkdir(args);
@@ -1201,7 +1229,7 @@ void history_step(bool older) {
 
 // ---- Автодоповнення (Tab) -------------------------------------------------------
 constexpr const char* kCommands[] = {
-    "help", "clear", "info", "sysmon", "mem", "ls", "cd", "cat", "pwd", "disks", "ps", "kill",
+    "help", "clear", "info", "sum", "sysmon", "mem", "ls", "cd", "cat", "pwd", "disks", "ps", "kill",
     "time", "uptime", "fetch", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "wifi", "net", "ping", "dns", "http", "sound", "volume", "beep", "suspend", "lid",
     "mkdir", "touch", "rm", "cp", "df", "format", "install",
 };

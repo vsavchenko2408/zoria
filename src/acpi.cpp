@@ -457,6 +457,14 @@ void acpi_thread(void*) {
 } // namespace
 
 void start() { sched::spawn("acpi", acpi_thread, nullptr, false); }
+
+// Після сну: прошивка скинула дозволи подій. Натискання, що розбудило комп'ютер, —
+// не прохання вимкнутися: стерти його й знову слухати кнопку живлення.
+void after_wake() {
+    uacpi_clear_fixed_event(UACPI_FIXED_EVENT_POWER_BUTTON);
+    g_power_button = false;
+    uacpi_enable_fixed_event(UACPI_FIXED_EVENT_POWER_BUTTON);
+}
 bool ready() { return g_ready; }
 const char* status() { return g_status; }
 

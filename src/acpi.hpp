@@ -16,6 +16,7 @@ struct Battery {
 };
 
 void start();                    // запустити ініціалізацію у фоновому потоці
+void after_wake();               // після сну: знову ввімкнути кнопку живлення
 bool ready();
 const char* status();            // "starting", "ready", або опис помилки
 bool battery(Battery& out);      // false — батареї немає або ACPI не готовий

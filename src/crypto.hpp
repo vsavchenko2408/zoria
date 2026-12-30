@@ -18,6 +18,15 @@ struct Sha1 {
 };
 void sha1(const void* data, size_t n, uint8_t out[20]);
 void sha256(const void* data, size_t n, uint8_t out[32]);
+// SHA-256 частинами (для великих файлів, що не влазять у пам'ять).
+struct Sha256 {
+    uint32_t h[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    uint8_t buf[64];
+    size_t used = 0;
+    uint64_t total = 0;
+    void update(const void* data, size_t n);
+    void final(uint8_t out[32]);
+};
 void hmac_sha1(const uint8_t* key, size_t key_len, const void* data, size_t n, uint8_t out[20]);
 // HMAC над кількома шматками даних підряд.
 void hmac_sha1_v(const uint8_t* key, size_t key_len, const void* const* parts, const size_t* lens, int count, uint8_t out[20]);

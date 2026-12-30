@@ -112,13 +112,21 @@ public:
     using ActionArg = void (*)(int);
     void add_menu_item(const char* label, Action action);   // label == nullptr — роздільник
     // Значки на робочому столі (подвійний клік — відкрити).
-    enum class Icon { Terminal, Files, Web, Code, Paint, Calc, Monitor, Settings };
+    enum class Icon { Terminal, Files, Web, Code, Paint, Calc, Monitor, Settings, Notes, Info,
+                      Display, Power, Sound, Network, Keyboard, Startup };
     void add_icon(const char* label, Icon icon, Action action);
+    // Меню програм (кнопка "Zoria"), як у Cinnamon/KDE: категорії зліва, програми справа,
+    // пошук згори, сон/перезапуск/вимкнення внизу ліворуч.
+    enum Category { CatAccessories, CatDevelopment, CatInternet, CatSystem, kCategories };
+    void add_app(const char* name, const char* about, Category cat, Icon icon, Action action);
+    void add_session(const char* label, Action action);            // Sleep / Restart / Power off
+    // Окреме меню налаштувань (кнопка-шестерня поруч із "Zoria").
+    void add_settings_item(const char* label, Icon icon, Action action);
     void defer(Action action);                              // виконати пізніше з update()
     void show(Window* w);                                   // показати (якщо сховане) і підняти
 
     // Значок мережі в треї: його меню наповнює модуль apps (Wi-Fi, дротова мережа).
-    struct PopupItem { char label[48]; ActionArg fn; int arg; bool enabled; bool separator; };
+    struct PopupItem { char label[48]; ActionArg fn; int arg; bool enabled; bool separator; int icon = -1; };
     using PopupFill = int (*)(PopupItem* items, int max);
     void set_network_popup(PopupFill fill) { net_fill_ = fill; }
     // Сповіщення в правому нижньому куті (можна викликати з будь-якого потоку).
@@ -219,11 +227,34 @@ private:
     Framebuffer* screen_ = nullptr;
     Framebuffer back_;         // задній буфер
     static constexpr int64_t kMenuButtonW = 136, kMenuItemH = 34, kMenuSepH = 10;
-    static constexpr int64_t kTaskStart = 206, kNetIconW = 36, kLangW = 30, kSndW = 30;
+    static constexpr int64_t kTaskStart = 246, kNetIconW = 36, kLangW = 30, kSndW = 30;
     int (*snd_state_)() = nullptr;
     void (*snd_wheel_)(int) = nullptr;
     int snd_state_drawn_ = -2;
-    Popup menu_, netpop_;
+    Popup menu_, netpop_, setmenu_;
+    // Меню програм.
+    struct AppEntry { char name[24]; char about[40]; Category cat; Icon icon; Action action; };
+    struct SessionEntry { char label[16]; Action action; };
+    AppEntry apps_[24];
+    int app_count_ = 0;
+    SessionEntry session_[4];
+    int session_count_ = 0;
+    bool appmenu_open_ = false;
+    int app_cat_ = -1;                   // -1 — усі програми
+    int app_hover_ = -1, cat_hover_ = -2, session_hover_ = -1;
+    char search_[24] = {};
+    Window* focus_before_menu_ = nullptr;
+    Framebuffer appmenu_buf_;
+    int app_visible_[24];
+    int app_visible_count_ = 0;
+    Rect appmenu_rect() const;
+    void open_appmenu();
+    void close_appmenu();
+    void render_appmenu();
+    bool appmenu_mouse(bool pressed);
+    void appmenu_key(int key);
+    void filter_apps();
+    static constexpr int64_t kGearX = kMenuButtonW, kGearW = 40;
     PopupFill net_fill_ = nullptr;
     TrayState net_state_ = nullptr;
     int net_state_drawn_ = -1;
@@ -275,5 +306,8 @@ private:
 };
 
 extern Desktop desktop;
+
+// Значок програми будь-якого розміру (для меню й налаштувань).
+void draw_icon_small(Framebuffer& fb, int64_t x, int64_t y, int64_t size, Desktop::Icon icon, Color bg);
 
 } // namespace gui

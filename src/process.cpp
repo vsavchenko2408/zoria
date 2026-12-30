@@ -56,6 +56,8 @@ void process_main(void* arg) {
     argv[argc] = 0;
 
     const uint64_t rsp = (kUserStackTop - 1024 - 64) & ~0xFull; // вирівнювання 16 для _start
+    asm volatile("cli");
+    sched::current()->in_user = true;              // далі — код програми: можна й на другому ядрі
     enter_user(p->entry, rsp, uint64_t(argc), reinterpret_cast<uint64_t>(argv));
 }
 

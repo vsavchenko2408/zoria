@@ -5,6 +5,7 @@ section .text
 global switch_context
 global thread_trampoline
 extern thread_exit_current
+extern thread_started
 
 ; void switch_context(uint64_t* save_rsp, uint64_t new_rsp)
 ; Зберігаємо регістри, які за домовленістю (System V ABI) мусить берегти
@@ -32,6 +33,7 @@ switch_context:
 ; Перший запуск нового потоку: сюди "повертається" switch_context.
 ; r12 = функція потоку, r13 = її аргумент (так підготував Scheduler).
 thread_trampoline:
+    call thread_started       ; великий замок: новий потік його не тримає
     sti
     mov rdi, r13
     call r12

@@ -21,7 +21,7 @@ isr%1:
 
 ; Винятки з кодом помилки: 8, 10-14, 17, 21, 29, 30.
 %assign i 0
-%rep 50
+%rep 51
   %if i == 8 || (i >= 10 && i <= 14) || i == 17 || i == 21 || i == 29 || i == 30
     ISR_ERR i
   %else
@@ -80,7 +80,7 @@ section .rodata
 global isr_stub_table
 isr_stub_table:
 %assign i 0
-%rep 50
+%rep 51
     dq isr %+ i
   %assign i i+1
 %endrep

@@ -62,7 +62,7 @@ struct [[gnu::packed]] IdtEntry {
 
 IdtEntry idt[256];
 
-extern "C" uint64_t isr_stub_table[50];
+extern "C" uint64_t isr_stub_table[51];
 extern "C" void isr_syscall();
 
 const char* const kExceptionNames[32] = {
@@ -101,7 +101,19 @@ const char* const kExceptionNames[32] = {
     console.print("RIP=").hex(f->rip, 16).print("  error=").hex(f->error_code).print('\n');
     if (f->vector == 14) console.print("CR2 (bad address)=").hex(cpu::read_cr2(), 16).print('\n');
     console.print("RSP=").hex(f->rsp, 16).print("  RAX=").hex(f->rax, 16).print('\n');
-    if (sched::running()) console.print("Thread: ").print(sched::current()->name).print('\n');
+    if (sched::running()) console.print("Thread: ").print(sched::current()->name);
+    console.print("  core ").dec(uint64_t(smp::cpu() + 1)).print('\n');
+    // Верхівка стеку: після call за нульовою адресою там адреса того, хто викликав.
+    if (f->rsp >= 0xFFFF800000000000ull && (f->rsp & 7) == 0) {
+        const auto* st = reinterpret_cast<const uint64_t*>(f->rsp);
+        console.print("Stack:");
+        for (int i = 0; i < 6; ++i) {
+            if (((f->rsp + uint64_t(i) * 8) & 0xFFF) == 0 && i) break;   // не виходити за сторінку
+            console.print(' ').hex(st[i], 16);
+            if (i == 2) console.print("\n      ");
+        }
+        console.print('\n');
+    }
     console.print("System halted. Restart the computer.\n");
     console.flush(); // показати повідомлення, навіть якщо працює віконна система
     io::halt_forever();
@@ -118,13 +130,21 @@ extern "C" void interrupt_dispatch(InterruptFrame* frame) {
         return;
     }
     IrqGuard guard;           // на двох ядрах — великий замок ядра
-    if (v < 32) panic(frame); // виняток процесора — помилка в ядрі або в програмі
+    if (v < 32) {             // виняток процесора — помилка в ядрі або в програмі
+        if (smp::cpu() != 0 && sched::running() && sched::current()->in_user) sched::to_first_core();   // розбиратися — на першому ядрі
+        panic(frame);
+    }
     if (v == 48) {            // таймер другого ядра
         smp::lapic_eoi();
         smp::ap_tick();
         return;
     }
     if (v == 49) return;      // "фантомне" переривання APIC — нічого не робити
+    if (v == 50) {            // інше ядро просить переглянути, кому працювати
+        smp::lapic_eoi();
+        sched::kicked();
+        return;
+    }
 
     const uint8_t irq = static_cast<uint8_t>(v - pic::kIrqBase);
     if (pic::is_spurious(irq)) return;
@@ -185,7 +205,7 @@ void load_idt_only() {
 }
 
 void load_idt() {
-    for (int i = 0; i < 50; ++i) {
+    for (int i = 0; i < 51; ++i) {
         const uint64_t addr = isr_stub_table[i];
         idt[i] = {
             .offset_low = static_cast<uint16_t>(addr),

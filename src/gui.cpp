@@ -228,15 +228,12 @@ Rect Desktop::icon_cell(int i) const {
     return Rect{16 + col * kIconCellW, kTopBarH + 16 + row * kIconCellH, kIconCellW, kIconCellH};
 }
 
-void Desktop::draw_icon(int i) {
-    const Rect cell = icon_cell(i);
-    paint_backdrop(cell.x, cell.y, cell.w, cell.h);
-    Framebuffer& fb = wallpaper_;
-    if (i == icon_sel_) blend_rect(fb, cell.x + 4, cell.y + 2, cell.w - 8, cell.h - 4, {255, 255, 255}, 50);
-    const int64_t x = cell.x + (cell.w - kIconSize) / 2, y = cell.y + 8, s = kIconSize;
-    blend_rect(fb, x + 2, y + 4, s, s, {0, 0, 0}, 70);             // тінь
+// Значок програми 48x48 (плитка з малюнком) у точці x, y.
+void draw_app_icon(Framebuffer& fb, int64_t x, int64_t y, Desktop::Icon icon) {
+    using Icon = Desktop::Icon;
+    const int64_t s = kIconSize;
     const Color white{255, 255, 255};
-    switch (icons_[i].icon) {
+    switch (icon) {
     case Icon::Terminal:
         round_tile(fb, x, y, s, {34, 38, 54});
         fb.fill_rect(uint64_t(x + 6), uint64_t(y + 6), uint64_t(s - 12), 4, {70, 76, 100});
@@ -289,7 +286,62 @@ void Desktop::draw_icon(int i) {
         disc(fb, x + s / 2, y + s / 2, 12, white);
         disc(fb, x + s / 2, y + s / 2, 5, {108, 114, 132});
         break;
+    case Icon::Notes:
+        round_tile(fb, x, y, s, {250, 214, 92});
+        for (int k = 0; k < 4; ++k) fb.fill_rect(uint64_t(x + 10), uint64_t(y + 13 + k * 7), uint64_t(k == 3 ? 16 : 28), 2, {150, 110, 40});
+        break;
+    case Icon::Info:
+        round_tile(fb, x, y, s, {70, 120, 210});
+        disc(fb, x + s / 2, y + 13, 3, white);
+        fb.fill_rect(uint64_t(x + s / 2 - 3), uint64_t(y + 20), 6, 18, white);
+        break;
+    case Icon::Display:
+        round_tile(fb, x, y, s, {60, 130, 200});
+        fb.fill_rect(uint64_t(x + 8), uint64_t(y + 10), 32, 22, white);
+        fb.fill_rect(uint64_t(x + 10), uint64_t(y + 12), 28, 18, {40, 60, 110});
+        fb.fill_rect(uint64_t(x + 21), uint64_t(y + 32), 6, 5, white);
+        fb.fill_rect(uint64_t(x + 15), uint64_t(y + 37), 18, 3, white);
+        break;
+    case Icon::Power:
+        round_tile(fb, x, y, s, {64, 170, 100});
+        fb.fill_rect(uint64_t(x + 10), uint64_t(y + 16), 26, 16, white);
+        fb.fill_rect(uint64_t(x + 36), uint64_t(y + 21), 3, 6, white);
+        fb.fill_rect(uint64_t(x + 12), uint64_t(y + 18), 16, 12, {120, 230, 140});
+        break;
+    case Icon::Sound:
+        round_tile(fb, x, y, s, {200, 100, 170});
+        fb.fill_rect(uint64_t(x + 10), uint64_t(y + 19), 7, 10, white);
+        for (int k = 0; k < 8; ++k) fb.fill_rect(uint64_t(x + 17 + k), uint64_t(y + 19 - k), 1, uint64_t(10 + 2 * k), white);
+        fb.fill_rect(uint64_t(x + 30), uint64_t(y + 18), 2, 12, white);
+        fb.fill_rect(uint64_t(x + 35), uint64_t(y + 14), 2, 20, white);
+        break;
+    case Icon::Network:
+        round_tile(fb, x, y, s, {50, 150, 190});
+        for (int k = 0; k < 4; ++k)
+            fb.fill_rect(uint64_t(x + 10 + k * 8), uint64_t(y + 34 - (k + 1) * 6), 5, uint64_t((k + 1) * 6), white);
+        break;
+    case Icon::Keyboard:
+        round_tile(fb, x, y, s, {90, 96, 116});
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 5; ++c)
+                fb.fill_rect(uint64_t(x + 7 + c * 7), uint64_t(y + 13 + r * 7), 5, 5, white);
+        fb.fill_rect(uint64_t(x + 14), uint64_t(y + 34), 20, 4, white);
+        break;
+    case Icon::Startup:
+        round_tile(fb, x, y, s, {230, 120, 60});
+        for (int k = 0; k < 16; ++k) fb.fill_rect(uint64_t(x + 17 + k), uint64_t(y + 10 + k), 1, uint64_t(28 - 2 * k > 0 ? 28 - 2 * k : 1), white);
+        break;
     }
+}
+
+void Desktop::draw_icon(int i) {
+    const Rect cell = icon_cell(i);
+    paint_backdrop(cell.x, cell.y, cell.w, cell.h);
+    Framebuffer& fb = wallpaper_;
+    if (i == icon_sel_) blend_rect(fb, cell.x + 4, cell.y + 2, cell.w - 8, cell.h - 4, {255, 255, 255}, 50);
+    const int64_t x = cell.x + (cell.w - kIconSize) / 2, y = cell.y + 8, s = kIconSize;
+    blend_rect(fb, x + 2, y + 4, s, s, {0, 0, 0}, 70);             // тінь
+    draw_app_icon(fb, x, y, icons_[i].icon);
     // Підпис по центру, з тінню для читабельності.
     int n = 0; while (icons_[i].label[n]) ++n;
     const int64_t tx = cell.x + (cell.w - n * 8) / 2, ty = y + s + 10;
@@ -324,6 +376,247 @@ bool Desktop::icon_click(int64_t x, int64_t y) {
     if (old >= 0) draw_icon(old);
     if (hit >= 0 && hit != old) draw_icon(hit);
     return hit >= 0;
+}
+
+
+// ---- Меню програм (як у Cinnamon) -------------------------------------------------------
+namespace {
+
+// Значок потрібного розміру: малюємо 48x48 на тлі bg і зменшуємо з усередненням пікселів.
+void draw_icon_sized(Framebuffer& dst, int64_t x, int64_t y, int64_t size, Desktop::Icon icon, Color bg) {
+    static uint32_t px[kIconSize * kIconSize];
+    Framebuffer tmp(px, kIconSize, kIconSize, kIconSize * 4);
+    tmp.fill(bg);
+    draw_app_icon(tmp, 0, 0, icon);
+    for (int64_t dy = 0; dy < size; ++dy) {
+        const int64_t sy0 = dy * kIconSize / size, sy1 = (dy + 1) * kIconSize / size > sy0 ? (dy + 1) * kIconSize / size : sy0 + 1;
+        for (int64_t dx = 0; dx < size; ++dx) {
+            const int64_t sx0 = dx * kIconSize / size, sx1 = (dx + 1) * kIconSize / size > sx0 ? (dx + 1) * kIconSize / size : sx0 + 1;
+            uint32_t r = 0, g = 0, b = 0, n = 0;
+            for (int64_t sy = sy0; sy < sy1; ++sy)
+                for (int64_t sx = sx0; sx < sx1; ++sx) { const uint32_t p = px[sy * kIconSize + sx]; r += p >> 16 & 255; g += p >> 8 & 255; b += p & 255; ++n; }
+            dst.put_pixel(uint64_t(x + dx), uint64_t(y + dy), Color{uint8_t(r / n), uint8_t(g / n), uint8_t(b / n)});
+        }
+    }
+}
+
+const char* const kCategoryNames[Desktop::kCategories] = {"Accessories", "Development", "Internet", "System"};
+constexpr int64_t kAppMenuW = 620, kAppMenuH = 480, kAmBody = 60, kAmCatH = 36, kAmRowH = 44, kAmSessH = 34,
+                  kAmLeftW = 200, kAmRightX = 216;
+
+char lower_ascii(char c) { return c >= 'A' && c <= 'Z' ? char(c + 32) : c; }
+bool contains_ci(const char* hay, const char* needle) {
+    if (!*needle) return true;
+    for (; *hay; ++hay) {
+        int k = 0;
+        while (needle[k] && hay[k] && lower_ascii(hay[k]) == lower_ascii(needle[k])) ++k;
+        if (!needle[k]) return true;
+    }
+    return false;
+}
+int slen_(const char* s) { int n = 0; while (s[n]) ++n; return n; }
+void copy_label(char* dst, const char* src, int cap) { int i = 0; for (; src[i] && i < cap - 1; ++i) dst[i] = src[i]; dst[i] = 0; }
+
+} // namespace
+
+void draw_icon_small(Framebuffer& fb, int64_t x, int64_t y, int64_t size, Desktop::Icon icon, Color bg) {
+    draw_icon_sized(fb, x, y, size, icon, bg);
+}
+
+void Desktop::add_app(const char* name, const char* about, Category cat, Icon icon, Action action) {
+    if (app_count_ >= 24) return;
+    AppEntry& a = apps_[app_count_++];
+    copy_label(a.name, name, 24);
+    copy_label(a.about, about, 40);
+    a.cat = cat; a.icon = icon; a.action = action;
+}
+
+void Desktop::add_session(const char* label, Action action) {
+    if (session_count_ >= 4) return;
+    copy_label(session_[session_count_].label, label, 16);
+    session_[session_count_++].action = action;
+}
+
+void Desktop::add_settings_item(const char* label, Icon icon, Action action) {
+    Popup& p = setmenu_;
+    if (p.count >= 16) return;
+    PopupItem& it = p.items[p.count];
+    it = PopupItem{};
+    it.enabled = true;
+    it.icon = int(icon);
+    copy_label(it.label, label, 48);
+    p.actions[p.count++] = action;
+}
+
+Rect Desktop::appmenu_rect() const {
+    int64_t h = kAppMenuH;
+    if (h > lh() - kTopBarH - 4) h = lh() - kTopBarH - 4;
+    return {4, kTopBarH, kAppMenuW, h};
+}
+
+void Desktop::filter_apps() {
+    app_visible_count_ = 0;
+    for (int i = 0; i < app_count_; ++i) {
+        const AppEntry& a = apps_[i];
+        const bool ok = search_[0] ? (contains_ci(a.name, search_) || contains_ci(a.about, search_))
+                                   : (app_cat_ < 0 || int(a.cat) == app_cat_);
+        if (ok) app_visible_[app_visible_count_++] = i;
+    }
+    if (app_hover_ >= app_visible_count_) app_hover_ = app_visible_count_ ? 0 : -1;
+}
+
+void Desktop::open_appmenu() {
+    close_popup(setmenu_);
+    close_popup(netpop_);
+    close_panel();
+    appmenu_open_ = true;
+    search_[0] = 0;
+    app_cat_ = -1;
+    app_hover_ = -1; cat_hover_ = -2; session_hover_ = -1;
+    filter_apps();
+    focus_before_menu_ = focused_;
+    set_focus(nullptr);                        // клавіатура — пошуку в меню
+    while (keyboard::get_char() >= 0) {}
+    draw_menu_button();
+    render_appmenu();
+}
+
+void Desktop::close_appmenu() {
+    if (!appmenu_open_) return;
+    appmenu_open_ = false;
+    invalidate(appmenu_rect());
+    draw_menu_button();
+    Window* w = focus_before_menu_;
+    focus_before_menu_ = nullptr;
+    for (int i = 0; i < count_; ++i) if (windows_[i] == w && w->visible) { set_focus(w); break; }
+}
+
+void Desktop::render_appmenu() {
+    const Rect m = appmenu_rect();
+    if (appmenu_buf_.width() != uint64_t(m.w) || appmenu_buf_.height() != uint64_t(m.h)) {
+        delete[] appmenu_buf_.row(0);
+        appmenu_buf_ = make_buffer(m.w, m.h);
+    }
+    Framebuffer& b = appmenu_buf_;
+    const Color bg{32, 29, 48}, white{255, 255, 255}, dim{150, 146, 180}, sel{74, 62, 108}, hot{255, 140, 60};
+    b.fill(bg);
+    b.fill_rect(0, 0, m.w, 2, hot);
+
+    // Пошук.
+    b.fill_rect(12, 12, m.w - 24, 34, {20, 18, 34});
+    if (search_[0]) {
+        b.fill_rect(12, 44, m.w - 24, 2, hot);
+        b.draw_text(24, 21, search_, white, 2);
+        const int64_t cx = 24 + int64_t(slen_(search_)) * 16;
+        b.fill_rect(uint64_t(cx + 2), 20, 2, 18, hot);              // курсор
+    } else {
+        b.draw_text(24, 25, "Type to search...", dim, 1);
+    }
+    ring(b, m.w - 38, 27, 7, 2, dim);
+    for (int k = 0; k < 6; ++k) b.fill_rect(uint64_t(m.w - 32 + k), uint64_t(33 + k), 2, 2, dim);
+
+    // Категорії.
+    for (int c = -1; c < kCategories; ++c) {
+        const int64_t y = kAmBody + (c + 1) * kAmCatH;
+        const bool active = !search_[0] && c == app_cat_;
+        if (active) b.fill_rect(8, uint64_t(y), kAmLeftW - 8, kAmCatH - 4, sel);
+        if (active) b.fill_rect(8, uint64_t(y), 3, kAmCatH - 4, hot);
+        b.draw_text(20, uint64_t(y + 9), c < 0 ? "All apps" : kCategoryNames[c], active ? white : Color{215, 212, 235}, 2);
+    }
+    b.fill_rect(kAmLeftW + 6, kAmBody, 1, uint64_t(m.h - kAmBody - 12), {70, 64, 96});
+
+    // Сон / перезапуск / вимкнення — внизу ліворуч.
+    for (int k = 0; k < session_count_; ++k) {
+        const int64_t y = m.h - 12 - (session_count_ - k) * kAmSessH;
+        if (k == session_hover_) b.fill_rect(8, uint64_t(y), kAmLeftW - 8, kAmSessH - 4, hot);
+        const Color gc = k == session_hover_ ? white : Color{255, 180, 110};
+        const int64_t gx = 22, gy = y + 15;
+        if (k == 0) { disc(b, gx, gy, 7, gc); disc(b, gx + 4, gy - 3, 6, k == session_hover_ ? hot : bg); }   // місяць
+        else { ring(b, gx, gy, 8, 2, gc); b.fill_rect(uint64_t(gx - 1), uint64_t(gy - 10), 3, 9, k == session_hover_ ? hot : bg);
+               b.fill_rect(uint64_t(gx - 1), uint64_t(gy - 9), 2, 8, gc); }
+        b.draw_text(40, uint64_t(y + 11), session_[k].label, white, 1);
+    }
+
+    // Програми.
+    if (!app_visible_count_) b.draw_text(kAmRightX + 8, kAmBody + 12, "Nothing found", dim, 2);
+    for (int v = 0; v < app_visible_count_; ++v) {
+        const int64_t y = kAmBody + v * kAmRowH;
+        if (y + kAmRowH > m.h - 8) break;
+        const AppEntry& a = apps_[app_visible_[v]];
+        const bool h = v == app_hover_;
+        if (h) b.fill_rect(kAmRightX, uint64_t(y), uint64_t(m.w - kAmRightX - 10), kAmRowH - 4, hot);
+        draw_icon_sized(b, kAmRightX + 6, y + 4, 32, a.icon, h ? hot : bg);
+        b.draw_text(kAmRightX + 50, uint64_t(y + 5), a.name, white, 2);
+        b.draw_text(kAmRightX + 50, uint64_t(y + 26), a.about, h ? Color{255, 235, 215} : dim, 1);
+    }
+    invalidate(m);
+}
+
+bool Desktop::appmenu_mouse(bool pressed) {
+    if (!appmenu_open_) return false;
+    const Rect m = appmenu_rect();
+    if (!m.contains(mx_, my_)) {
+        if (pressed) close_appmenu();
+        return pressed;                                   // клік повз меню лише закриває його
+    }
+    const int64_t x = mx_ - m.x, y = my_ - m.y;
+    int app = -1, sess = -1;
+    if (x >= kAmRightX && y >= kAmBody) {
+        const int v = int((y - kAmBody) / kAmRowH);
+        if (v < app_visible_count_) app = v;
+    }
+    if (x < kAmLeftW) {
+        for (int k = 0; k < session_count_; ++k) {
+            const int64_t sy = m.h - 12 - (session_count_ - k) * kAmSessH;
+            if (y >= sy && y < sy + kAmSessH) sess = k;
+        }
+        const int64_t cy = y - kAmBody;
+        if (cy >= 0 && cy < (kCategories + 1) * kAmCatH && sess < 0) {
+            const int c = int(cy / kAmCatH) - 1;
+            if ((c != app_cat_ || search_[0]) && (pressed || !search_[0])) {   // як у Cinnamon: категорія — від наведення
+                search_[0] = 0;
+                app_cat_ = c;
+                app_hover_ = -1;
+                filter_apps();
+                render_appmenu();
+            }
+        }
+    }
+    if (app != app_hover_ || sess != session_hover_) {
+        app_hover_ = app; session_hover_ = sess;
+        render_appmenu();
+    }
+    if (pressed) {
+        Action a = app >= 0 ? apps_[app_visible_[app]].action : sess >= 0 ? session_[sess].action : nullptr;
+        if (a) {
+            close_appmenu();
+            if (deferred_count_ < kMaxDeferred) deferred_[deferred_count_++] = {a, nullptr, 0};
+        }
+    }
+    return true;
+}
+
+void Desktop::appmenu_key(int k) {
+    if (!appmenu_open_) return;
+    int n = slen_(search_);
+    if (k == 27) { close_appmenu(); return; }
+    if (k == '\n' || k == '\r') {
+        const int v = app_hover_ >= 0 ? app_hover_ : 0;
+        if (v < app_visible_count_) {
+            Action a = apps_[app_visible_[v]].action;
+            close_appmenu();
+            if (deferred_count_ < kMaxDeferred) deferred_[deferred_count_++] = {a, nullptr, 0};
+        }
+        return;
+    }
+    if (k == keyboard::KeyDown) { if (app_hover_ + 1 < app_visible_count_) ++app_hover_; render_appmenu(); return; }
+    if (k == keyboard::KeyUp) { if (app_hover_ > 0) --app_hover_; render_appmenu(); return; }
+    if (k == '\b') { if (n) search_[n - 1] = 0; }
+    else if (k >= 32 && k < 127 && n < 22) { search_[n] = char(k); search_[n + 1] = 0; }
+    else return;
+    app_hover_ = search_[0] ? 0 : -1;
+    filter_apps();
+    render_appmenu();
 }
 
 void Desktop::draw_background() {
@@ -384,7 +677,7 @@ void Desktop::draw_menu_button() {
     // Сама кнопка: темніша плашка з рамкою, при відкритому меню — ще темніша.
     const int64_t bx = 6, by = 4, bw = kMenuButtonW - 12, bh = kTopBarH - 8;
     const Color frame{255, 214, 170};
-    wallpaper_.fill_rect(bx, by, bw, bh, menu_.open ? Color{90, 28, 16} : Color{150, 52, 28});
+    wallpaper_.fill_rect(bx, by, bw, bh, appmenu_open_ ? Color{90, 28, 16} : Color{150, 52, 28});
     wallpaper_.fill_rect(bx, by, bw, 1, frame);
     wallpaper_.fill_rect(bx, by + bh - 1, bw, 1, frame);
     wallpaper_.fill_rect(bx, by, 1, bh, frame);
@@ -392,8 +685,22 @@ void Desktop::draw_menu_button() {
     wallpaper_.draw_text(bx + 10, by + 4, "Zoria", {255, 255, 255}, 2);
     // Трикутник "вниз" — натисни, тут меню.
     for (int64_t i = 0; i < 5; ++i) wallpaper_.fill_rect(bx + bw - 22 + i, by + 9 + i, 11 - 2 * i, 1, {255, 255, 255});
-    // Версія — окремо, дрібніше, поза кнопкою.
-    wallpaper_.draw_text(kMenuButtonW + 6, 12, title_, {255, 240, 220}, 1);
+    // Шестерня — меню налаштувань.
+    {
+        const int64_t gx = kGearX, gw = kGearW - 6;
+        wallpaper_.fill_rect(gx, by, gw, bh, setmenu_.open ? Color{90, 28, 16} : Color{150, 52, 28});
+        wallpaper_.fill_rect(gx, by, gw, 1, frame);
+        wallpaper_.fill_rect(gx, by + bh - 1, gw, 1, frame);
+        wallpaper_.fill_rect(gx, by, 1, bh, frame);
+        wallpaper_.fill_rect(gx + gw - 1, by, 1, bh, frame);
+        const int64_t cx = gx + gw / 2, cy = kTopBarH / 2;
+        static const int ox[8] = {0, 6, 8, 6, 0, -6, -8, -6}, oy[8] = {-8, -6, 0, 6, 8, 6, 0, -6};
+        for (int k = 0; k < 8; ++k) disc(wallpaper_, cx + ox[k], cy + oy[k], 2, {255, 255, 255});
+        disc(wallpaper_, cx, cy, 6, {255, 255, 255});
+        disc(wallpaper_, cx, cy, 2, setmenu_.open ? Color{90, 28, 16} : Color{150, 52, 28});
+    }
+    // Версія — окремо, дрібніше, поза кнопками.
+    wallpaper_.draw_text(kGearX + kGearW + 4, 12, title_, {255, 240, 220}, 1);
     invalidate({0, 0, area, kTopBarH});
 }
 
@@ -462,6 +769,12 @@ void Desktop::render_popup(Popup& p) {
         }
         const int64_t h = item_height(it);
         if (i == p.hover) p.buf.fill_rect(4, y, m.w - 8, h, {255, 140, 60});
+        if (it.icon >= 0) {                              // пункт зі значком (меню налаштувань)
+            draw_icon_sized(p.buf, 12, y + 5, 24, Icon(it.icon), i == p.hover ? Color{255, 140, 60} : Color{34, 30, 52});
+            p.buf.draw_text(46, y + 9, it.label, {255, 255, 255}, 2);
+            y += h;
+            continue;
+        }
         // Активні пункти — великим шрифтом, підписи-пояснення — дрібним і тьмяним.
         if (it.enabled || it.fn) p.buf.draw_text(16, y + 9, it.label, {255, 255, 255}, 2);
         else p.buf.draw_text(16, y + 7, it.label, {170, 165, 200}, 1);
@@ -474,7 +787,7 @@ void Desktop::close_popup(Popup& p) {
     if (!p.open) return;
     p.open = false;
     invalidate(popup_rect(p));
-    if (&p == &menu_) draw_menu_button();
+    if (&p == &menu_ || &p == &setmenu_) draw_menu_button();
 }
 
 bool Desktop::popup_mouse(Popup& p, bool pressed) {
@@ -835,7 +1148,8 @@ void Desktop::set_scale(int percent) {
     draw_tray_network();
     draw_tray_lang();
     draw_tray_sound();
-    menu_.open = netpop_.open = false;
+    menu_.open = netpop_.open = setmenu_.open = false;
+    appmenu_open_ = false;
     panel_open_ = 0;
     toast_.shown = false;
     // Вікна, що опинились за межами меншого столу, — всередину.
@@ -930,7 +1244,7 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
         return;
     }
     // Колесо: вікну під курсором (меню й панелі колесо не прокручує).
-    if (wheel && !menu_.open && !netpop_.open && !panel_open_ && my_ >= kTopBarH) {
+    if (wheel && !menu_.open && !netpop_.open && !setmenu_.open && !appmenu_open_ && !panel_open_ && my_ >= kTopBarH) {
         Window* w = window_at(mx_, my_);
         if (w && w->content_rect().contains(mx_, my_)) {
             const Rect c = w->content_rect();
@@ -941,6 +1255,8 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
     // Спливні меню: підсвітка під курсором, клік по пункту, клік повз — закрити.
     const bool pressed = left_now && !left_before;
     if (popup_mouse(menu_, pressed)) return;
+    if (appmenu_mouse(pressed)) return;
+    if (popup_mouse(setmenu_, pressed)) return;
     if (popup_mouse(netpop_, pressed)) { draw_tray_network(); return; }
     if (panel_open_ && pressed) {
         const Rect pr = panel_rect();
@@ -959,12 +1275,18 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
         return;
     }
     if (pressed && my_ < kTopBarH) {
-        if (mx_ < kMenuButtonW && menu_.count) {         // кнопка "Zoria"
-            menu_.x = 8; menu_.w = 264;
-            menu_.open = true;
-            menu_.hover = -1;
+        if (mx_ < kMenuButtonW && app_count_) {         // кнопка "Zoria" — меню програм
+            open_appmenu();
+            return;
+        }
+        if (mx_ >= kGearX && mx_ < kGearX + kGearW && setmenu_.count) {   // шестерня — налаштування
+            close_panel();
+            close_popup(netpop_);
+            setmenu_.x = kGearX; setmenu_.w = 250;
+            setmenu_.open = true;
+            setmenu_.hover = -1;
             draw_menu_button();
-            render_popup(menu_);
+            render_popup(setmenu_);
             return;
         }
         const int64_t clock_x = lw() - 8 * 2 * 8 - 16;
@@ -1098,6 +1420,10 @@ void Desktop::on_second() {
 }
 
 void Desktop::update() {
+    if (appmenu_open_) {                         // пошук у меню програм
+        int k;
+        while ((k = keyboard::get_char()) >= 0) { IrqGuard g; appmenu_key(k); }
+    }
     // Відкладені дії (пункти меню, кнопки налаштувань) — з увімкненими перериваннями.
     Deferred todo[kMaxDeferred];
     int n = 0;
@@ -1221,7 +1547,14 @@ void Desktop::compose(const Rect& area) {
     }
 
     // 3. Спливні меню — над вікнами.
-    const Popup* pops[2] = {&menu_, &netpop_};
+    if (appmenu_open_) {
+        const Rect m = appmenu_rect();
+        const Rect part = m.intersect(r);
+        if (!part.empty())
+            for (int64_t y = part.y; y < part.y + part.h; ++y)
+                copy_pixels(back_.row(y) + part.x, appmenu_buf_.row(y - m.y) + (part.x - m.x), part.w);
+    }
+    const Popup* pops[3] = {&menu_, &netpop_, &setmenu_};
     for (const Popup* pp : pops) {
         if (!pp->open) continue;
         const Rect m = popup_rect(*pp);
