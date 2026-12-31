@@ -16,6 +16,8 @@ void init(const limine_memmap_response* memmap, uint64_t hhdm_offset);
 uint64_t alloc_page();
 // Сторінка з фізичною адресою нижче limit (для старих DMA-контролерів, що бачать лише 4 ГБ).
 uint64_t alloc_page_below(uint64_t limit);
+// Кілька сторінок поспіль (для кілець DMA, яким потрібна неперервна пам'ять), нижче limit.
+uint64_t alloc_pages_below(uint64_t count, uint64_t limit);
 uint64_t low_page();              // вільна сторінка нижче 1 МБ (бітова карта її не видає) або 0
 void free_page(uint64_t phys);
 

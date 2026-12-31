@@ -33,6 +33,7 @@
 #include "net.hpp"
 #include "hda.hpp"
 #include "sdhci.hpp"
+#include "wifi.hpp"
 #include "smp.hpp"
 #include "version.hpp"
 #include "acpi.hpp"
@@ -200,6 +201,7 @@ extern "C" [[noreturn]] void kmain() {
     net::start();    // мережа: пошук карти, DHCP
     hda::start();    // звук (Intel HD Audio)
     sdhci::start();  // кардрідер SD
+    wifi::start_builtin();   // вбудований Wi-Fi Intel 5100
     smp::start();    // друге ядро процесора (після ACPI)
     // Робочий стіл без терміналу; лише оновлення з флешки одразу показує термінал з ходом роботи.
     if (installer::update_requested()) {

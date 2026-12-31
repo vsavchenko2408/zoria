@@ -560,6 +560,7 @@ void wlan_on_frame(const uint8_t* f, int len, int) {
         const uint16_t status = uint16_t(b[2] | (b[3] << 8));
         if (status) { fail("Wi-Fi: router refused (association)"); return; }
         g_aid = uint16_t((b[4] | (b[5] << 8)) & 0x3fff);
+        hw_assoc(g_aid);                                     // адаптеру: тепер ми в мережі (Intel — RXON)
         if (!g_secure) {
             g_state = State::Connected;
             set_status("connected");

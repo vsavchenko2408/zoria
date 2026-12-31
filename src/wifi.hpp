@@ -1,5 +1,5 @@
-// Wi-Fi у Зорі: стан адаптера і знайдені мережі. Зараз — USB-адаптер RTL8188EU
-// (наприклад, Mercusys MW150US v2). Поки що лише пошук мереж (слухаємо маяки).
+// Wi-Fi у Зорі: стан адаптера і знайдені мережі. Адаптери: USB RTL8188EU (наприклад,
+// Mercusys MW150US v2) і вбудований Intel WiFi Link 5100. Працює USB, якщо підключено.
 #pragma once
 #include <stdint.h>
 
@@ -17,6 +17,8 @@ struct Network {
     uint8_t group_cipher;   // шифр для широкомовних кадрів з RSN: 4 — CCMP, 2 — TKIP
 };
 
+void start_builtin();                // вбудований Intel 5100 (PCI) — пошук і запуск у фоні
+void resume_builtin();               // після сну
 bool probe(usb::Device* d);          // наш адаптер? — підготувати (з потоку usb)
 void detach(usb::Device* d);
 

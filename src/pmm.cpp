@@ -112,6 +112,23 @@ uint64_t alloc_page_below(uint64_t limit) {
     return 0;
 }
 
+uint64_t alloc_pages_below(uint64_t count, uint64_t limit) {
+    if (!count) return 0;
+    IrqGuard guard;
+    const uint64_t max_page = limit / kPageSize < g_page_count ? limit / kPageSize : g_page_count;
+    uint64_t run = 0;
+    for (uint64_t page = 0x100000 / kPageSize; page < max_page; ++page) {
+        if (test_bit(page)) { run = 0; continue; }
+        if (++run == count) {
+            const uint64_t first = page + 1 - count;
+            for (uint64_t p = first; p <= page; ++p) set_bit(p);
+            g_used += count;
+            return first * kPageSize;
+        }
+    }
+    return 0;
+}
+
 void free_page(uint64_t phys) {
     IrqGuard guard; // захист від втручання інших потоків
     const uint64_t page = phys / kPageSize;

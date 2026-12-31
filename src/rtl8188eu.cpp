@@ -27,6 +27,7 @@
 #include "rtl8188eu_tables.h"
 
 namespace wifi {
+namespace rtl {
 
 namespace {
 volatile uint32_t g_gen = 0;      // покоління потоку: після сну адаптер з'являється заново, старий потік — геть
@@ -789,6 +790,7 @@ void detach(usb::Device* d) {
 }
 
 bool present() { return g_ready && g_dev && !usb::gone(g_dev); }
+bool attached() { return g_dev && !usb::gone(g_dev); }
 const char* status() { return g_dev && !usb::gone(g_dev) ? g_status : "no adapter"; }
 bool scanning() { return g_scanning; }
 void request_scan() { if (present()) g_scan_requested = true; }
@@ -801,20 +803,11 @@ int networks(Network* out, int max) {
 }
 
 void print_log() {
-    console.print("Wi-Fi: ").print(status()).print('\n');
+    console.print("USB Wi-Fi (RTL8188EU): ").print(status()).print('\n');
     for (int i = 0; i < g_log_count; ++i) console.print("  ").print(g_log[i]).print('\n');
     if (g_dev) console.print("  frames received ").dec(g_frames).print(", beacons ").dec(g_beacons)
                       .print(", sent ").dec(g_tx_frames).print(", send errors ").dec(g_tx_errors).print('\n');
-    console.print("  connection: ").print(connect_status());
-    if (connected()) console.print(" to ").print(connected_ssid());
-    console.print('\n');
-    Network nets[kMaxNets];
-    const int n = networks(nets, kMaxNets);
-    for (int i = 0; i < n; ++i) {
-        console.print("  ").print(nets[i].ssid[0] ? nets[i].ssid : "(hidden)").print("  ch ").dec(uint64_t(nets[i].channel))
-               .print("  ").print(nets[i].rssi < 0 ? "-" : "").dec(uint64_t(nets[i].rssi < 0 ? -nets[i].rssi : nets[i].rssi))
-               .print(" dBm").print(nets[i].secured ? (nets[i].wpa2 ? "  WPA2" : "  locked") : "  open").print('\n');
-    }
 }
 
+} // namespace rtl
 } // namespace wifi

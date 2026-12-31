@@ -18,6 +18,7 @@
 #include "hda.hpp"
 #include "usb.hpp"
 #include "sdhci.hpp"
+#include "wifi.hpp"
 #include "gm45.hpp"
 #include "cpufreq.hpp"
 #include "gui.hpp"
@@ -213,6 +214,7 @@ bool enter() {
         hda::resume();
         usb::resume();
         sdhci::resume();
+        wifi::resume_builtin();
         acpi::after_wake();
         ++g_count;
     }
