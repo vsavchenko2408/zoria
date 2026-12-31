@@ -227,6 +227,7 @@ void dispatch(InterruptFrame* f) {
     // Прості виклики, що лише читають лічильники, — прямо тут, на будь-якому ядрі.
     if (f->rax == SYS_UPTIME) { f->rax = timer::ticks() * 1000 / timer::kHz; return; }
     if (f->rax == SYS_GETPID) { f->rax = sched::current()->id; return; }
+    if (f->rax == SYS_TZ) { f->rax = uint64_t(int64_t(rtc::zone_offset_min() + (rtc::zone_dst() && rtc::dst_active() ? 60 : 0))); return; }
     if (f->rax == SYS_TIME && smp::cpu() != 0) {
         if (const uint32_t t = rtc::recent_unix_time()) { f->rax = t; return; }
     }

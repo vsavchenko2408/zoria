@@ -653,6 +653,7 @@ static void rename_key(int k) {
 /* ---------- властивості ---------- */
 static void time_text(char* out, size_t n, long t) {
     if (t <= 0) { snprintf(out, n, "unknown"); return; }
+    t += tz_offset_min() * 60L;                          /* місцевий час, як на годиннику */
     long days = t / 86400, sec = t % 86400;
     /* дні -> дата (алгоритм Говарда Хіннанта) */
     long z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097;

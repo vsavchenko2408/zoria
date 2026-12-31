@@ -25,6 +25,7 @@
 #include "suspend.hpp"
 #include "installer.hpp"
 #include "process.hpp"
+#include "vmm.hpp"
 #include "net.hpp"
 
 namespace apps {
@@ -38,6 +39,10 @@ int bootmenu_state();
 bool bootmenu_busy();
 const char* bootmenu_msg();
 void bootmenu_set(bool hidden);
+int startup_count();
+const char* startup_cmd(int i);
+void startup_remove(int i);
+void startup_add_form();
 }
 }
 
@@ -133,6 +138,7 @@ void open_terminal() {
 
 // ---- Системний монітор ------------------------------------------------------------
 SysMonWindow::SysMonWindow(int64_t x, int64_t y) : Window("System monitor", x, y, kW, kH, true) {
+    set_resizable(460, 360);
     redraw();
 }
 
@@ -140,7 +146,25 @@ namespace {
 struct MonRow { uint32_t id; char name[24]; int cpu; uint64_t mem_kb; uint64_t secs; const char* state; bool critical; bool has_window; };
 MonRow g_mon[64];
 int g_mon_count = 0;
-constexpr int64_t kMonListY = 196, kMonRowH = 24, kMonBtnY = SysMonWindow::kH - 42;
+constexpr int64_t kMonListY = 196, kMonRowH = 24;
+int64_t g_mon_btn_y = SysMonWindow::kH - 42;
+
+int cmp_names(const char* a, const char* b) { while (*a && *a == *b) { ++a; ++b; } return int(uint8_t(*a)) - int(uint8_t(*b)); }
+
+void mon_sort(int key, bool desc) {
+    for (int i = 1; i < g_mon_count; ++i) {
+        MonRow t = g_mon[i];
+        int j = i - 1;
+        auto before = [&](const MonRow& a, const MonRow& b) {   // a має йти раніше за b?
+            int64_t d = key == 0 ? -cmp_names(a.name, b.name) : key == 1 ? int64_t(a.cpu) - b.cpu
+                      : key == 2 ? int64_t(a.mem_kb) - int64_t(b.mem_kb) : int64_t(b.id) - int64_t(a.id);
+            if (d == 0) return a.id < b.id;
+            return desc ? d > 0 : d < 0;
+        };
+        while (j >= 0 && before(t, g_mon[j])) { g_mon[j + 1] = g_mon[j]; --j; }
+        g_mon[j + 1] = t;
+    }
+}
 
 void mon_collect(int tab) {
     IrqGuard g;
@@ -155,7 +179,8 @@ void mon_collect(int tab) {
         const char* nm = p ? p->name : th->name;
         int k = 0; for (; nm[k] && k < 23; ++k) r.name[k] = nm[k]; r.name[k] = 0;
         r.cpu = int(th->ticks_last_window * 100 / timer::kHz);
-        r.mem_kb = p && p->brk > p->brk_start ? (p->brk - p->brk_start) / 1024 : 0;
+        if (r.cpu > 100) r.cpu = 100;
+        r.mem_kb = p ? vmm::user_pages(p->space) * 4 : 0;   // сторінки програми по 4 КБ
         r.secs = th->ticks_used / timer::kHz;
         r.state = th->state == sched::State::Running ? "running" : th->state == sched::State::Ready ? "ready" : "waiting";
         r.critical = th->critical;
@@ -180,6 +205,9 @@ bool mon_close(uint32_t id) {
 
 void SysMonWindow::redraw() {
     Framebuffer& c = content();
+    const int64_t kW = int64_t(c.width()), kH = int64_t(c.height());
+    const int64_t kMonBtnY = kH - 42;
+    g_mon_btn_y = kMonBtnY;
     const Color bg{22, 24, 38}, label{150, 160, 190}, value{255, 255, 255}, hot{255, 140, 60};
     c.fill(bg);
 
@@ -219,6 +247,7 @@ void SysMonWindow::redraw() {
 
     // Вкладки.
     mon_collect(tab_);
+    mon_sort(sort_, desc_);
     const char* tabs[2] = {"Programs", "All threads"};
     for (int k = 0; k < 2; ++k) {
         const int64_t x = 16 + k * 200;
@@ -226,11 +255,16 @@ void SysMonWindow::redraw() {
         c.draw_text(x + 12, 168, tabs[k], value, 2);
     }
     // Заголовки стовпців.
-    c.draw_text(24, kMonListY + 2, "Name", label, 1);
-    c.draw_text(250, kMonListY + 2, "ID", label, 1);
-    c.draw_text(300, kMonListY + 2, "CPU", label, 1);
-    c.draw_text(350, kMonListY + 2, tab_ == 0 ? "Memory" : "Time", label, 1);
-    c.draw_text(450, kMonListY + 2, "State", label, 1);
+    // Заголовки: клік — сортувати (ще раз — у зворотному порядку).
+    const int64_t cx[4] = {24, kW - 310, kW - 260, kW - 196};
+    const char* names[4] = {"Name", "ID", "CPU", "Memory"};
+    const int keys[4] = {0, 3, 1, 2};
+    for (int k = 0; k < 4; ++k) {
+        const bool on = sort_ == keys[k];
+        Text h; h << names[k] << (on ? (desc_ ? " v" : " ^") : "");
+        c.draw_text(uint64_t(cx[k]), kMonListY + 2, h.c_str(), on ? hot : label, 1);
+    }
+    c.draw_text(uint64_t(kW - 100), kMonListY + 2, "State", label, 1);
     const int rows = int((kMonBtnY - 8 - kMonListY - 16) / kMonRowH);
     if (top_ > g_mon_count - rows) top_ = g_mon_count - rows;
     if (top_ < 0) top_ = 0;
@@ -242,11 +276,14 @@ void SysMonWindow::redraw() {
         if (sel) { c.fill_rect(12, y, kW - 24, kMonRowH - 2, hot); sel_found = true; }
         else if (v & 1) c.fill_rect(12, y, kW - 24, kMonRowH - 2, {28, 30, 46});
         c.draw_text(24, y + 4, r.name, value, 2);
-        Text id; id << uint64_t(r.id); c.draw_text(250, y + 8, id.c_str(), value, 1);
-        Text cp; cp << uint64_t(r.cpu) << "%"; c.draw_text(300, y + 8, cp.c_str(), value, 1);
-        Text m; if (tab_ == 0) m << r.mem_kb << " KB"; else m << r.secs << " s";
-        c.draw_text(350, y + 8, m.c_str(), value, 1);
-        c.draw_text(450, y + 8, r.critical ? "system" : r.state, sel ? value : label, 1);
+        Text id; id << uint64_t(r.id); c.draw_text(uint64_t(cx[1]), y + 8, id.c_str(), value, 1);
+        Text cp; cp << uint64_t(r.cpu) << "%"; c.draw_text(uint64_t(cx[2]), y + 8, cp.c_str(), value, 1);
+        Text m;
+        if (!r.mem_kb) m << "-";
+        else if (r.mem_kb < 10240) m << r.mem_kb << " KB";
+        else m << r.mem_kb / 1024 << " MB";
+        c.draw_text(uint64_t(cx[3]), y + 8, m.c_str(), value, 1);
+        c.draw_text(uint64_t(kW - 100), y + 8, r.critical ? "system" : r.state, sel ? value : label, 1);
     }
     if (!g_mon_count) c.draw_text(24, kMonListY + 24, tab_ == 0 ? "No programs are running." : "No threads.", label, 2);
     if (!sel_found) {                                    // вибраний зник — дивимось, чи він узагалі є
@@ -264,7 +301,7 @@ void SysMonWindow::redraw() {
     c.fill_rect(144, kMonBtnY, 150, 30, can_kill ? Color{200, 70, 60} : Color{40, 38, 56});
     c.draw_text(156, kMonBtnY + 7, tab_ == 0 ? "End task" : "Stop", can_kill ? value : label, 2);
     if (message_[0]) c.draw_text(306, kMonBtnY + 11, message_, label, 1);
-    else c.draw_text(306, kMonBtnY + 11, tab_ == 0 ? "End task: force it to quit" : "System threads stay", label, 1);
+    else c.draw_text(306, kMonBtnY + 11, "Click a column title to sort", label, 1);
     mark_dirty({0, 0, kW, kH});
 }
 
@@ -278,6 +315,18 @@ void SysMonWindow::on_wheel(int steps, int64_t, int64_t) { top_ -= steps * 2; re
 
 void SysMonWindow::on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_t) {
     if (kind != MouseDown) return;
+    const int64_t kW = int64_t(content().width()), kMonBtnY = g_mon_btn_y;
+    if (y >= kMonListY - 8 && y < kMonListY + 16) {       // заголовок стовпця — сортування
+        const int64_t cx[5] = {24, kW - 310, kW - 260, kW - 196, kW - 100};
+        const int keys[4] = {0, 3, 1, 2};
+        for (int k = 0; k < 4; ++k)
+            if (x >= cx[k] - 8 && x < cx[k + 1] - 8) {
+                if (sort_ == keys[k]) desc_ = !desc_;
+                else { sort_ = keys[k]; desc_ = keys[k] != 0; }
+                redraw();
+            }
+        return;
+    }
     if (y >= 162 && y < 190) {
         const int k = int((x - 16) / 200);
         if (k >= 0 && k < 2 && k != tab_) { tab_ = k; top_ = 0; selected_ = 0; message_[0] = 0; redraw(); }
@@ -294,7 +343,7 @@ void SysMonWindow::on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_
         redraw();
         return;
     }
-    if (y >= kMonListY + 16 && y < kMonBtnY - 8) {
+    if (y >= kMonListY + 16 && y < kMonBtnY - 8) {       // рядок
         const int v = top_ + int((y - kMonListY - 16) / kMonRowH);
         if (v < g_mon_count) { selected_ = g_mon[v].id; message_[0] = 0; redraw(); }
     }
@@ -432,9 +481,10 @@ namespace {
 
 class SettingsWindow : public gui::Window {
 public:
-    static constexpr int64_t kW = 660, kH = 420, kSideW = 192;
+    static constexpr int64_t kW = 660, kH = 480, kSideW = 192;
     enum Page { PDisplay, PPower, PSound, PNetwork, PKeyboard, PStartup, PAbout, kPages };
-    SettingsWindow(int64_t x, int64_t y) : Window("Settings", x, y, kW, kH, true) { refresh(); }
+    SettingsWindow(int64_t x, int64_t y) : Window("Settings", x, y, kW, kH, true) { set_resizable(560, 380); refresh(); }
+    void on_resized() override { refresh(); }
 
     void refresh();
     void open_page(int p) { page_ = p; refresh(); }
@@ -481,6 +531,8 @@ template <int R> void kbd_rate() { keyboard::set_repeat(keyboard::repeat_delay()
 void boot_hide() { bootmenu_set(true); settings_changed(); }
 void boot_show() { bootmenu_set(false); settings_changed(); }
 void apps_unhide() { gui::desktop.unhide_all_apps(); settings_changed(); }
+template <int I> void startup_rm() { startup_remove(I); settings_changed(); }
+void startup_add() { startup_add_form(); }
 void sleep_btn()   { request_sleep(); }
 template <int S> void set_scale() {
     g_scale = S;
@@ -519,6 +571,7 @@ void SettingsWindow::heading(int64_t y, const char* text) {
 
 void SettingsWindow::refresh() {
     Framebuffer& c = content();
+    const int64_t kW = int64_t(c.width()), kH = int64_t(c.height());
     const Color dim{150, 146, 180}, text{220, 218, 240};
     nbuttons_ = 0;
     c.fill({30, 28, 44});
@@ -639,24 +692,38 @@ void SettingsWindow::refresh() {
         break;
     }
     case PStartup: {
-        c.draw_text(X, 50, g_config_dir[0] ? "Programs that open after start (saved on disk):" : "No disk: these choices are not saved.", dim, 1);
+        c.draw_text(X, 50, g_config_dir[0] ? "Open after start (saved on disk):" : "No disk: these choices are not saved.", dim, 1);
         static constexpr PageAction kToggle[] = {auto_toggle<0>, auto_toggle<1>, auto_toggle<2>, auto_toggle<3>, auto_toggle<4>};
-        for (int i = 0; i < kAutoCount && i < 5; ++i) {
-            const int64_t y = 70 + i * 36;
-            c.draw_text(X, y + 10, g_auto[i].label, text, 2);
-            button(B, y, 72, 30, g_auto[i].on ? "On" : "Off", g_auto[i].on, kToggle[i]);
+        for (int i = 0; i < kAutoCount && i < 5; ++i) {            // дві колонки
+            const int64_t x = X + (i % 2) * 230, y = 66 + (i / 2) * 36;
+            c.draw_text(x, y + 9, g_auto[i].label, text, 2);
+            button(x + 140, y, 64, 30, g_auto[i].on ? "On" : "Off", g_auto[i].on, kToggle[i]);
         }
+        int64_t y = 66 + 3 * 36 + 8;
+        heading(y, "Your programs");
+        y += 26;
+        static constexpr PageAction kRemove[] = {startup_rm<0>, startup_rm<1>, startup_rm<2>, startup_rm<3>, startup_rm<4>, startup_rm<5>};
+        const int nc = startup_count();
+        if (!nc) { c.draw_text(X, y + 4, "none yet", dim, 1); y += 20; }
+        for (int i = 0; i < nc; ++i, y += 32) {
+            c.draw_text(X + 8, y + 8, startup_cmd(i), text, 1);
+            button(kW - 120, y, 96, 28, "Remove", false, kRemove[i]);
+        }
+        if (nc < 6) { button(X, y + 4, 180, 30, "Add program...", false, startup_add); y += 40; }
+        y += 14;
         // Меню Limine: сховане (клавіша під час старту показує) чи завжди.
         const int bm = bootmenu_state();
-        heading(266, "Boot menu");
-        button(B, 258, 96, 30, "Hidden", bm == 1, bootmenu_busy() ? nullptr : boot_hide);
-        button(B + 104, 258, 96, 30, "Shown", bm == 0, bootmenu_busy() ? nullptr : boot_show);
-        c.draw_text(X, 296, bm == 1 ? "Press any key in the first 2 s of start to see it." : "Shown for 5 seconds every start.", dim, 1);
-        if (bootmenu_msg()[0]) c.draw_text(X, 312, bootmenu_msg(), text, 1);
+        heading(y + 8, "Boot menu");
+        button(B, y, 96, 30, "Hidden", bm == 1, bootmenu_busy() ? nullptr : boot_hide);
+        button(B + 104, y, 96, 30, "Shown", bm == 0, bootmenu_busy() ? nullptr : boot_show);
+        y += 36;
+        c.draw_text(X, y, bm == 1 ? "Press an arrow key in the first 2 s of start to see it." : "Shown for 5 seconds every start.", dim, 1);
+        if (bootmenu_msg()[0]) c.draw_text(X, y + 16, bootmenu_msg(), text, 1);
+        y += 38;
         const int hid = gui::desktop.hidden_apps();
         if (hid) {
             Text t; t << "Show " << uint64_t(hid) << " hidden app" << (hid > 1 ? "s" : "");
-            button(X, 336, 220, 30, t.c_str(), false, apps_unhide);
+            button(X, y, 220, 30, t.c_str(), false, apps_unhide);
         }
         break;
     }
@@ -1585,6 +1652,119 @@ void desktop_load() {
         }
 }
 
+// ---- Свої програми в автозапуску: файл <config>/startup, команда на рядок -----------------
+char g_startup[6][64];
+int g_startup_count = 0;
+bool g_startup_loaded = false;
+
+void startup_path(char* out) {
+    int n = 0;
+    for (; g_config_dir[n]; ++n) out[n] = g_config_dir[n];
+    const char* f = "/startup";
+    for (int k = 0; f[k]; ++k) out[n++] = f[k];
+    out[n] = 0;
+}
+
+void startup_load() {
+    g_startup_loaded = true;
+    g_startup_count = 0;
+    if (!g_config_dir[0]) return;
+    char path[64], buf[512];
+    startup_path(path);
+    const int64_t n = vfs::read(path, 0, buf, sizeof(buf) - 1);
+    if (n <= 0) return;
+    for (int64_t i = 0; i < n && g_startup_count < 6;) {
+        int k = 0;
+        while (i < n && buf[i] != '\n') { if (k < 63 && buf[i] != '\r') g_startup[g_startup_count][k++] = buf[i]; ++i; }
+        ++i;
+        g_startup[g_startup_count][k] = 0;
+        if (k) ++g_startup_count;
+    }
+}
+
+void startup_save() {
+    if (!g_config_dir[0]) return;
+    char path[64], text[512];
+    startup_path(path);
+    int n = 0;
+    for (int i = 0; i < g_startup_count; ++i) {
+        for (const char* p = g_startup[i]; *p && n < 500; ++p) text[n++] = *p;
+        text[n++] = '\n';
+    }
+    vfs::mkdir(g_config_dir);
+    vfs::Entry st;
+    if (!vfs::stat(path, st)) { if (!vfs::create(path)) return; }
+    else vfs::truncate(path);
+    if (n) vfs::write(path, 0, text, uint64_t(n));
+}
+
+int startup_count() { if (!g_startup_loaded) startup_load(); return g_startup_count; }
+const char* startup_cmd(int i) { return i >= 0 && i < g_startup_count ? g_startup[i] : ""; }
+void startup_remove(int i) {
+    if (i < 0 || i >= g_startup_count) return;
+    for (int k = i; k + 1 < g_startup_count; ++k) for (int q = 0; q < 64; ++q) g_startup[k][q] = g_startup[k + 1][q];
+    --g_startup_count;
+    startup_save();
+}
+
+// "notes" -> /initrd/bin/notes; "/home/prog" — як є. true, якщо такий файл є.
+bool startup_resolve(const char* cmd, char* path, char* args) {
+    char prog[64];
+    int k = 0;
+    while (cmd[k] == ' ') ++cmd;
+    while (cmd[k] && cmd[k] != ' ' && k < 63) { prog[k] = cmd[k]; ++k; }
+    prog[k] = 0;
+    if (!k) return false;
+    int n = 0;
+    if (prog[0] != '/') { const char* b = "/initrd/bin/"; for (; *b; ++b) path[n++] = *b; }
+    for (int i = 0; prog[i] && n < vfs::kMaxPath - 1; ++i) path[n++] = prog[i];
+    path[n] = 0;
+    // аргументи для програми: ім'я + решта рядка
+    const char* base = prog;
+    for (const char* p = prog; *p; ++p) if (*p == '/') base = p + 1;
+    int a = 0;
+    for (; base[a] && a < 200; ++a) args[a] = base[a];
+    for (const char* p = cmd + k; *p && a < 250; ++p) args[a++] = *p;
+    args[a] = 0;
+    vfs::Entry e;
+    return vfs::stat(path, e) && !e.is_dir;
+}
+
+void startup_run() {
+    startup_load();
+    for (int i = 0; i < g_startup_count; ++i) {
+        char path[vfs::kMaxPath], args[256];
+        if (startup_resolve(g_startup[i], path, args)) shell::spawn_detached(path, args, "/home");
+    }
+}
+
+void settings_changed();
+void startup_form_done(FormWindow& f, int button) {
+    if (button != 0) { gui::desktop.defer(hide_form); return; }
+    char cmd[64];
+    int n = 0;
+    for (const char* p = f.value[0]; *p && n < 62; ++p) cmd[n++] = *p;
+    if (f.value[1][0] && n < 62) { cmd[n++] = ' '; for (const char* p = f.value[1]; *p && n < 63; ++p) cmd[n++] = *p; }
+    cmd[n] = 0;
+    char path[vfs::kMaxPath], args[256];
+    if (!startup_resolve(cmd, path, args)) { f.set_error("No such program (try: notes, files, web, /home/myprog)"); return; }
+    if (startup_count() >= 6) { f.set_error("At most 6 programs"); return; }
+    for (int q = 0; q < 64; ++q) g_startup[g_startup_count][q] = q <= n ? cmd[q] : 0;
+    ++g_startup_count;
+    startup_save();
+    gui::desktop.defer(hide_form);
+    settings_changed();
+}
+
+void startup_add_show() {
+    static const char* const labels[] = {"Program", "Arguments"};
+    if (!g_form) show_form();
+    g_form->setup("Add to startup", "Program to open at start", 2, labels, false, nullptr, startup_form_done);
+    g_form->set_error("A name from /initrd/bin (notes, files...) or a full path");
+    show_form();
+}
+void startup_add_form() { gui::desktop.defer(startup_add_show); }
+
 // ---- Меню Limine при старті --------------------------------------------------------------
 volatile int g_bootmenu = -1;                  // -1 невідомо, 0 видно, 1 сховано
 int bootmenu_state() { if (g_bootmenu < 0 && !false) g_bootmenu = installer::boot_menu_hidden(0) ? 1 : 0; return g_bootmenu; }
@@ -1700,6 +1880,7 @@ void run_autostart() {
         else if (it.key[0] == 't') open_terminal();
         else shell::launch(it.key);
     }
+    startup_run();                       // свої програми (Settings > Startup > Add program)
 }
 
 SysMonWindow* sysmon() { return g_sysmon; }

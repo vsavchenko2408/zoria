@@ -37,6 +37,7 @@ uint64_t kernel_cr3();
 uint64_t create_address_space();
 bool map_user(uint64_t space, uint64_t virt, uint64_t phys, uint64_t flags);
 uint64_t translate_in(uint64_t space, uint64_t virt);
+uint64_t user_pages(uint64_t space);              // сторінок програми (для монітора)
 void destroy_address_space(uint64_t space);
 
 } // namespace vmm

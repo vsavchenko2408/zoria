@@ -343,7 +343,7 @@ void Desktop::draw_icon(int i) {
     const Rect cell = icon_cell(i);
     paint_backdrop(cell.x, cell.y, cell.w, cell.h);
     Framebuffer& fb = wallpaper_;
-    if (i == icon_sel_) blend_rect(fb, cell.x + 4, cell.y + 2, cell.w - 8, cell.h - 4, {255, 255, 255}, 50);
+    if (i == icon_sel_ || icon_picked_[i]) blend_rect(fb, cell.x + 4, cell.y + 2, cell.w - 8, cell.h - 4, {255, 255, 255}, 50);
     const int64_t x = cell.x + (cell.w - kIconSize) / 2, y = cell.y + 8, s = kIconSize;
     blend_rect(fb, x + 2, y + 4, s, s, {0, 0, 0}, 70);             // тінь
     const AppEntry& a = apps_[icons_[i].app];
@@ -398,8 +398,9 @@ void Desktop::place_icon(const char* id) {
 void Desktop::remove_icon(int i) {
     if (i < 0 || i >= icon_count_) return;
     const Rect cell = icon_cell(i);
-    for (int k = i; k + 1 < icon_count_; ++k) icons_[k] = icons_[k + 1];
+    for (int k = i; k + 1 < icon_count_; ++k) { icons_[k] = icons_[k + 1]; icon_picked_[k] = icon_picked_[k + 1]; }
     --icon_count_;
+    icon_picked_[icon_count_] = false;
     icon_sel_ = -1;
     paint_backdrop(cell.x, cell.y, cell.w, cell.h);
     invalidate(cell);
@@ -415,6 +416,12 @@ bool Desktop::icon_click(int64_t x, int64_t y) {
         icon_press_ = -1;
         return true;
     }
+    if (hit < 0 || !icon_picked_[hit]) clear_picked();   // клік поза виділеними — скинути виділення
+    if (hit < 0) {                                       // порожнє місце — рамка виділення
+        band_active_ = true;
+        band_x0_ = x; band_y0_ = y;
+        band_ = {x, y, 0, 0};
+    }
     const int old = icon_sel_;
     icon_sel_ = hit;
     icon_click_tick_ = now;
@@ -426,9 +433,13 @@ bool Desktop::icon_click(int64_t x, int64_t y) {
     return hit >= 0;
 }
 
+void Desktop::clear_picked() {
+    for (int i = 0; i < icon_count_; ++i) if (icon_picked_[i]) { icon_picked_[i] = false; draw_icon(i); }
+}
+
 // ---- Меню правої кнопки ------------------------------------------------------------------
 namespace { int64_t item_height(const Desktop::PopupItem& it); void copy_str(char* dst, const char* src, int cap) { int i = 0; for (; src[i] && i < cap - 1; ++i) dst[i] = src[i]; dst[i] = 0; } }
-enum CtxCode { CtxOpen, CtxAddDesk, CtxRemoveDesk, CtxRename, CtxHide, CtxAppsMenu, CtxSettings, CtxUnhide };
+enum CtxCode { CtxOpen, CtxAddDesk, CtxRemoveDesk, CtxRename, CtxHide, CtxAppsMenu, CtxSettings, CtxUnhide, CtxOpenPicked, CtxRemovePicked };
 
 void Desktop::open_ctx(int64_t x, int64_t y) {
     Popup& p = ctx_;
@@ -458,6 +469,14 @@ void Desktop::ctx_action(int code) {
     case CtxAppsMenu: d.open_appmenu(); break;
     case CtxSettings: if (d.setmenu_.count) d.defer(d.setmenu_.actions[0]); break;
     case CtxUnhide: d.unhide_all_apps(); break;
+    case CtxOpenPicked:
+        for (int i = 0; i < d.icon_count_; ++i) if (d.icon_picked_[i]) d.defer(d.apps_[d.icons_[i].app].action);
+        d.clear_picked();
+        break;
+    case CtxRemovePicked:
+        for (int i = d.icon_count_ - 1; i >= 0; --i) if (d.icon_picked_[i]) d.remove_icon(i);
+        d.changed();
+        break;
     }
 }
 
@@ -1598,12 +1617,30 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
                 const int rows = int((lh() - kTopBarH - 24) / kIconCellH);
                 const Rect old = icon_cell(icon_press_);
                 invalidate(old);
-                if (mx_ >= 16 && my_ >= kTopBarH + 16 && col < 12 && row < rows && icon_cell_free(col, row, icon_press_)) {
-                    paint_backdrop(old.x, old.y, old.w, old.h);
-                    icons_[icon_press_].col = col; icons_[icon_press_].row = row;
-                    changed();
+                if (icon_picked_[icon_press_] && picked_count() > 1) {   // уся виділена група — на той самий зсув
+                    const int dc = col - icons_[icon_press_].col, dr = row - icons_[icon_press_].row;
+                    bool ok = mx_ >= 16 && my_ >= kTopBarH + 16;
+                    for (int i = 0; i < icon_count_ && ok; ++i) {
+                        if (!icon_picked_[i]) continue;
+                        const int nc = icons_[i].col + dc, nr = icons_[i].row + dr;
+                        if (nc < 0 || nr < 0 || nc >= 12 || nr >= rows) ok = false;
+                        for (int k = 0; k < icon_count_ && ok; ++k)
+                            if (!icon_picked_[k] && icons_[k].col == nc && icons_[k].row == nr) ok = false;
+                    }
+                    if (ok && (dc || dr)) {
+                        for (int i = 0; i < icon_count_; ++i) if (icon_picked_[i]) { const Rect r0 = icon_cell(i); paint_backdrop(r0.x, r0.y, r0.w, r0.h); invalidate(r0); }
+                        for (int i = 0; i < icon_count_; ++i) if (icon_picked_[i]) { icons_[i].col += dc; icons_[i].row += dr; }
+                        changed();
+                    }
+                    for (int i = 0; i < icon_count_; ++i) if (icon_picked_[i]) draw_icon(i);
+                } else {
+                    if (mx_ >= 16 && my_ >= kTopBarH + 16 && col < 12 && row < rows && icon_cell_free(col, row, icon_press_)) {
+                        paint_backdrop(old.x, old.y, old.w, old.h);
+                        icons_[icon_press_].col = col; icons_[icon_press_].row = row;
+                        changed();
+                    }
+                    draw_icon(icon_press_);
                 }
-                draw_icon(icon_press_);
             }
             icon_press_ = -1;
             icon_dragging_ = false;
@@ -1646,6 +1683,25 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
         invalidate(resize_preview_);
     }
 
+    if (band_active_) {
+        if (left_now) {                                  // тягнемо рамку: значки, яких вона торкається, — виділені
+            invalidate(band_);
+            band_ = {min64(band_x0_, mx_), min64(band_y0_, my_), max64(band_x0_, mx_) - min64(band_x0_, mx_) + 1,
+                     max64(band_y0_, my_) - min64(band_y0_, my_) + 1};
+            if (band_.y < kTopBarH) { band_.h -= kTopBarH - band_.y; band_.y = kTopBarH; }
+            invalidate(band_);
+            for (int i = 0; i < icon_count_; ++i) {
+                const Rect c = icon_cell(i);
+                const Rect inner{c.x + 16, c.y + 6, c.w - 32, c.h - 12};   // торкнутись самого значка, не порожнього краю
+                const bool in = !inner.intersect(band_).empty() && band_.w > 3 && band_.h > 3;
+                if (in != icon_picked_[i]) { icon_picked_[i] = in; draw_icon(i); }
+            }
+        } else {
+            invalidate(band_);
+            band_active_ = false;
+            band_ = {0, 0, 0, 0};
+        }
+    }
     if (icon_press_ >= 0 && left_now && (dx || dy)) {      // тягнемо значок: рамка показує, де він стане
         if (!icon_dragging_ && (max64(mx_ - icon_press_x_, icon_press_x_ - mx_) > 6 || max64(my_ - icon_press_y_, icon_press_y_ - my_) > 6))
             icon_dragging_ = true;
@@ -1741,9 +1797,19 @@ bool Desktop::right_click() {
         if (old >= 0 && old != hit) draw_icon(old);
         draw_icon(hit);
         const int app = icons_[hit].app;
-        add("Open", CtxOpen | app << 4);
-        add("Rename...", CtxRename | app << 4);
-        add("Remove from desktop", CtxRemoveDesk | app << 4);
+        const int np = picked_count();
+        if (icon_picked_[hit] && np > 1) {               // кілька виділених — дії для всіх
+            char a[32], b[40];
+            copy_str(a, "Open all (", 32); int k = 10; if (np >= 10) a[k++] = char('0' + np / 10); a[k++] = char('0' + np % 10); a[k++] = ')'; a[k] = 0;
+            copy_str(b, "Remove all from desktop", 40);
+            add(a, CtxOpenPicked);
+            add(b, CtxRemovePicked);
+        } else {
+            clear_picked();
+            add("Open", CtxOpen | app << 4);
+            add("Rename...", CtxRename | app << 4);
+            add("Remove from desktop", CtxRemoveDesk | app << 4);
+        }
     } else {
         add("Add a shortcut...", CtxAppsMenu);
         if (hidden_apps()) add("Show hidden apps in the menu", CtxUnhide);
@@ -1902,6 +1968,19 @@ void Desktop::compose(const Rect& area) {
         if (!part.empty())
             for (int64_t y = part.y; y < part.y + part.h; ++y)
                 copy_pixels(back_.row(y) + part.x, appmenu_buf_.row(y - m.y) + (part.x - m.x), part.w);
+    }
+    if (band_.w) {                                // рамка виділення: світла заливка і контур
+        const Rect g = band_.intersect(r);
+        const Rect d = band_;
+        if (!g.empty())
+            for (int64_t y = g.y; y < g.y + g.h; ++y) {
+                uint32_t* row = back_.row(y);
+                for (int64_t x = g.x; x < g.x + g.w; ++x) {
+                    if (x == d.x || x == d.x + d.w - 1 || y == d.y || y == d.y + d.h - 1) { row[x] = 0xFFB070; continue; }
+                    const uint32_t p = row[x];
+                    row[x] = ((((p >> 16) & 255) * 3 + 255) / 4) << 16 | ((((p >> 8) & 255) * 3 + 176) / 4) << 8 | (((p & 255) * 3 + 112) / 4);
+                }
+            }
     }
     if (drag_ghost_.w) {                          // рамка, куди стане значок
         const Rect g = drag_ghost_.intersect(r);

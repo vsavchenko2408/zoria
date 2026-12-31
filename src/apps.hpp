@@ -40,9 +40,12 @@ public:
     bool take_dirty(gui::Rect& r) override;
     void on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_t buttons) override;
     void on_wheel(int steps, int64_t x, int64_t y) override;
+    void on_resized() override { redraw(); }
 private:
     void redraw();
     int tab_ = 0;                 // 0 — програми, 1 — усі потоки
+    int sort_ = 1;                // 0 — за назвою, 1 — за процесором, 2 — за пам'яттю, 3 — за ID
+    bool desc_ = true;
     uint32_t selected_ = 0;       // id потоку
     int top_ = 0;
     char message_[64] = {};

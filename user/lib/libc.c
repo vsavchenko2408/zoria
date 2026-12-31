@@ -641,7 +641,8 @@ struct tm* gmtime(const time_t* t) {
     r.tm_mon = m; r.tm_mday = (int)days + 1; r.tm_isdst = 0;
     return &r;
 }
-struct tm* localtime(const time_t* t) { return gmtime(t); }
+int tz_offset_min(void);
+struct tm* localtime(const time_t* t) { time_t l = *t + (time_t)tz_offset_min() * 60; return gmtime(&l); }
 time_t mktime(struct tm* tm) {
     long y = tm->tm_year + 1900, days = 0;
     for (long i = 1970; i < y; ++i) days += is_leap(i) ? 366 : 365;

@@ -70,6 +70,7 @@ int stat_info(const char* path, struct zstat* st) {
     st->size = out[0]; st->is_dir = (int)out[1]; st->mtime = (long)out[2]; st->btime = (long)out[3];
     return 0;
 }
+int tz_offset_min(void) { return (int)syscall3(SYS_TZ, 0, 0, 0); }
 int rename_file(const char* from, const char* to) { return (int)syscall3(SYS_RENAME, (long)from, (long)to, 0); }
 int stat_file(const char* path, unsigned long* size, int* is_dir) {
     unsigned long out[2];

@@ -54,6 +54,7 @@
                                 pcm = 0 — вимкнути мікрофон; 0 — за секунду нічого не записалось */
 #define SYS_STAT2       34   /* (path, unsigned long out[4]) -> 0; out: розмір, тека?, змінено, створено (unix, 0 — невідомо) */
 #define SYS_RENAME      35   /* (from, to) -> 0; лише в межах одного диска (інакше E_FAIL — копіювати) */
+#define SYS_TZ          36   /* () -> зсув місцевого часу від UTC у хвилинах (з літнім часом) */
 #define E_BUSY -7
 
 struct zwifi_net {

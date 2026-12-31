@@ -162,6 +162,26 @@ uint64_t translate_in(uint64_t space, uint64_t virt) {
     return (pt[idx(virt, 0)] & kAddrMask) + (virt & 0xFFF);
 }
 
+// Скільки сторінок даних у нижній (програмній) половині — пам'ять програми.
+uint64_t user_pages(uint64_t space) {
+    uint64_t* root = pmm::phys_to_virt<uint64_t>(space);
+    uint64_t n = 0;
+    for (int i = 0; i < 256; ++i) {
+        if (!(root[i] & Present)) continue;
+        uint64_t* pdpt = table_at(root[i]);
+        for (int j = 0; j < 512; ++j) {
+            if (!(pdpt[j] & Present)) continue;
+            uint64_t* pd = table_at(pdpt[j]);
+            for (int k = 0; k < 512; ++k) {
+                if (!(pd[k] & Present) || (pd[k] & Huge)) continue;
+                uint64_t* pt = table_at(pd[k]);
+                for (int l = 0; l < 512; ++l) n += (pt[l] & Present) ? 1 : 0;
+            }
+        }
+    }
+    return n;
+}
+
 void destroy_address_space(uint64_t space) {
     IrqGuard guard;
     uint64_t* root = pmm::phys_to_virt<uint64_t>(space);

@@ -306,6 +306,13 @@ private:
     bool icon_dragging_ = false;
     Rect drag_ghost_{0, 0, 0, 0};
     bool right_click();
+    // Виділення рамкою на столі.
+    bool icon_picked_[24] = {};
+    bool band_active_ = false;
+    int64_t band_x0_ = 0, band_y0_ = 0;
+    Rect band_{0, 0, 0, 0};
+    int picked_count() const { int n = 0; for (int i = 0; i < icon_count_; ++i) n += icon_picked_[i]; return n; }
+    void clear_picked();
     Rect icon_rect_at(int col, int row) const;
     bool icon_cell_free(int col, int row, int except) const;
     uint64_t icon_click_tick_ = 0;
