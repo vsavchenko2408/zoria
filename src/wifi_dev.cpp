@@ -6,7 +6,24 @@
 namespace wifi {
 
 namespace {
-bool usb() { return rtl::attached(); }
+volatile int g_mode = 0;
+bool usb() { return g_mode == 2 || (g_mode == 0 && rtl::attached()); }
+}
+
+bool use_usb() { return usb(); }
+void set_adapter_mode(int m) {
+    if (m < 0 || m > 2 || m == g_mode) return;
+    const bool was = usb();
+    g_mode = m;
+    if (was != usb()) {                                   // перемкнулись — старий адаптер відпускає мережу
+        wlan_adapter_gone();
+        if (usb()) rtl::request_scan(); else iwl::request_scan();
+    }
+}
+int adapter_mode() { return g_mode; }
+const char* adapter_name() {
+    if (usb()) return rtl::attached() ? "USB adapter (RTL8188EU)" : "USB adapter (not plugged in)";
+    return iwl::present() ? "built-in (Intel 5100)" : "built-in";
 }
 
 bool hw_ready() { return usb() ? rtl::hw_ready() : iwl::hw_ready(); }
@@ -37,10 +54,12 @@ void resume_builtin() { iwl::resume(); }
 void print_log() {
     if (usb()) {
         rtl::print_log();
-        console.print("Built-in Wi-Fi (Intel): ").print(iwl::status()).print(" - not used while the USB adapter is plugged in\n");
+        console.print("Built-in Wi-Fi (Intel): ").print(iwl::status()).print(" - not used now\n");
     } else {
         iwl::print_log();
+        if (rtl::attached()) console.print("USB Wi-Fi: plugged in, not used now (Settings > Network)\n");
     }
+    print_connect_log();
     console.print("  connection: ").print(connect_status());
     if (connected()) console.print(" to ").print(connected_ssid());
     console.print('\n');

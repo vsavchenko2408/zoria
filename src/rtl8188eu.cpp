@@ -612,7 +612,7 @@ void process_rx(int got) {
             }
             if (g_fcs && flen > 4) flen -= 4;
             parse_frame(frame, flen, rssi, g_channel_now);
-            wlan_on_frame(frame, flen, rssi);
+            if (use_usb()) wlan_on_frame(frame, flen, rssi);
         }
         int next = 24 + drvinfo + shift + pktlen;
         next = (next + 127) & ~127;
@@ -679,8 +679,9 @@ void wifi_thread(void* arg) {
     uint64_t last_tick = 0;
     for (;;) {
         if (usb::gone(dev) || gen != g_gen) break;     // адаптер зник або вже працює новий потік
-        if (timer::ticks() != last_tick) { last_tick = timer::ticks(); wlan_tick(); }
-        if (g_scan_requested && !g_scan_paused) {
+        const bool act = use_usb();
+        if (act && timer::ticks() != last_tick) { last_tick = timer::ticks(); wlan_tick(); }
+        if (act && g_scan_requested && !g_scan_paused) {
             g_scan_requested = false;
             do_scan();
             wlan_scan_done();
@@ -693,7 +694,7 @@ void wifi_thread(void* arg) {
     }
     if (gen != g_gen) return;                          // новий потік уже керує адаптером — нічого не чіпати
     g_ready = false;
-    wlan_adapter_gone();
+    if (use_usb()) wlan_adapter_gone();
 }
 
 } // namespace
@@ -783,9 +784,10 @@ bool probe(usb::Device* d) {
 
 void detach(usb::Device* d) {
     if (d != g_dev) return;
+    const bool was = use_usb();
     g_ready = false;
     g_rx_active = false;
-    wlan_adapter_gone();
+    if (was) wlan_adapter_gone();
     g_status = "no adapter";
 }
 

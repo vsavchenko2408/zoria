@@ -393,6 +393,26 @@ void dispatch_body(InterruptFrame* f) {
             r = 0;
             break;
         }
+        case SYS_WIFI_SAVED: {
+            if (!user_range(b, 33)) { r = E_BADPTR; break; }
+            if (!perms::need_cap(p->perms, perms::Wifi)) { r = E_DENIED; break; }
+            char ssid[33]; bool autoc;
+            if (!wifi::saved_info(int(a), ssid, autoc)) { r = E_FAIL; break; }
+            for (int i = 0; i < 33; ++i) reinterpret_cast<char*>(b)[i] = ssid[i];
+            r = 0;
+            break;
+        }
+        case SYS_WIFI_SAVE: {
+            if (!perms::need_cap(p->perms, perms::Wifi)) { r = E_DENIED; break; }
+            char ssid[33], pass[64];
+            int n = 0, m = 0;
+            if (a && user_range(a, 1)) { const char* s = reinterpret_cast<const char*>(a); for (; n < 32 && user_range(a + uint64_t(n), 1) && s[n]; ++n) ssid[n] = s[n]; }
+            if (b && user_range(b, 1)) { const char* s = reinterpret_cast<const char*>(b); for (; m < 63 && user_range(b + uint64_t(m), 1) && s[m]; ++m) pass[m] = s[m]; }
+            ssid[n] = 0; pass[m] = 0;
+            r = wifi::save_password(ssid, pass) ? 0 : E_FAIL;
+            for (int i = 0; i < 64; ++i) pass[i] = 0;
+            break;
+        }
         case SYS_WIFI_CONNECT: {
             if (!perms::need_cap(p->perms, perms::Wifi)) { r = E_DENIED; break; }
             char pass[64];

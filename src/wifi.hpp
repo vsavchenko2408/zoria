@@ -36,6 +36,17 @@ bool connect(int index, const char* password);
 bool connect_saved(int index);       // мережа вже збережена — підключитись без пароля
 bool is_saved(const char* ssid);
 void forget(const char* ssid);
+// Відомі мережі (порядок — пріоритет автопідключення).
+int saved_count();
+bool saved_info(int i, char ssid[33], bool& autoc);
+void saved_set_auto(int i, bool on);       // підключатися самому чи лише вручну
+void saved_move_up(int i);                 // вище у списку — важливіша
+bool save_password(const char* ssid, const char* password);   // додати / змінити пароль (8–63 символи)
+void print_connect_log();                  // для команди wifi
+// Який адаптер: 0 — сам (USB, якщо підключено), 1 — лише вбудований, 2 — лише USB.
+void set_adapter_mode(int m);
+int adapter_mode();
+const char* adapter_name();                // хто зараз працює
 void disconnect();
 bool connected();
 bool connecting();

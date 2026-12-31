@@ -17,6 +17,8 @@ void hw_leave();
 bool hw_send(const uint8_t* frame, int len, bool mgmt);   // кадр 802.11 без FCS
 void hw_pause_scan(bool pause);           // поки підключені — не перемикати канали
 
+bool use_usb();                           // працює USB-адаптер (інакше — вбудований)
+
 // Протокол (wlan.cpp): викликається з потоку активного адаптера.
 void wlan_on_frame(const uint8_t* f, int len, int rssi);
 void wlan_tick();                         // таймаути, повтори (кілька разів на секунду)

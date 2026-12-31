@@ -398,6 +398,13 @@ uint8_t g_ack_status[IWN_TX_RING_COUNT];
 uint64_t g_frames = 0, g_rx_errors = 0, g_tx_ok = 0, g_tx_fail = 0, g_dropped = 0;
 uint8_t g_last_fail = 0;
 
+// Що приходило від точки доступу і чим закінчувались передачі — для команди wifi.
+struct Trace { uint8_t fc0, fc1; uint16_t len; uint32_t flags; int8_t rssi; };
+Trace g_rx_trace[10]; int g_rx_trace_n = 0;
+struct TxTrace { uint8_t status, tries; };
+TxTrace g_tx_trace[8]; int g_tx_trace_n = 0;
+uint8_t g_trace_bssid[6]; bool g_trace_on = false;
+
 struct Calib { int len = 0; uint8_t buf[1024]; };
 Calib g_calib[5];
 
@@ -455,6 +462,15 @@ void handle(const uint8_t* buf) {
         const uint8_t* frame = body + sizeof(m);
         uint32_t flags;
         memcpy(&flags, frame + len, 4);
+        if (g_trace_on && len >= 24 && !(((frame[0] >> 2) & 3) == 0 && (frame[0] >> 4) == 8)) {   // без маяків
+            bool from = true;
+            for (int k = 0; k < 6; ++k) if (frame[10 + k] != g_trace_bssid[k]) from = false;
+            if (from) {
+                Trace& t = g_rx_trace[g_rx_trace_n % 10];
+                t.fc0 = frame[0]; t.fc1 = frame[1]; t.len = uint16_t(len); t.flags = flags; t.rssi = int8_t(rssi_of(g_last_stat));
+                ++g_rx_trace_n;
+            }
+        }
         if ((flags & IWN_RX_NOERROR) != IWN_RX_NOERROR) { ++g_rx_errors; break; }
         ++g_frames;
         if (g_rxq_count == kRxQueue) { ++g_dropped; break; }
@@ -473,6 +489,7 @@ void handle(const uint8_t* buf) {
         const uint8_t status = uint8_t(st.stat.status & 0xff);
         if (status == IWN_TX_STATUS_SUCCESS || status == IWN_TX_STATUS_DIRECT_DONE) ++g_tx_ok;
         else { ++g_tx_fail; g_last_fail = status; }
+        if (g_trace_on) { g_tx_trace[g_tx_trace_n % 8] = {status, st.ackfailcnt}; ++g_tx_trace_n; }
         IrqGuard g;
         reset_sched(kDataQ, d.idx);
         if (g_txq[kDataQ].queued > 0) --g_txq[kDataQ].queued;
@@ -796,9 +813,10 @@ bool rxon_commit() {
     g_rxon.flags = IWN_RXON_TSF | IWN_RXON_CTS_TO_SELF;
     if (g24) g_rxon.flags |= IWN_RXON_AUTO | IWN_RXON_24GHZ;
     // Ключів у прошивці немає: розшифровує wlan.cpp, прошивка кадрів не чіпає.
-    // Маяки пропускаємо завжди: з них список мереж і ознака, що точка поруч.
-    g_rxon.filter = IWN_FILTER_MULTICAST | IWN_FILTER_BEACON | IWN_FILTER_NODECRYPT | (1u << 4);
+    g_rxon.filter = IWN_FILTER_MULTICAST | IWN_FILTER_NODECRYPT | (1u << 4);
+    // Поки не в мережі — пропускаємо всі маяки (список мереж); у мережі — як iwn і Linux.
     if (g_assoc) { g_rxon.filter |= IWN_FILTER_BSS; g_rxon.associd = g_aid; }
+    else g_rxon.filter |= IWN_FILTER_BEACON;
     g_rxon.cck_mask = g24 ? 0x0f : 0;
     g_rxon.ofdm_mask = g_joined ? 0x15 : 0xff;
     g_rxon.ht_single_mask = g_rxon.ht_dual_mask = g_rxon.ht_triple_mask = 0xff;
@@ -1248,7 +1266,7 @@ void intel_thread(void* arg) {
     }
 }
 
-bool active() { return g_ready && !rtl::attached(); }
+bool active() { return g_ready && !use_usb(); }
 
 } // namespace
 
@@ -1277,6 +1295,9 @@ void hw_set_channel(int channel) {
 
 void hw_join(const uint8_t bssid[6]) {
     memcpy(g_bssid, bssid, 6);
+    memcpy(g_trace_bssid, bssid, 6);
+    g_rx_trace_n = g_tx_trace_n = 0;
+    g_trace_on = true;
     g_joined = true;
     g_assoc = false;
     g_bcn_tsf = 0;
@@ -1289,7 +1310,7 @@ void hw_join(const uint8_t bssid[6]) {
 void hw_assoc(uint16_t aid) {
     g_aid = aid;
     g_assoc = true;
-    rxon_commit();
+    logf(rxon_commit() ? "associated, id" : "associated, but setup failed, id", aid);
 }
 
 void hw_leave() {
@@ -1319,6 +1340,23 @@ void print_log() {
         console.print("  frames received ").dec(g_frames).print(", beacons ").dec(g_beacons).print(", bad ").dec(g_rx_errors)
                .print(", sent ok ").dec(g_tx_ok).print(", send failed ").dec(g_tx_fail).print('\n');
     if (g_tx_fail) console.print("  last send failure code 0x").hex(g_last_fail).print('\n');
+    if (g_trace_on) {
+        console.print("  router -> us (type/len/flags):");
+        const int n = g_rx_trace_n < 10 ? g_rx_trace_n : 10;
+        if (!n) console.print(" nothing");
+        for (int i = g_rx_trace_n - n; i < g_rx_trace_n; ++i) {
+            const Trace& t = g_rx_trace[i % 10];
+            const int type = (t.fc0 >> 2) & 3, sub = t.fc0 >> 4;
+            console.print(' ').print(type == 0 ? "m" : type == 2 ? "d" : "c").dec(uint64_t(sub)).print('/').dec(t.len);
+            if ((t.flags & IWN_RX_NOERROR) != IWN_RX_NOERROR) console.print("!").hex(t.flags & 0xffff);
+        }
+        console.print("\n  sends (status/retries):");
+        const int m = g_tx_trace_n < 8 ? g_tx_trace_n : 8;
+        if (!m) console.print(" none");
+        for (int i = g_tx_trace_n - m; i < g_tx_trace_n; ++i)
+            console.print(' ').hex(g_tx_trace[i % 8].status).print('/').dec(g_tx_trace[i % 8].tries);
+        console.print('\n');
+    }
 }
 
 } // namespace iwl

@@ -55,6 +55,8 @@
 #define SYS_STAT2       34   /* (path, unsigned long out[4]) -> 0; out: розмір, тека?, змінено, створено (unix, 0 — невідомо) */
 #define SYS_RENAME      35   /* (from, to) -> 0; лише в межах одного диска (інакше E_FAIL — копіювати) */
 #define SYS_TZ          36   /* () -> зсув місцевого часу від UTC у хвилинах (з літнім часом) */
+#define SYS_WIFI_SAVED  37   /* (int index, char ssid[33]) -> 0: назва відомої мережі */
+#define SYS_WIFI_SAVE   38   /* (const char* ssid, const char* password) -> 0: запам'ятати / змінити пароль */
 #define E_BUSY -7
 
 struct zwifi_net {

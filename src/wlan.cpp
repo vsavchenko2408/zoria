@@ -90,10 +90,13 @@ void random_bytes(uint8_t* out, int n) {
     }
 }
 
-// ---- Збережені мережі (файл "SSID<tab>PMK у hex" по рядку) ------------------------------
+// ---- Збережені мережі (файл: "SSID<tab>PMK у hex[<tab>manual]" по рядку) --------------
+// Порядок у файлі — пріоритет: з кількох знайомих мереж поруч підключаємось до вищої.
+// "manual" — не підключатися самому (лише коли користувач вибере мережу).
+constexpr int kMaxSaved = 16;
 char g_store[64] = "";
-struct Saved { char ssid[33]; uint8_t pmk[32]; };
-Saved g_saved[8];
+struct Saved { char ssid[33]; uint8_t pmk[32]; bool autoc; };
+Saved g_saved[kMaxSaved];
 int g_saved_count = 0;
 bool g_saved_loaded = false;
 
@@ -102,15 +105,16 @@ int hexval(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f
 void load_saved() {
     if (g_saved_loaded || !g_store[0]) return;
     g_saved_loaded = true;
-    static char buf[1024];
+    static char buf[2048];
     const int64_t n = vfs::read(g_store, 0, buf, sizeof(buf) - 1);
     if (n <= 0) return;
-    for (int64_t i = 0; i < n && g_saved_count < 8;) {
+    for (int64_t i = 0; i < n && g_saved_count < kMaxSaved;) {
         int64_t j = i;
         while (j < n && buf[j] != '\n') ++j;
         int64_t tab = i;
         while (tab < j && buf[tab] != '\t') ++tab;
-        if (tab < j && j - tab - 1 == 64 && tab - i <= 32) {
+        const int64_t rest = j - tab - 1;
+        if (tab < j && (rest == 64 || (rest > 65 && buf[tab + 65] == '\t')) && tab - i <= 32) {
             Saved& s = g_saved[g_saved_count];
             int k = 0;
             for (int64_t p = i; p < tab; ++p) s.ssid[k++] = buf[p];
@@ -121,6 +125,7 @@ void load_saved() {
                 if (h < 0 || l < 0) ok = false;
                 s.pmk[b] = uint8_t(h * 16 + l);
             }
+            s.autoc = !(rest > 65 && buf[tab + 66] == 'm');
             if (ok) ++g_saved_count;
         }
         i = j + 1;
@@ -129,13 +134,14 @@ void load_saved() {
 
 void write_saved() {
     if (!g_store[0]) return;
-    static char buf[1024];
+    static char buf[2048];
     int n = 0;
     const char* hx = "0123456789abcdef";
     for (int i = 0; i < g_saved_count; ++i) {
         for (const char* p = g_saved[i].ssid; *p; ++p) buf[n++] = *p;
         buf[n++] = '\t';
         for (int b = 0; b < 32; ++b) { buf[n++] = hx[g_saved[i].pmk[b] >> 4]; buf[n++] = hx[g_saved[i].pmk[b] & 15]; }
+        if (!g_saved[i].autoc) { const char* m = "\tmanual"; while (*m) buf[n++] = *m++; }
         buf[n++] = '\n';
     }
     vfs::Entry e;
@@ -154,15 +160,20 @@ Saved* find_saved(const char* ssid) {
     return nullptr;
 }
 
+Saved* add_saved(const char* ssid) {
+    Saved* s = find_saved(ssid);
+    if (s) return s;
+    if (g_saved_count == kMaxSaved) { for (int i = 1; i < kMaxSaved; ++i) g_saved[i - 1] = g_saved[i]; --g_saved_count; }
+    s = &g_saved[g_saved_count++];
+    int k = 0;
+    for (; ssid[k] && k < 32; ++k) s->ssid[k] = ssid[k];
+    s->ssid[k] = 0;
+    s->autoc = true;
+    return s;
+}
+
 void remember() {
-    Saved* s = find_saved(g_ssid);
-    if (!s) {
-        if (g_saved_count == 8) { for (int i = 1; i < 8; ++i) g_saved[i - 1] = g_saved[i]; --g_saved_count; }
-        s = &g_saved[g_saved_count++];
-        int k = 0;
-        for (; g_ssid[k]; ++k) s->ssid[k] = g_ssid[k];
-        s->ssid[k] = 0;
-    }
+    Saved* s = add_saved(g_ssid);
     copy(s->pmk, g_pmk, 32);
     write_saved();
 }
@@ -297,10 +308,15 @@ void send_assoc() {
     b[n++] = 10; b[n++] = 0;                                // інтервал прослуховування
     const int sl = slen(g_ssid);
     b[n++] = 0; b[n++] = uint8_t(sl); copy(b + n, g_ssid, sl); n += sl;
-    const uint8_t rates[] = {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24};
-    copy(b + n, rates, sizeof(rates)); n += sizeof(rates);
-    const uint8_t ext[] = {50, 4, 0x30, 0x48, 0x60, 0x6c};
-    copy(b + n, ext, sizeof(ext)); n += sizeof(ext);
+    if (g_channel > 14) {                                   // 5 ГГц: лише OFDM (6 і 12, 24 — основні)
+        const uint8_t rates[] = {1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c};
+        copy(b + n, rates, sizeof(rates)); n += sizeof(rates);
+    } else {
+        const uint8_t rates[] = {1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24};
+        copy(b + n, rates, sizeof(rates)); n += sizeof(rates);
+        const uint8_t ext[] = {50, 4, 0x30, 0x48, 0x60, 0x6c};
+        copy(b + n, ext, sizeof(ext)); n += sizeof(ext);
+    }
     if (g_secure) { copy(b + n, g_rsn_ie, 22); n += 22; }
     send_mgmt(0, b, n);
 }
@@ -442,10 +458,12 @@ void handle_eapol(uint8_t* e, int len, bool was_encrypted) {
 }
 
 // ---- Прийом кадрів даних ------------------------------------------------------------------
+uint32_t g_rx_data = 0, g_rx_eapol = 0;     // для команди wifi: що дійшло від точки
 void handle_data(const uint8_t* f, int len) {
     const uint8_t fc0 = f[0], fc1 = f[1];
     if ((fc1 & 3) != 2) return;                              // лише "від точки доступу"
     if (!same(f + 10, g_bssid, 6)) return;
+    ++g_rx_data;
     const uint8_t* a1 = f + 4;
     const uint8_t* sa = f + 16;
     const bool group = a1[0] & 1;
@@ -495,7 +513,7 @@ void handle_data(const uint8_t* f, int len) {
     }
     if (blen < 8 || !same(body, kSnap, 6)) return;
     const uint16_t type = be16(body + 6);
-    if (type == 0x888E) { handle_eapol(body + 8, blen - 8, was_encrypted); return; }
+    if (type == 0x888E) { ++g_rx_eapol; handle_eapol(body + 8, blen - 8, was_encrypted); return; }
     if (g_state != State::Connected) return;
     if (g_secure && !was_encrypted) return;                  // у захищеній мережі відкриті кадри не приймаємо
     push_eth(a1, sa, body + 6, blen - 6);
@@ -511,6 +529,7 @@ void start_connect(const Network& n, const uint8_t* pmk) {
     g_rsn_ie[7] = n.group_cipher ? n.group_cipher : 4;     // шифр групи — як у точки доступу
     g_tk_ok = g_gtk_ok = g_replay_ok = false;
     g_msg1_count = 0;
+    g_rx_data = g_rx_eapol = 0;
     g_tries = 0;
     hw_pause_scan(true);
     hw_set_channel(g_channel);
@@ -619,9 +638,13 @@ void wlan_scan_done() {
     load_saved();
     Network nets[32];
     const int n = networks(nets, 32);
-    for (int i = 0; i < n; ++i) {                            // список уже від найсильнішої
-        Saved* s = find_saved(nets[i].ssid);
-        if (s && nets[i].ssid[0]) { connect_saved(i); return; }
+    for (int k = 0; k < g_saved_count; ++k) {                // за пріоритетом зі списку відомих
+        if (!g_saved[k].autoc) continue;
+        for (int i = 0; i < n; ++i) {                        // список мереж — від найсильнішої
+            int c = 0;
+            while (nets[i].ssid[c] && nets[i].ssid[c] == g_saved[k].ssid[c]) ++c;
+            if (nets[i].ssid[0] && !nets[i].ssid[c] && !g_saved[k].ssid[c]) { connect_saved(i); return; }
+        }
     }
 }
 
@@ -670,6 +693,45 @@ void forget(const char* ssid) {
     for (int k = i + 1; k < g_saved_count; ++k) g_saved[k - 1] = g_saved[k];
     --g_saved_count;
     write_saved();
+}
+
+int saved_count() { load_saved(); return g_saved_count; }
+bool saved_info(int i, char ssid[33], bool& autoc) {
+    load_saved();
+    if (i < 0 || i >= g_saved_count) return false;
+    copy(ssid, g_saved[i].ssid, 33);
+    autoc = g_saved[i].autoc;
+    return true;
+}
+void saved_set_auto(int i, bool on) {
+    load_saved();
+    if (i < 0 || i >= g_saved_count) return;
+    g_saved[i].autoc = on;
+    write_saved();
+}
+void saved_move_up(int i) {
+    load_saved();
+    if (i <= 0 || i >= g_saved_count) return;
+    const Saved t = g_saved[i]; g_saved[i] = g_saved[i - 1]; g_saved[i - 1] = t;
+    write_saved();
+}
+bool save_password(const char* ssid, const char* password) {
+    const int sl = slen(ssid), pl = slen(password);
+    if (sl < 1 || sl > 32 || pl < 8 || pl > 63) return false;
+    uint8_t pmk[32];
+    crypto::wpa_pmk(password, reinterpret_cast<const uint8_t*>(ssid), uint32_t(sl), pmk);
+    load_saved();
+    Saved* s = add_saved(ssid);
+    copy(s->pmk, pmk, 32);
+    zero(pmk, 32);
+    write_saved();
+    return true;
+}
+void print_connect_log() {
+    if (g_state == State::Idle && !g_ssid[0]) return;
+    console.print("  last try: ").print(g_ssid).print(" ch ").dec(uint64_t(g_channel))
+           .print(", data from router ").dec(g_rx_data).print(", key messages ").dec(g_rx_eapol)
+           .print(" (first ").dec(uint64_t(g_msg1_count)).print(")\n");
 }
 
 void disconnect() { g_pending_disconnect = true; }

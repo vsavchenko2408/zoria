@@ -29,6 +29,8 @@ long tcp_recv(int s, void* buf, long len, int timeout_ms) { return syscall5(SYS_
 void tcp_close(int s) { syscall3(SYS_TCP_CLOSE, s, 0, 0); }
 int  wifi_network(int index, struct zwifi_net* out) { return (int)syscall3(SYS_WIFI_NETWORK, index, (long)out, 0); }
 int  wifi_connect(int index, const char* password) { return (int)syscall3(SYS_WIFI_CONNECT, index, (long)password, 0); }
+int  wifi_saved(int index, char ssid[33]) { return (int)syscall3(SYS_WIFI_SAVED, index, (long)ssid, 0); }
+int  wifi_save(const char* ssid, const char* password) { return (int)syscall3(SYS_WIFI_SAVE, (long)ssid, (long)password, 0); }
 int  spawn(const char* path, const char* args) { return (int)syscall3(SYS_SPAWN, (long)path, (long)args, 0); }
 int  run(const char* path, const char* args, const char* out) { return (int)syscall3(SYS_RUN, (long)path, (long)args, (long)out); }
 int  run_wait(int job, int timeout_ms) { return (int)syscall3(SYS_RUN_WAIT, job, timeout_ms, 0); }

@@ -43,6 +43,8 @@ long tcp_send(int s, const void* buf, long len);
 long tcp_recv(int s, void* buf, long len, int timeout_ms);   /* 0 — закрито, -5 — нічого за час */
 void tcp_close(int s);
 int  wifi_connect(int index, const char* password);
+int  wifi_saved(int index, char ssid[33]);                 /* назва відомої мережі з номером index */
+int  wifi_save(const char* ssid, const char* password);    /* запам'ятати мережу / новий пароль */
 int  spawn(const char* path, const char* args);      /* запустити іншу програму окремо */
 /* Запустити програму, її вивід писати у файл out. Повертає номер завдання (або помилку < 0). */
 int  run(const char* path, const char* args, const char* out);

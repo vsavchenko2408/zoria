@@ -502,7 +502,8 @@ private:
     // Кнопка: малює й запам'ятовує, куди клікати (список будується щоразу при малюванні).
     void button(int64_t x, int64_t y, int64_t w, int64_t h, const char* label, bool active, gui::Desktop::Action a);
     void heading(int64_t y, const char* text);
-    Button buttons_[32];
+    static constexpr int kMaxButtons = 80;
+    Button buttons_[kMaxButtons];
     int nbuttons_ = 0;
     int page_ = PDisplay;
 };
@@ -525,6 +526,34 @@ void lid_off()     { g_lid_sleep = false; save_autostart(); settings_changed(); 
 void kbd_en()      { keyboard::set_layout(0); settings_changed(); }
 void kbd_uk()      { keyboard::set_layout(1); settings_changed(); }
 void wifi_scan()   { wifi::request_scan(); settings_changed(); }
+void wifi_disc()   { wifi::disconnect(); settings_changed(); }
+void wifi_add()    { shell::spawn_detached("/initrd/bin/wifipass", "wifipass -n", "/home"); }
+template <int M> void wifi_mode() { wifi::set_adapter_mode(M); desktop_save(); settings_changed(); }
+template <int I> void known_auto() {
+    char ssid[33]; bool a;
+    if (wifi::saved_info(I, ssid, a)) wifi::saved_set_auto(I, !a);
+    settings_changed();
+}
+template <int I> void known_up() { wifi::saved_move_up(I); settings_changed(); }
+template <int I> void known_pass() {
+    char args[24] = "wifipass -s ";
+    int k = 12;
+    if (I >= 10) args[k++] = char('0' + I / 10);
+    args[k++] = char('0' + I % 10);
+    args[k] = 0;
+    shell::spawn_detached("/initrd/bin/wifipass", args, "/home");
+}
+template <int I> void known_forget() {
+    char ssid[33]; bool a;
+    if (!wifi::saved_info(I, ssid, a)) return;
+    const char* cur = wifi::connected_ssid();
+    int k = 0;
+    while (cur[k] && cur[k] == ssid[k]) ++k;
+    if (cur[0] && !cur[k] && !ssid[k]) wifi::disconnect();
+    wifi::forget(ssid);
+    gui::desktop.notify("Wi-Fi", "The network was forgotten.");
+    settings_changed();
+}
 template <int M> void kbd_switch() { keyboard::set_switch_mode(M); desktop_save(); settings_changed(); }
 template <int D> void kbd_delay() { keyboard::set_repeat(D, keyboard::repeat_rate()); desktop_save(); settings_changed(); }
 template <int R> void kbd_rate() { keyboard::set_repeat(keyboard::repeat_delay(), R); desktop_save(); settings_changed(); }
@@ -562,7 +591,7 @@ void SettingsWindow::button(int64_t x, int64_t y, int64_t w, int64_t h, const ch
     while (label[n]) ++n;
     const unsigned sc = w >= 64 && int64_t(n) <= 4 && int64_t(n) * 16 + 8 <= w ? 2 : 1;   // короткі "On/Off/-/+" — великим
     c.draw_text(x + (w - int64_t(n) * 8 * sc) / 2, y + (h - 8 * int64_t(sc)) / 2, label, {255, 255, 255}, sc);
-    if (a && nbuttons_ < 32) buttons_[nbuttons_++] = {x, y, w, h, a};
+    if (a && nbuttons_ < kMaxButtons) buttons_[nbuttons_++] = {x, y, w, h, a};
 }
 
 void SettingsWindow::heading(int64_t y, const char* text) {
@@ -584,7 +613,7 @@ void SettingsWindow::refresh() {
         if (on) { c.fill_rect(6, y, kSideW - 12, 40, {74, 62, 108}); c.fill_rect(6, y, 3, 40, {255, 140, 60}); }
         gui::draw_icon_small(c, 16, y + 6, 28, kPageIcons[p], on ? Color{74, 62, 108} : Color{24, 22, 36});
         c.draw_text(54, y + 12, kPageNames[p], on ? Color{255, 255, 255} : text, 2);
-        if (nbuttons_ < 32) buttons_[nbuttons_++] = {6, y, kSideW - 12, 40, kPageOpen[p]};
+        if (nbuttons_ < kMaxButtons) buttons_[nbuttons_++] = {6, y, kSideW - 12, 40, kPageOpen[p]};
     }
     const int64_t X = kSideW + 20, B = kSideW + 200;   // підпис / елементи керування
     c.draw_text(X, 14, kPageNames[page_], {255, 180, 110}, 2);
@@ -656,13 +685,55 @@ void SettingsWindow::refresh() {
     }
     case PNetwork: {
         heading(62, "Wi-Fi");
-        if (!wifi::present()) c.draw_text(B, 66, wifi::status(), text, 1);
-        else if (wifi::connected()) { Text t; t << "connected to " << wifi::connected_ssid(); c.draw_text(B, 66, t.c_str(), text, 1); }
-        else if (wifi::connecting()) c.draw_text(B, 66, wifi::connect_status(), text, 1);
-        else c.draw_text(B, 66, "not connected", text, 1);
-        if (wifi::present()) button(B, 90, 160, 32, wifi::scanning() ? "Searching" : "Search", wifi::scanning(), wifi_scan);
-        c.draw_text(X, 150, "Choose a network: click the signal icon", dim, 1);
-        c.draw_text(X, 166, "at the right of the top bar.", dim, 1);
+        if (!wifi::present()) c.draw_text(B, 58, wifi::status(), text, 1);
+        else if (wifi::connected()) { Text t; t << "connected to " << wifi::connected_ssid(); c.draw_text(B, 58, t.c_str(), text, 1); }
+        else if (wifi::connecting()) c.draw_text(B, 58, wifi::connect_status(), text, 1);
+        else c.draw_text(B, 58, wifi::connect_status(), text, 1);
+        c.draw_text(B, 74, wifi::adapter_name(), dim, 1);
+        int64_t bx = X;
+        if (wifi::present()) { button(bx, 92, 120, 30, wifi::scanning() ? "Searching" : "Search", wifi::scanning(), wifi_scan); bx += 128; }
+        if (wifi::connected() || wifi::connecting()) { button(bx, 92, 120, 30, "Disconnect", false, wifi_disc); bx += 128; }
+        button(bx, 92, 150, 30, "Add network...", false, wifi_add);
+        heading(144, "Adapter");
+        const int am = wifi::adapter_mode();
+        button(B, 136, 72, 30, "Auto", am == 0, wifi_mode<0>);
+        button(B + 80, 136, 96, 30, "Built-in", am == 1, wifi_mode<1>);
+        button(B + 184, 136, 72, 30, "USB", am == 2, wifi_mode<2>);
+        c.draw_text(X, 174, "Auto: the USB adapter if plugged in.", dim, 1);
+        heading(200, "Known networks");
+        c.draw_text(X, 220, "Top = tried first. Manual: only on click.", dim, 1);
+        static constexpr PageAction kAuto[] = {known_auto<0>, known_auto<1>, known_auto<2>, known_auto<3>, known_auto<4>, known_auto<5>, known_auto<6>, known_auto<7>,
+                                               known_auto<8>, known_auto<9>, known_auto<10>, known_auto<11>, known_auto<12>, known_auto<13>, known_auto<14>, known_auto<15>};
+        static constexpr PageAction kUp[] = {known_up<0>, known_up<1>, known_up<2>, known_up<3>, known_up<4>, known_up<5>, known_up<6>, known_up<7>,
+                                             known_up<8>, known_up<9>, known_up<10>, known_up<11>, known_up<12>, known_up<13>, known_up<14>, known_up<15>};
+        static constexpr PageAction kPass[] = {known_pass<0>, known_pass<1>, known_pass<2>, known_pass<3>, known_pass<4>, known_pass<5>, known_pass<6>, known_pass<7>,
+                                               known_pass<8>, known_pass<9>, known_pass<10>, known_pass<11>, known_pass<12>, known_pass<13>, known_pass<14>, known_pass<15>};
+        static constexpr PageAction kForget[] = {known_forget<0>, known_forget<1>, known_forget<2>, known_forget<3>, known_forget<4>, known_forget<5>, known_forget<6>, known_forget<7>,
+                                                 known_forget<8>, known_forget<9>, known_forget<10>, known_forget<11>, known_forget<12>, known_forget<13>, known_forget<14>, known_forget<15>};
+        const int nk = wifi::saved_count();
+        int64_t y = 236;
+        if (!nk) c.draw_text(X, y + 6, g_config_dir[0] ? "none yet - connect to a network or add one" : "no disk: networks are not saved", dim, 1);
+        const int64_t bw = 4 * 6 + 84 + 44 + 92 + 76;               // ширина кнопок рядка
+        for (int i = 0; i < nk && i < 16 && y + 30 <= kH - 6; ++i, y += 34) {
+            char ssid[33]; bool autoc;
+            if (!wifi::saved_info(i, ssid, autoc)) break;
+            const char* cur = wifi::connected_ssid();
+            int k = 0;
+            while (cur[k] && cur[k] == ssid[k]) ++k;
+            const bool here = cur[0] && !cur[k] && !ssid[k];
+            const int64_t room = (kW - 20 - bw - X - 8) / 8;            // скільки літер влазить
+            char name[40]; int n = 0;
+            for (; ssid[n] && n < 32 && n < room; ++n) name[n] = ssid[n];
+            if (ssid[n] && n > 2) { name[n - 2] = '.'; name[n - 1] = '.'; }
+            name[n] = 0;
+            c.fill_rect(X, y, kW - X - 20, 30, here ? Color{54, 70, 60} : Color{40, 37, 58});
+            c.draw_text(X + 8, y + 11, name, here ? Color{170, 255, 190} : text, 1);
+            int64_t x = kW - 20 - bw + 6;
+            button(x, y + 2, 84, 26, autoc ? "Auto" : "Manual", autoc, kAuto[i]); x += 90;
+            button(x, y + 2, 44, 26, "Up", false, i > 0 ? kUp[i] : nullptr); x += 50;
+            button(x, y + 2, 92, 26, "Password", false, kPass[i]); x += 98;
+            button(x, y + 2, 76, 26, "Forget", false, kForget[i]);
+        }
         break;
     }
     case PKeyboard: {
@@ -1621,6 +1692,7 @@ void desktop_save() {
     int n = gui::desktop.save_config(text, 1900);
     Text k;
     k << "kbd=" << uint64_t(keyboard::switch_mode()) << "," << uint64_t(keyboard::repeat_delay()) << "," << uint64_t(keyboard::repeat_rate()) << "\n";
+    k << "wifi=" << uint64_t(wifi::adapter_mode()) << "\n";
     for (const char* p = k.c_str(); *p && n < 2040; ++p) text[n++] = *p;
     char path[64];
     desktop_path(path);
@@ -1650,6 +1722,9 @@ void desktop_load() {
             keyboard::set_switch_mode(v[0]);
             if (v[1] != 1 || v[2] != 1) keyboard::set_repeat(v[1], v[2]);
         }
+    for (int64_t i = 0; i + 5 < n; ++i)                  // wifi=адаптер (0 сам, 1 вбудований, 2 USB)
+        if ((i == 0 || text[i - 1] == '\n') && text[i] == 'w' && text[i + 1] == 'i' && text[i + 2] == 'f' && text[i + 3] == 'i' && text[i + 4] == '=')
+            if (text[i + 5] >= '0' && text[i + 5] <= '2') wifi::set_adapter_mode(text[i + 5] - '0');
 }
 
 // ---- Свої програми в автозапуску: файл <config>/startup, команда на рядок -----------------
