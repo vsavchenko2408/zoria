@@ -22,5 +22,6 @@ calc
 zcc       read:/initrd  rw:/home  rw:/usb*  rw:/sd*  rw:/hd*
 edit      spawn  rw:/home  rw:/usb*  rw:/sd*  rw:/hd*  read:/initrd
 play      read:/home  read:/usb*  read:/sd*  read:/hd*  read:/initrd
+view      read:/home  read:/usb*  read:/sd*  read:/hd*  read:/initrd
 rec       mic  rw:/home  rw:/usb*  rw:/hd*  rw:/sd*
 screenrec screen  mic  rw:/home/Videos

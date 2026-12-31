@@ -337,6 +337,15 @@ void draw_app_icon(Framebuffer& fb, int64_t x, int64_t y, Desktop::Icon icon) {
         round_tile(fb, x, y, s, {230, 120, 60});
         for (int k = 0; k < 16; ++k) fb.fill_rect(uint64_t(x + 17 + k), uint64_t(y + 10 + k), 1, uint64_t(28 - 2 * k > 0 ? 28 - 2 * k : 1), white);
         break;
+    case Icon::Images:                                             // рамка з горами й сонцем
+        round_tile(fb, x, y, s, {40, 170, 190});
+        fb.fill_rect(uint64_t(x + 8), uint64_t(y + 10), 32, 28, white);
+        fb.fill_rect(uint64_t(x + 10), uint64_t(y + 12), 28, 24, {150, 210, 245});
+        disc(fb, x + 31, y + 18, 3, {255, 220, 80});
+        for (int k = 0; k < 10; ++k) fb.fill_rect(uint64_t(x + 14 - k / 2 + 0), uint64_t(y + 26 + k / 1 - 0), uint64_t(k + 1), 1, {70, 150, 90});
+        for (int k = 0; k < 12; ++k) fb.fill_rect(uint64_t(x + 24 - k), uint64_t(y + 24 + k), uint64_t(2 * k + 1 > 14 ? 14 : 2 * k + 1), 1, {50, 130, 80});
+        fb.fill_rect(uint64_t(x + 10), uint64_t(y + 34), 28, 2, {50, 130, 80});
+        break;
     }
 }
 

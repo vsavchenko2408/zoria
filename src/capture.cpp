@@ -58,7 +58,8 @@ void make_path(char* out, const char* dir, const char* prefix, const char* ext) 
 
 bool have_home() { vfs::Entry e; return vfs::stat("/home", e) && e.is_dir; }
 
-void open_pictures(int) { shell::spawn_detached("/initrd/bin/files", "files /home/Pictures", "/home"); }
+char g_last_shot[110];
+void open_last_shot(int) { shell::spawn_detached("/initrd/bin/view", g_last_shot, "/home"); }   // клік по сповіщенню — показати знімок
 void open_videos(int) { shell::spawn_detached("/initrd/bin/files", "files /home/Videos", "/home"); }
 
 // ---- Знімок: збереження у фоні (стиснення PNG — частка секунди) ---------------------------
@@ -70,7 +71,9 @@ void shot_thread(void* arg) {
     for (const char* p = job->path; *p; ++p) if (*p == '/') name = p + 1;
     static char shown[64];
     copy_str(shown, name, sizeof(shown));
-    if (ok) gui::desktop.notify("Screenshot saved", shown, open_pictures, 0);
+    copy_str(g_last_shot, "view ", sizeof(g_last_shot));
+    copy_str(g_last_shot + 5, job->path, sizeof(g_last_shot) - 5);
+    if (ok) gui::desktop.notify("Screenshot saved", shown, open_last_shot, 0);
     else gui::desktop.notify("Screenshot", "Could not save the picture.");
     heap::free(job->px);
     heap::free(job);

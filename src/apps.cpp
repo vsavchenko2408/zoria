@@ -895,6 +895,7 @@ void menu_files()    { shell::launch("files"); }
 void menu_web()      { shell::launch("web"); }
 void menu_code()     { shell::launch("edit"); }
 void menu_notes()    { shell::launch("notes"); }
+void menu_images()   { shell::spawn_detached("/initrd/bin/view", "view /home/Pictures", "/home"); }
 void menu_sysinfo()  { shell::launch("sysinfo"); }
 
 // ---- Сон ----
@@ -1894,6 +1895,7 @@ void start_desktop(Framebuffer* screen) {
     using D = gui::Desktop;
     // Меню програм: категорії, як у Cinnamon.
     gui::desktop.add_app("calc", "Calculator", "Add, subtract, multiply", D::CatAccessories, I::Calc, menu_calc);
+    gui::desktop.add_app("view", "Images", "View pictures: PNG, JPEG, GIF, BMP, WebP", D::CatAccessories, I::Images, menu_images);
     gui::desktop.add_app("notes", "Notes", "Write and keep text notes", D::CatAccessories, I::Notes, menu_notes);
     gui::desktop.add_app("paint", "Paint", "Draw pictures, save as BMP", D::CatAccessories, I::Paint, menu_paint);
     gui::desktop.add_app("screenshot", "Screenshot", "Capture or record the screen (Win+Shift+5)", D::CatAccessories, I::Display, capture::open_bar);

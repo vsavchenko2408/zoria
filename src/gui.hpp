@@ -116,7 +116,7 @@ public:
     void add_menu_item(const char* label, Action action);   // label == nullptr — роздільник
     // Значки на робочому столі (подвійний клік — відкрити).
     enum class Icon { Terminal, Files, Web, Code, Paint, Calc, Monitor, Settings, Notes, Info,
-                      Display, Power, Sound, Network, Keyboard, Startup };
+                      Display, Power, Sound, Network, Keyboard, Startup, Images };
     // Ярлик програми (за id з add_app) на робочому столі — у першу вільну клітинку.
     void place_icon(const char* id);
     // Меню програм (кнопка "Zoria"), як у Cinnamon/KDE: категорії зліва, програми справа,

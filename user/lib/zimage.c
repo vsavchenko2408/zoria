@@ -835,9 +835,133 @@ static int jpeg_decode(const u8* d, long len, zimage* out, char* err, int errlen
 }
 
 /* ============================== спільне ============================== */
+/* ============================== BMP ============================== */
+/* 1/4/8 біт з палітрою (також стиснення RLE4/RLE8), 16/24/32 біт, BI_BITFIELDS; рядки знизу вгору або згори. */
+static unsigned le16(const u8* p) { return (unsigned)p[0] | ((unsigned)p[1] << 8); }
+static uint32_t le32(const u8* p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+static int mask_shift(uint32_t m, int* bits) {   /* де починається маска і скільки в ній бітів */
+    int s = 0, b = 0;
+    if (!m) { *bits = 0; return 0; }
+    while (!(m & 1)) { m >>= 1; ++s; }
+    while (m & 1) { m >>= 1; ++b; }
+    *bits = b;
+    return s;
+}
+static unsigned mask_get(uint32_t v, uint32_t m, int sh, int bits) {
+    if (!bits) return 255;
+    unsigned x = (v & m) >> sh;
+    if (bits >= 8) return x >> (bits - 8);
+    return (x * 255u) / ((1u << bits) - 1);
+}
+
+static int bmp_decode(const u8* d, long len, zimage* out, char* err, int errlen) {
+    if (len < 26) { seterr(err, errlen, "BMP file is truncated"); return -1; }
+    const uint32_t off = le32(d + 10), hs = le32(d + 14);
+    long w, h;
+    unsigned bpp, comp = 0, ncolors = 0;
+    if (hs == 12) { w = (long)le16(d + 18); h = (int16_t)le16(d + 20); bpp = le16(d + 24); }   /* старий OS/2 */
+    else {
+        if (hs < 40 || len < 14 + 40) { seterr(err, errlen, "BMP header is not supported"); return -1; }
+        w = (int32_t)le32(d + 18); h = (int32_t)le32(d + 22); bpp = le16(d + 28); comp = le32(d + 30); ncolors = le32(d + 46);
+    }
+    const int top_down = h < 0;
+    if (h < 0) h = -h;
+    if (w <= 0 || h <= 0 || w > 32768 || h > 32768) { seterr(err, errlen, "BMP has a bad size"); return -1; }
+    uint32_t rm = 0, gm = 0, bm = 0, am = 0;
+    if (comp == 3 || comp == 6) {                      /* BI_BITFIELDS / ALPHABITFIELDS */
+        const long mp = hs >= 52 ? 14 + 40 : 14 + (long)hs;
+        if (mp + 12 > len) { seterr(err, errlen, "BMP file is truncated"); return -1; }
+        rm = le32(d + mp); gm = le32(d + mp + 4); bm = le32(d + mp + 8);
+        if ((hs >= 56 || comp == 6) && mp + 16 <= len) am = le32(d + mp + 12);
+    } else if (bpp == 16) { rm = 0x7C00; gm = 0x03E0; bm = 0x001F; }
+    else if (bpp == 32) { rm = 0xFF0000; gm = 0xFF00; bm = 0xFF; am = hs >= 56 ? le32(d + 14 + 52) : 0; }
+    if (!((comp == 0 && (bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32)) ||
+          ((comp == 3 || comp == 6) && (bpp == 16 || bpp == 32)) || (comp == 1 && bpp == 8) || (comp == 2 && bpp == 4))) {
+        seterr(err, errlen, "this BMP compression is not supported"); return -1;
+    }
+    /* палітра */
+    uint32_t pal[256];
+    for (int i = 0; i < 256; ++i) pal[i] = 0xFF000000u;
+    if (bpp <= 8) {
+        const int entry = hs == 12 ? 3 : 4;
+        unsigned n = ncolors && ncolors <= 256 ? ncolors : (1u << bpp);
+        const long pp = 14 + (long)hs;
+        for (unsigned i = 0; i < n && pp + (long)(i + 1) * entry <= len; ++i) {
+            const u8* c = d + pp + (long)i * entry;
+            pal[i] = 0xFF000000u | ((uint32_t)c[2] << 16) | ((uint32_t)c[1] << 8) | c[0];
+        }
+    }
+    if (off >= (uint32_t)len) { seterr(err, errlen, "BMP file is truncated"); return -1; }
+    if (!alloc_img(out, (int)w, (int)h)) { seterr(err, errlen, "picture is too big"); return -1; }
+    uint32_t* px = out->px;
+    for (long i = 0; i < w * h; ++i) px[i] = 0xFF000000u;
+#define ROWPTR(y) (px + (long)(top_down ? (y) : h - 1 - (y)) * w)
+    if (comp == 1 || comp == 2) {                        /* RLE8 / RLE4 */
+        long p = off, x = 0, y = 0;
+        while (p + 1 < len && y < h) {
+            unsigned n = d[p], c = d[p + 1];
+            p += 2;
+            if (n) {
+                uint32_t* r = ROWPTR(y);
+                for (unsigned k = 0; k < n && x < w; ++k, ++x)
+                    r[x] = pal[comp == 1 ? c : (k & 1 ? c & 15 : c >> 4)];
+            } else if (c == 0) { x = 0; ++y; }
+            else if (c == 1) break;
+            else if (c == 2) { if (p + 1 >= len) break; x += d[p]; y += d[p + 1]; p += 2; }
+            else {
+                uint32_t* r = ROWPTR(y);
+                const long bytes = comp == 1 ? c : (c + 1) / 2;
+                for (unsigned k = 0; k < c && p + (comp == 1 ? (long)k : (long)k / 2) < len; ++k, ++x)
+                    if (x < w) r[x] = pal[comp == 1 ? d[p + k] : ((k & 1) ? d[p + k / 2] & 15 : d[p + k / 2] >> 4)];
+                p += (bytes + 1) & ~1L;
+            }
+        }
+        return 0;
+    }
+    const long row = ((w * (long)bpp + 31) / 32) * 4;
+    int rs, gs, bs, as, rb, gb, bb, ab;
+    rs = mask_shift(rm, &rb); gs = mask_shift(gm, &gb); bs = mask_shift(bm, &bb); as = mask_shift(am, &ab);
+    int any_alpha = 0;
+    for (long y = 0; y < h; ++y) {
+        const long ro = off + (long)(h - 1 - y) * row;   /* у файлі рядок y=0 — нижній (якщо не top_down) */
+        const long src = top_down ? off + y * row : ro;
+        uint32_t* r = px + y * w;
+        if (src + row > len) break;                       /* обрізаний файл — решта чорна */
+        const u8* s = d + src;
+        for (long x = 0; x < w; ++x) {
+            uint32_t v;
+            switch (bpp) {
+            case 1: r[x] = pal[(s[x >> 3] >> (7 - (x & 7))) & 1]; continue;
+            case 4: r[x] = pal[(x & 1) ? s[x >> 1] & 15 : s[x >> 1] >> 4]; continue;
+            case 8: r[x] = pal[s[x]]; continue;
+            case 24: r[x] = 0xFF000000u | ((uint32_t)s[x * 3 + 2] << 16) | ((uint32_t)s[x * 3 + 1] << 8) | s[x * 3]; continue;
+            case 16: v = le16(s + x * 2); break;
+            default: v = le32(s + x * 4); break;
+            }
+            unsigned a = ab ? mask_get(v, am, as, ab) : 255;
+            if (ab && a) any_alpha = 1;
+            r[x] = ((uint32_t)a << 24) | (mask_get(v, rm, rs, rb) << 16) | (mask_get(v, gm, gs, gb) << 8) | mask_get(v, bm, bs, bb);
+        }
+    }
+    if (ab && !any_alpha) for (long i = 0; i < w * h; ++i) px[i] |= 0xFF000000u;   /* альфа вся 0 — значить, її не використовували */
+#undef ROWPTR
+    return 0;
+}
+
+int zimg_webp_decode(const unsigned char* data, long len, zimage* out, char* err, int errlen);   /* zwebp.c */
+int zimg_webp_size(const unsigned char* data, long len, int* w, int* h);
+
 int zimg_size(const unsigned char* d, long len, int* w, int* h) {
     if (len >= 24 && !memcmp(d, "\x89PNG", 4)) { *w = (int)be32(d + 16); *h = (int)be32(d + 20); return 0; }
     if (len >= 10 && !memcmp(d, "GIF8", 4)) { *w = d[6] | (d[7] << 8); *h = d[8] | (d[9] << 8); return 0; }
+    if (len >= 26 && d[0] == 'B' && d[1] == 'M') {
+        if (le32(d + 14) == 12) { *w = (int)le16(d + 18); *h = (int16_t)le16(d + 20); }
+        else { *w = (int32_t)le32(d + 18); *h = (int32_t)le32(d + 22); }
+        if (*h < 0) *h = -*h;
+        return 0;
+    }
+    if (len >= 16 && !memcmp(d, "RIFF", 4) && !memcmp(d + 8, "WEBP", 4)) return zimg_webp_size(d, len, w, h);
     if (len >= 4 && d[0] == 0xFF && d[1] == 0xD8) {
         long p = 2;
         while (p + 9 < len) {
@@ -858,7 +982,8 @@ int zimg_decode(const unsigned char* data, long len, zimage* out, char* err, int
     if (len >= 8 && !memcmp(data, "\x89PNG\r\n\x1a\n", 8)) return png_decode(data, len, out, err, errlen);
     if (len >= 6 && (!memcmp(data, "GIF87a", 6) || !memcmp(data, "GIF89a", 6))) return gif_decode(data, len, out, err, errlen);
     if (len >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) return jpeg_decode(data, len, out, err, errlen);
-    if (len >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) { seterr(err, errlen, "WebP pictures are not supported yet"); return -1; }
+    if (len >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) return zimg_webp_decode(data, len, out, err, errlen);
+    if (len >= 2 && data[0] == 'B' && data[1] == 'M') return bmp_decode(data, len, out, err, errlen);
     if (len >= 5 && (!memcmp(data, "<svg", 4) || !memcmp(data, "<?xml", 5))) { seterr(err, errlen, "SVG pictures are not supported"); return -1; }
     seterr(err, errlen, "unknown picture format");
     return -1;
@@ -886,4 +1011,36 @@ int zimg_scale(const zimage* src, zimage* dst, int w, int h) {
         }
     }
     return 0;
+}
+
+/* EXIF Orientation (тег 0x0112) з блоку APP1 "Exif" у JPEG. */
+int zimg_orientation(const unsigned char* d, long len) {
+    if (len < 4 || d[0] != 0xFF || d[1] != 0xD8) return 1;
+    long p = 2;
+    while (p + 4 <= len && d[p] == 0xFF) {
+        const int m = d[p + 1];
+        const long sl = ((long)d[p + 2] << 8) | d[p + 3];
+        if (m == 0xDA || sl < 2) break;                     /* далі вже дані картинки */
+        if (m == 0xE1 && sl >= 16 && p + 2 + sl <= len && !memcmp(d + p + 4, "Exif\0\0", 6)) {
+            const u8* t = d + p + 10;
+            const long tl = sl - 8;
+            const int le = t[0] == 'I';
+            #define G16(o) (le ? (unsigned)(t[o] | t[(o) + 1] << 8) : (unsigned)(t[o] << 8 | t[(o) + 1]))
+            #define G32(o) (le ? ((uint32_t)G16(o) | (uint32_t)G16((o) + 2) << 16) : ((uint32_t)G16(o) << 16 | G16((o) + 2)))
+            if (tl < 8) return 1;
+            const uint32_t ifd = G32(4);
+            if (ifd + 2 > (uint32_t)tl) return 1;
+            const unsigned n = G16(ifd);
+            for (unsigned i = 0; i < n; ++i) {
+                const uint32_t e = ifd + 2 + i * 12;
+                if (e + 12 > (uint32_t)tl) break;
+                if (G16(e) == 0x0112) { const unsigned v = G16(e + 8); return v >= 1 && v <= 8 ? (int)v : 1; }
+            }
+            #undef G16
+            #undef G32
+            return 1;
+        }
+        p += 2 + sl;
+    }
+    return 1;
 }

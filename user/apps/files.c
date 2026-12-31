@@ -1,6 +1,7 @@
 /* files — файловий менеджер Zoria.
  * Подвійний клік: папка — відкрити, програма з /initrd/bin — запустити, текст — переглянути,
- * BMP, PNG, JPEG, GIF — показати картинку.
+ * BMP, PNG, JPEG, GIF, WebP — відкрити в переглядачі Images.
+ * Ліворуч — домашні теки й підключені флешки та SD-картки (список оновлюється сам).
  * Кнопки: Up, New folder, Rename, Copy, Cut, Paste, Delete, Info. Права кнопка — меню з тими ж діями.
  * Копіювання — файли й теки будь-якого розміру (шматками по 64 КБ); переміщення в межах диска —
  * миттєве (перейменування), між дисками — копія + видалення.
@@ -18,6 +19,8 @@
 #define LIST_H (H - LIST_Y - STATUS)
 #define ROWS (LIST_H / ROW)
 #define SCROLL_W 18
+#define LX (W >= 560 ? 156 : 0)      /* ширина бічної панелі "місця й пристрої" (у вузькому вікні — без неї) */
+#define SIDE_ROW 22
 
 #define MAX_ENTRIES 256
 #define NAME_LEN 64
@@ -53,6 +56,12 @@ static long view_len = 0;
 static int view_top = 0;
 static char view_title[NAME_LEN];
 
+/* Бічна панель: домашні теки й підключені носії */
+typedef struct { char label[40]; char path[64]; int header; } Place;
+static Place places[24];
+static int nplaces = 0;
+static char mounts_sig[256] = "";   /* список носіїв — щоб помітити, коли вставили або вийняли */
+
 static const uint32_t C_BG = RGB(30, 28, 44), C_BAR = RGB(46, 42, 66), C_TEXT = RGB(225, 225, 235),
                       C_DIM = RGB(150, 145, 175), C_SEL = RGB(255, 140, 60), C_BTN = RGB(70, 64, 96),
                       C_DIR = RGB(250, 200, 80), C_FILE = RGB(170, 180, 205);
@@ -87,6 +96,100 @@ static int is_text(const char* name) {
     static const char* ext[] = {".txt", ".md", ".c", ".h", ".cpp", ".hpp", ".conf", ".asm", ".cfg", ".log", ".ld"};
     for (unsigned i = 0; i < sizeof ext / sizeof *ext; ++i) if (ends_with(name, ext[i])) return 1;
     return strchr(name, '.') == 0;   /* без розширення (README, autostart) — теж як текст */
+}
+
+/* ---------- бічна панель ---------- */
+static void add_place(const char* label, const char* path, int header) {
+    if (nplaces >= 24) return;
+    snprintf(places[nplaces].label, sizeof places[nplaces].label, "%s", label);
+    snprintf(places[nplaces].path, sizeof places[nplaces].path, "%s", path);
+    places[nplaces].header = header;
+    ++nplaces;
+}
+static int dir_exists(const char* p) { unsigned long s; int d = 0; return stat_file(p, &s, &d) == 0 && d; }
+
+/* Повертає 1, якщо набір носіїв змінився. */
+static int build_places(void) {
+    static char buf[1024];
+    long n = listdir("/", buf, sizeof buf - 1);
+    if (n < 0) n = 0;
+    buf[n] = 0;
+    const int changed = strcmp(buf, mounts_sig) != 0;
+    snprintf(mounts_sig, sizeof mounts_sig, "%s", buf);
+    nplaces = 0;
+    add_place("PLACES", "", 1);
+    if (dir_exists("/home")) {
+        add_place("Home", "/home", 0);
+        static const char* sub[] = {"Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music"};
+        for (unsigned i = 0; i < sizeof sub / sizeof *sub; ++i) {
+            char p[64];
+            snprintf(p, sizeof p, "/home/%s", sub[i]);
+            if (dir_exists(p)) add_place(sub[i], p, 0);
+        }
+    }
+    add_place("DEVICES", "", 1);
+    int removable = 0;
+    for (char* p = buf; *p;) {
+        char* e = p;
+        while (*e && *e != '\n') ++e;
+        char name[32];
+        int len = (int)(e - p);
+        if (len > 0 && p[len - 1] == '/') --len;
+        if (len > 0 && len < 31) {
+            memcpy(name, p, (size_t)len); name[len] = 0;
+            char label[40], path[40];
+            snprintf(path, sizeof path, "/%s", name);
+            /* usb0p1 -> "USB stick", usb1p1 -> "USB stick 2", usb0p2 -> "USB stick (2)"; так само SD-картка */
+            const int usb = !strncmp(name, "usb", 3), sd = !strncmp(name, "sd", 2);
+            if (usb || sd) {
+                const char* q = name + (usb ? 3 : 2);
+                int dev = 0, part = 0;
+                while (*q >= '0' && *q <= '9') dev = dev * 10 + (*q++ - '0');
+                if (*q == 'p') { ++q; while (*q >= '0' && *q <= '9') part = part * 10 + (*q++ - '0'); }
+                int n = snprintf(label, sizeof label, "%s", usb ? "USB stick" : "SD card");
+                if (dev > 0) n += snprintf(label + n, sizeof label - (size_t)n, " %d", dev + 1);
+                if (part > 1) snprintf(label + n, sizeof label - (size_t)n, " (%d)", part);
+                add_place(label, path, 0);
+                ++removable;
+            }
+        }
+        p = *e ? e + 1 : e;
+    }
+    if (!removable) add_place("(none inserted)", "", 2);
+    add_place("All disks", "/", 0);
+    return changed;
+}
+
+static int place_at(int y) {
+    if (y < BAR) return -1;
+    int i = (y - BAR - 6) / SIDE_ROW;
+    return i >= 0 && i < nplaces && !places[i].header ? i : -1;
+}
+
+static void draw_side(void) {
+    if (!LX) return;
+    gfx_fill_rect(&cv, 0, BAR, LX, H - BAR - STATUS, RGB(36, 33, 52));
+    gfx_fill_rect(&cv, LX - 1, BAR, 1, H - BAR - STATUS, RGB(60, 56, 84));
+    /* найдовший шлях-префікс поточної теки — підсвічуємо */
+    int best = -1; size_t best_len = 0;
+    for (int i = 0; i < nplaces; ++i) {
+        size_t l = strlen(places[i].path);
+        if (!l || places[i].header) continue;
+        if (!strncmp(cwd, places[i].path, l) && (cwd[l] == 0 || cwd[l] == '/' || l == 1) && l > best_len) { best = i; best_len = l; }
+    }
+    for (int i = 0; i < nplaces; ++i) {
+        const int y = BAR + 6 + i * SIDE_ROW;
+        if (y + SIDE_ROW > H - STATUS) break;
+        if (places[i].header == 1) { gfx_text(&cv, 10, y + 9, places[i].label, C_DIM, 1); continue; }
+        if (places[i].header == 2) { gfx_text(&cv, 18, y + 7, places[i].label, RGB(110, 105, 135), 1); continue; }
+        if (i == best) gfx_fill_rect(&cv, 4, y + 1, LX - 9, SIDE_ROW - 2, C_SEL);
+        const int dev = places[i].path[1] == 'u' || (places[i].path[1] == 's' && places[i].path[2] == 'd');
+        /* значок: носій — маленька "флешка", тека — "теця" */
+        if (dev) { gfx_fill_rect(&cv, 12, y + 7, 12, 8, C_FILE); gfx_fill_rect(&cv, 24, y + 9, 3, 4, C_FILE); }
+        else { gfx_fill_rect(&cv, 12, y + 6, 5, 2, C_DIR); gfx_fill_rect(&cv, 12, y + 8, 13, 8, C_DIR); }
+        gfx_text(&cv, 32, y + 7, places[i].label, C_TEXT, 1);
+    }
+    gfx_show(&cv, 0, BAR, LX, H - BAR - STATUS);
 }
 
 /* ---------- читання папки ---------- */
@@ -134,6 +237,15 @@ static void load_dir(void) {
     snprintf(status, sizeof status, "%d items", count);
 }
 
+/* Перечитати теку, але лишити в нижньому рядку повідомлення про дію ("Pasted ...", "Deleted ..."). */
+static void reload_keep_status(void) {
+    char msg[sizeof status];
+    strcpy(msg, status);
+    load_dir();
+    strcpy(status, msg);
+}
+
+static void select_name(const char* name);
 static void draw_ctx(void);
 static void draw_info(void);
 static int remove_tree(const char* path, int depth);
@@ -166,9 +278,9 @@ static void draw_toolbar(void) {
 }
 
 static void draw_path(void) {
-    gfx_fill_rect(&cv, 0, BAR, W, 24, RGB(38, 35, 56));
-    gfx_text(&cv, 10, BAR + 8, mode == MODE_LIST ? cwd : view_title, C_DIM, 1);
-    gfx_show(&cv, 0, BAR, W, 24);
+    gfx_fill_rect(&cv, LX, BAR, W - LX, 24, RGB(38, 35, 56));
+    gfx_text(&cv, LX + 10, BAR + 8, mode == MODE_LIST ? cwd : view_title, C_DIM, 1);
+    gfx_show(&cv, LX, BAR, W - LX, 24);
 }
 
 static void draw_status(void) {
@@ -189,26 +301,28 @@ static void size_text(char* out, size_t n, unsigned long s) {
 }
 
 static void draw_list(void) {
-    gfx_fill_rect(&cv, 0, LIST_Y, W, LIST_H, C_BG);
+    gfx_fill_rect(&cv, LX, LIST_Y, W - LX, LIST_H, C_BG);
     for (int r = 0; r < ROWS && top + r < count; ++r) {
         const Entry* e = &entries[top + r];
         int y = LIST_Y + r * ROW;
-        if (top + r == selected) gfx_fill_rect(&cv, 4, y + 1, W - SCROLL_W - 8, ROW - 2, C_SEL);
+        if (top + r == selected) gfx_fill_rect(&cv, LX + 4, y + 1, W - SCROLL_W - 8 - LX, ROW - 2, C_SEL);
         /* значок: папка — жовта "теця" з вушком, файл — аркуш */
         if (e->is_dir) {
-            gfx_fill_rect(&cv, 12, y + 7, 7, 3, C_DIR);
-            gfx_fill_rect(&cv, 12, y + 9, 16, 10, C_DIR);
+            gfx_fill_rect(&cv, LX + 12, y + 7, 7, 3, C_DIR);
+            gfx_fill_rect(&cv, LX + 12, y + 9, 16, 10, C_DIR);
         } else {
-            gfx_fill_rect(&cv, 14, y + 5, 12, 15, C_FILE);
-            gfx_fill_rect(&cv, 16, y + 9, 8, 1, RGB(90, 95, 120));
-            gfx_fill_rect(&cv, 16, y + 12, 8, 1, RGB(90, 95, 120));
-            gfx_fill_rect(&cv, 16, y + 15, 6, 1, RGB(90, 95, 120));
+            gfx_fill_rect(&cv, LX + 14, y + 5, 12, 15, C_FILE);
+            gfx_fill_rect(&cv, LX + 16, y + 9, 8, 1, RGB(90, 95, 120));
+            gfx_fill_rect(&cv, LX + 16, y + 12, 8, 1, RGB(90, 95, 120));
+            gfx_fill_rect(&cv, LX + 16, y + 15, 6, 1, RGB(90, 95, 120));
         }
         char shown[40];
-        const int max_chars = 32;   /* довгі імена скорочуємо, щоб не налазили на розмір */
+        int max_chars = (W - LX - SCROLL_W - 40 - 90) / 16;   /* довгі імена скорочуємо, щоб не налазили на розмір */
+        if (max_chars > 38) max_chars = 38;
+        if (max_chars < 8) max_chars = 8;
         if ((int)strlen(e->name) > max_chars) { memcpy(shown, e->name, max_chars - 2); strcpy(shown + max_chars - 2, ".."); }
         else strcpy(shown, e->name);
-        gfx_text(&cv, 40, y + 4, shown, C_TEXT, 2);
+        gfx_text(&cv, LX + 40, y + 4, shown, C_TEXT, 2);
         if (!e->is_dir) {
             char s[24];
             size_text(s, sizeof s, e->size);
@@ -221,8 +335,8 @@ static void draw_list(void) {
         int th = LIST_H * ROWS / count, ty = LIST_Y + (LIST_H - th) * top / (count - ROWS);
         gfx_fill_rect(&cv, W - SCROLL_W + 4, ty, SCROLL_W - 8, th, C_BTN);
     }
-    if (!count) gfx_text(&cv, 40, LIST_Y + 12, "(empty folder)", C_DIM, 2);
-    gfx_show(&cv, 0, LIST_Y, W, LIST_H);
+    if (!count) gfx_text(&cv, LX + 40, LIST_Y + 12, "(empty folder)", C_DIM, 2);
+    gfx_show(&cv, LX, LIST_Y, W - LX, LIST_H);
 }
 
 /* ---------- перегляд ---------- */
@@ -250,7 +364,7 @@ static char* read_file(const char* path, long limit, long* out_len) {
     return buf;
 }
 
-#define TEXT_COLS ((W - SCROLL_W - 20) / 8)
+#define TEXT_COLS ((W - LX - SCROLL_W - 20) / 8)
 #define TEXT_ROWS (LIST_H / 12)
 
 /* Рядок номер `line` з урахуванням переносу довгих рядків. Повертає початок і довжину. */
@@ -270,16 +384,16 @@ static int text_line(int line, const char** start, int* len) {
 }
 
 static void draw_text_view(void) {
-    gfx_fill_rect(&cv, 0, LIST_Y, W, LIST_H, RGB(20, 19, 30));
+    gfx_fill_rect(&cv, LX, LIST_Y, W - LX, LIST_H, RGB(20, 19, 30));
     char line[TEXT_COLS + 1];
     for (int r = 0; r < TEXT_ROWS; ++r) {
         const char* s; int len;
         if (!text_line(view_top + r, &s, &len)) break;
         for (int i = 0; i < len; ++i) line[i] = (s[i] == '\t' || s[i] == '\r') ? ' ' : s[i];
         line[len] = 0;
-        gfx_text(&cv, 10, LIST_Y + 4 + r * 12, line, C_TEXT, 1);
+        gfx_text(&cv, LX + 10, LIST_Y + 4 + r * 12, line, C_TEXT, 1);
     }
-    gfx_show(&cv, 0, LIST_Y, W, LIST_H);
+    gfx_show(&cv, LX, LIST_Y, W - LX, LIST_H);
 }
 
 static void draw_image_view(void) {
@@ -355,6 +469,7 @@ static void draw_image_view(void) {
 
 static void redraw(void) {
     draw_toolbar();
+    draw_side();
     draw_path();
     if (mode == MODE_LIST) { draw_list(); if (ctx_open || info_open) { draw_ctx(); draw_info(); gfx_show(&cv, 0, 0, W, H); } }
     else if (mode == MODE_TEXT) draw_text_view();
@@ -389,8 +504,17 @@ static void open_selected(void) {
         draw_status();
         return;
     }
-    const int pic = ends_with(e->name, ".png") || ends_with(e->name, ".jpg") || ends_with(e->name, ".jpeg") || ends_with(e->name, ".gif");
-    if (ends_with(e->name, ".bmp") || pic) {
+    if (ends_with(e->name, ".png") || ends_with(e->name, ".jpg") || ends_with(e->name, ".jpeg") || ends_with(e->name, ".gif")
+        || ends_with(e->name, ".bmp") || ends_with(e->name, ".webp")) {
+        char args[400];
+        snprintf(args, sizeof args, "view %s", path);          /* картинки — у переглядачі Images */
+        if (spawn("/initrd/bin/view", args) == 0) snprintf(status, sizeof status, "Opened %s in Images", e->name);
+        else snprintf(status, sizeof status, "Could not start Images");
+        draw_status();
+        return;
+    }
+    const int pic = 0;
+    if (pic) {
         free_view();
         view_data = read_file(path, 16 * 1024 * 1024, &view_len);
         if (!view_data) { strcpy(status, "Cannot read the file"); draw_status(); return; }
@@ -435,7 +559,7 @@ static void new_folder(void) {
         unsigned long s; int d;
         if (stat_file(path, &s, &d) < 0) break;
     }
-    if (mkdir(path) == 0) { load_dir(); snprintf(status, sizeof status, "Created \"%s\"", name); }
+    if (mkdir(path) == 0) { load_dir(); select_name(name); snprintf(status, sizeof status, "Created \"%s\"", name); }
     else snprintf(status, sizeof status, "Cannot create a folder here (read-only?)");
     redraw();
 }
@@ -592,7 +716,7 @@ static void paste(void) {
     if (clip_cut && rename_file(clip, dst) == 0) {          /* той самий диск — миттєво */
         snprintf(status, sizeof status, "Moved %s", name);
         clip[0] = 0;
-        load_dir(); select_name(base_name(dst)); redraw();
+        reload_keep_status(); select_name(base_name(dst)); redraw();
         return;
     }
     copy_done = 0; copy_shown_at = 0;
@@ -604,7 +728,7 @@ static void paste(void) {
     } else if (err == 0) snprintf(status, sizeof status, "Pasted %s", base_name(dst));
     else if (err == -2) snprintf(status, sizeof status, "Cannot write here (read-only disk?)");
     else snprintf(status, sizeof status, "Copy failed (cannot read %s)", name);
-    load_dir(); select_name(base_name(dst)); redraw();
+    reload_keep_status(); select_name(base_name(dst)); redraw();
 }
 
 static void start_rename(void) {
@@ -624,7 +748,7 @@ static void finish_rename(int apply) {
             join(a, cwd, entries[selected].name);
             join(b, cwd, rename_buf);
             if (exists(b)) snprintf(status, sizeof status, "\"%s\" already exists", rename_buf);
-            else if (rename_file(a, b) == 0) { snprintf(status, sizeof status, "Renamed to %s", rename_buf); load_dir(); select_name(rename_buf); }
+            else if (rename_file(a, b) == 0) { snprintf(status, sizeof status, "Renamed to %s", rename_buf); reload_keep_status(); select_name(rename_buf); }
             else strcpy(status, "Cannot rename here (read-only disk?)");
         }
     }
@@ -832,6 +956,16 @@ static void click(int x, int y) {
         }
         return;
     }
+    if (x < LX && y >= BAR && y < H - STATUS) {                  /* бічна панель */
+        int i = place_at(y);
+        if (i < 0 || !places[i].path[0]) return;
+        if (mode != MODE_LIST) { free_view(); mode = MODE_LIST; }
+        if (!dir_exists(places[i].path)) { snprintf(status, sizeof status, "%s is not available", places[i].label); draw_status(); return; }
+        strcpy(cwd, places[i].path);
+        load_dir();
+        redraw();
+        return;
+    }
     if (y < LIST_Y || y >= LIST_Y + LIST_H) return;
     if (mode == MODE_TEXT) { scroll_view(y < LIST_Y + LIST_H / 2 ? -TEXT_ROWS + 2 : TEXT_ROWS - 2); return; }
     if (mode != MODE_LIST) return;
@@ -854,11 +988,23 @@ int main(int argc, char** argv) {
     if (argc > 1 && argv[1][0] == '/' && strlen(argv[1]) < sizeof cwd) strcpy(cwd, argv[1]);
     if (gfx_open(&cv, "Files", 680, 480) != 0) { printf("files: cannot open a window\n"); return 1; }
     win_resizable(420, 240);
+    build_places();
     load_dir();
     redraw();
     struct zevent ev;
     for (;;) {
-        win_event(&ev, -1);
+        if (!win_event(&ev, 1500)) {                          /* тиша — перевірити, чи не вставили/вийняли носій */
+            if (build_places()) {
+                if (!dir_exists(cwd)) {                       /* носій, який був відкритий, вийняли */
+                    strcpy(cwd, dir_exists("/home") ? "/home" : "/");
+                    if (mode != MODE_LIST) { free_view(); mode = MODE_LIST; }
+                    load_dir();
+                    strcpy(status, "The disk was removed");
+                }
+                redraw();
+            }
+            continue;
+        }
         if (ev.type == EV_CLOSE) break;
         if (ev.type == EV_RESIZE) {
             if (gfx_resize(&cv, ev.x, ev.y) == 0) { ensure_visible(); redraw(); }
@@ -871,7 +1017,7 @@ int main(int argc, char** argv) {
         }
         if (ev.type == EV_MOUSE_DOWN && (ev.buttons & 2) && mode == MODE_LIST) {   /* права кнопка */
             if (renaming) finish_rename(0);
-            if (ev.y >= LIST_Y && ev.y < LIST_Y + LIST_H && ev.x < W - SCROLL_W) {
+            if (ev.y >= LIST_Y && ev.y < LIST_Y + LIST_H && ev.x < W - SCROLL_W && ev.x >= LX) {
                 int r = top + (ev.y - LIST_Y) / ROW;
                 selected = r < count ? r : -1;
                 draw_toolbar();
