@@ -250,6 +250,14 @@ uint64_t make_config(char* out, bool have_old, bool hidden) {
         "    path: fslabel(ZORIAUPD):/kernel\n"
         "    module_path: fslabel(ZORIAUPD):/initrd.tar\n"
         "    cmdline: update\n"
+        "    resolution: 1280x800\n"
+        "\n"
+        "# Without video acceleration (if the screen misbehaves after an update)\n"
+        "/Zoria OS - safe video\n"
+        "    protocol: limine\n"
+        "    path: boot():/boot/kernel\n"
+        "    module_path: boot():/boot/initrd.tar\n"
+        "    cmdline: nogpu\n"
         "    resolution: 1280x800\n");
     if (have_old) append(out, p,
         "\n"

@@ -84,6 +84,8 @@ void enable_nx() {
     g_nx_mask = NoExecute;
 }
 
+bool g_pat = false;
+
 uint64_t align_down(uint64_t v, uint64_t a) { return v & ~(a - 1); }
 uint64_t align_up(uint64_t v, uint64_t a)   { return (v + a - 1) & ~(a - 1); }
 
@@ -243,6 +245,56 @@ void init(const limine_memmap_response* memmap, KernelLocation kernel) {
 
     // 4. Перемкнутися на нові таблиці.
     asm volatile("mov %0, %%cr3" : : "r"(g_pml4_phys) : "memory");
+    setup_pat();                                   // запис PAT 1 = write-combining (для відеопам'яті)
+}
+
+// ---- PAT: write-combining ------------------------------------------------------------------
+// Типово PAT = 06 04 07 00 06 04 07 00 (WB, WT, UC-, UC, ...). Ставимо запис 1 = 01 (WC).
+// Тоді сторінка з PWT=1, PCD=0 — write-combining. Ніде в ядрі PWT без PCD не використовується
+// (регістри пристроїв мають PWT|PCD = запис 3 = UC, його не чіпаємо).
+// Порядок як радить Intel SDM (розд. 11.12.4): скинути кеш, записати MSR, знову скинути кеш і TLB.
+bool pat_supported() {
+    uint32_t a, b, c, d;
+    asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
+    return d & (1u << 16);
+}
+
+void setup_pat() {
+    if (!pat_supported()) return;
+    constexpr uint32_t IA32_PAT = 0x277;
+    const uint64_t want = 0x0007040600070106ull;
+    if (rdmsr(IA32_PAT) == want) { g_pat = true; return; }
+    uint64_t flags;
+    asm volatile("pushfq; pop %0; cli" : "=r"(flags) : : "memory");
+    asm volatile("wbinvd" : : : "memory");
+    wrmsr(IA32_PAT, want);
+    asm volatile("wbinvd" : : : "memory");
+    uint64_t cr3;
+    asm volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(cr3) : : "memory");
+    asm volatile("push %0; popfq" : : "r"(flags) : "memory", "cc");
+    g_pat = true;
+}
+
+bool set_write_combining(uint64_t phys, uint64_t length) {
+    if (!g_pat || !length) return false;
+    const uint64_t hhdm = pmm::hhdm_offset();
+    const uint64_t first = align_down(phys, k2MB), last = align_up(phys + length, k2MB);
+    for (uint64_t p = first; p < last; p += k2MB) {
+        const uint64_t v = hhdm + p;
+        uint64_t* pdpt = next_level(g_pml4, idx(v, 3), false);
+        if (!pdpt) return false;
+        uint64_t* pd = next_level(pdpt, idx(v, 2), false);
+        if (!pd || !(pd[idx(v, 1)] & Huge)) return false;
+    }
+    asm volatile("wbinvd" : : : "memory");
+    for (uint64_t p = first; p < last; p += k2MB) {
+        const uint64_t v = hhdm + p;
+        uint64_t* pd = next_level(next_level(g_pml4, idx(v, 3), false), idx(v, 2), false);
+        uint64_t& e = pd[idx(v, 1)];
+        e = (e & ~uint64_t(NoCache)) | WriteThrough;      // PWT=1, PCD=0 -> запис PAT 1 = WC
+        asm volatile("invlpg (%0)" : : "r"(v) : "memory");
+    }
+    return true;
 }
 
 } // namespace vmm

@@ -221,6 +221,7 @@ extern "C" [[noreturn]] void ap_main() {
     cpu::load_gdt_for(me);
     cpu::load_idt_only();
     cpu::enable_fpu();
+    vmm::setup_pat();                                            // таблиця PAT — як на головному ядрі
     lw(L_SVR, 0x100 | kSpuriousVector);
     lw(L_LVT_LINT0, 0x10000);                                    // зовнішні переривання — лише головному
     lw(L_LVT_LINT1, 0x400);

@@ -1164,6 +1164,7 @@ void execute(const char* line) {
     else if ((args = match(line, "cp")))  cmd_cp(args);
     else if (equals(line, "df"))      cmd_df();
     else if ((args = match(line, "format"))) cmd_format(args);
+    else if (match(line, "gpu")) { gm45::print_report(); gpu::report(); }
     else if ((args = match(line, "install"))) cmd_install(args);
     else if (equals(line, "pwd"))     console.print(g_cwd).print('\n');
     else if (equals(line, "disks"))   { storage::print_disks(); cmd_sdcard(); }
@@ -1231,7 +1232,7 @@ void history_step(bool older) {
 constexpr const char* kCommands[] = {
     "help", "clear", "info", "sum", "sysmon", "mem", "ls", "cd", "cat", "pwd", "disks", "ps", "kill",
     "time", "uptime", "fetch", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "wifi", "net", "ping", "dns", "http", "sound", "volume", "beep", "suspend", "lid",
-    "mkdir", "touch", "rm", "cp", "df", "format", "install",
+    "mkdir", "touch", "rm", "cp", "df", "format", "install", "gpu",
 };
 
 

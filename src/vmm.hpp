@@ -31,6 +31,13 @@ void unmap_page(uint64_t virt);
 uint64_t translate(uint64_t virt);   // віртуальна -> фізична (0, якщо не відображено)
 
 bool nx_supported();
+
+// Пам'ять із поєднанням записів (write-combining) для відеопам'яті.
+// Таблиця PAT: запис 1 (лише біт PWT у сторінці) = WC замість WT; викликати на кожному ядрі й після сну.
+void setup_pat();
+bool pat_supported();
+// Позначити фізичний діапазон у "прямому відображенні" (HHDM) як WC. Лише для пам'яті пристроїв (апертура GPU).
+bool set_write_combining(uint64_t phys, uint64_t length);
 uint64_t kernel_cr3();
 
 // Адресні простори програм (значення — фізична адреса їхньої PML4, тобто CR3).

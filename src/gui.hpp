@@ -186,6 +186,7 @@ public:
     void on_second();          // годинник і вікна, що оновлюються щосекунди
     void update();             // зібрати зміни вікон і перемалювати брудне
     void flush_all();          // перемалювати весь екран негайно
+    void redraw_all();         // перемалювати все на наступному кадрі (можна з інших потоків)
 
 private:
     static constexpr int kMaxWindows = 16;
@@ -255,6 +256,11 @@ private:
     void set_focus(Window* w);
 
     Framebuffer* screen_ = nullptr;
+    Framebuffer* primary_ = nullptr;
+    uint32_t* cap_full_ = nullptr;     // буфер знімка у фізичних пікселях (запис відео)   // справжній екран (screen_ буває тимчасовим буфером знімка)
+    Rect prev_{0, 0, 0, 0};            // що змінилось у попередньому кадрі (для подвійного буфера)
+    Rect phys_cover(const Rect& r) const;
+    void present_to(uint32_t* out, int64_t pitch, int64_t ow, int64_t oh, int64_t ox, int64_t oy, const Rect& r);
     Framebuffer back_;         // задній буфер
     static constexpr int64_t kMenuButtonW = 136, kMenuItemH = 34, kMenuSepH = 10;
     static constexpr int64_t kTaskStart = 246, kNetIconW = 36, kLangW = 30, kSndW = 30;

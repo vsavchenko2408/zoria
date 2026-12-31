@@ -34,4 +34,54 @@ bool restore_display();
 uint8_t lbpc();
 void set_lbpc(uint8_t v);
 
+// Режим уже рідний (наприклад, після теплого перезапуску) — дати його без перемикання.
+bool current_native(Mode& out);
+
 } // namespace gm45
+
+// ---- Прискорення відео (поверх gm45; без GM45 усе повертає "немає") -----------------------
+// 1. Write-combining: запис у відеопам'ять пачками замість кожного пікселя окремо.
+// 2. Подвійний буфер + vsync: малюємо в невидимий кадр, показуємо його на початку кадрової
+//    паузи (DSPSURF фіксується у vblank; DSPSURFLIVE каже, коли це сталося).
+// 3. Блітер (2D-рушій GM45, команди XY_*_BLT через кільце рендера): копіювання прямокутників
+//    у відеопам'яті без процесора.
+// 4. Зовнішній монітор VGA: EDID через GMBUS, власний розрахунок PLL і таймінгів, другий конвеєр,
+//    дзеркало робочого столу.
+namespace gpu {
+
+struct Rect { int64_t x, y, w, h; };
+
+void init(const gm45::Mode& panel);   // після перемикання в рідний режим
+bool active();                         // є GM45 і init пройшов
+uint64_t vram_end();                   // кінець відеопам'яті, яку ми використали (для збереження GTT перед сном)
+void report();                         // команда gpu
+
+// Подвійний буфер.
+bool double_buffered();
+void* back_pixels();                   // куди малювати цей кадр (той самий крок рядка, що й панель)
+void flip();                           // показати намальоване на найближчому vblank
+bool flip_pending();
+void wait_flip(bool can_sleep);        // дочекатися показу (до ~50 мс)
+void show_primary();                   // kernel panic: показати основний кадр
+
+// Блітер. false — немає або вимкнено (тоді робить процесор).
+bool blt_ok();
+bool blt_copy_front_to_back(Rect r);   // фізичні пікселі
+bool blt_mirror(Rect r, bool from_back);
+
+// Зовнішній монітор.
+struct ExtInfo { bool connected, on; char name[14]; int w, h, hz; };
+ExtInfo external();
+bool ext_fb(void*& pixels, int64_t& w, int64_t& h, int64_t& pitch, int64_t& ox, int64_t& oy);
+void detect_now();                     // перевірити роз'єм зараз (кнопка Detect)
+void start_hotplug_thread();
+
+// Налаштування (Settings -> Display), зберігаються в конфігурації робочого столу.
+struct Options { bool vsync = true, blitter = true, mirror = true; };
+Options options();
+void set_options(const Options& o);
+const char* status_line(int which);    // 0 — WC, 1 — vsync, 2 — блітер
+void before_sleep();
+void after_wake();
+
+} // namespace gpu

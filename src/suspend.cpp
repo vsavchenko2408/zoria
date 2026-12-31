@@ -166,6 +166,7 @@ bool enter() {
     slog("[s3] flush");
     for (int i = 0; i < ahci::disk_count(); ++i) ahci::disk(i)->flush();      // дані на диск до сну
     slog("[s3] savedisp");
+    gpu::before_sleep();                 // зовнішній монітор вимкнути, кадр 0 на екран, кільце GPU зупинити
     gm45::save_display();
     save_pci();
     const uint8_t mask1 = io::inb(0x21), mask2 = io::inb(0xA1);
@@ -208,7 +209,9 @@ bool enter() {
     slog("[s3] devices");
         keyboard::reinit();
         mouse::init();
+        vmm::setup_pat();                            // MSR PAT після сну скинуто на типове
         gm45::restore_display();
+        gpu::after_wake();
         ahci::resume();
         cpufreq::init();
         hda::resume();

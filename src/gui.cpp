@@ -1,5 +1,6 @@
 #include "lock.hpp"
 #include "gui.hpp"
+#include "gm45.hpp"
 #include "heap.hpp"
 #include "timer.hpp"
 #include "rtc.hpp"
@@ -125,6 +126,7 @@ void Window::mark_dirty(Rect r) {
 // ---- Desktop ---------------------------------------------------------------------
 void Desktop::init(Framebuffer* screen, const char* title) {
     screen_ = screen;
+    primary_ = screen;
     back_ = make_buffer(screen->width(), screen->height());
     wallpaper_ = make_buffer(screen->width(), screen->height());
     title_ = title;
@@ -1437,23 +1439,36 @@ void Desktop::set_scale(int percent) {
     flush_all();
 }
 
-void Desktop::present(const Rect& r) {
-    if (scale_ == 100) {
-        for (int64_t y = r.y; y < r.y + r.h; ++y)
-            copy_pixels(screen_->row(y) + r.x, back_.row(y) + r.x, r.w);
-        return;
-    }
-    // Які пікселі екрана залежать від цього логічного прямокутника (із запасом на 1).
+// Фізичні пікселі екрана, які залежать від логічного прямокутника r (із запасом на 1 при масштабі).
+Rect Desktop::phys_cover(const Rect& r) const {
     const int64_t sw = int64_t(screen_->width()), sh = int64_t(screen_->height());
+    if (scale_ == 100) return r.intersect({0, 0, sw, sh});
     int64_t x0 = r.x * scale_ / 100 - 1, y0 = r.y * scale_ / 100 - 1;
     int64_t x1 = ((r.x + r.w) * scale_ + 99) / 100 + 1, y1 = ((r.y + r.h) * scale_ + 99) / 100 + 1;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > sw) x1 = sw;
     if (y1 > sh) y1 = sh;
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+// Вивести логічний прямокутник r з back_ у кадр out (крок рядка pitch пікселів, розмір ow x oh),
+// зі зсувом (ox, oy) — для дзеркала на зовнішньому моніторі; що не влазить — обрізається.
+void Desktop::present_to(uint32_t* out, int64_t pitch, int64_t ow, int64_t oh, int64_t ox, int64_t oy, const Rect& r) {
+    const Rect p = phys_cover(r);
+    int64_t x0 = p.x, y0 = p.y, x1 = p.x + p.w, y1 = p.y + p.h;
+    if (x0 + ox < 0) x0 = -ox;
+    if (y0 + oy < 0) y0 = -oy;
+    if (x1 + ox > ow) x1 = ow - ox;
+    if (y1 + oy > oh) y1 = oh - oy;
+    if (x1 <= x0 || y1 <= y0) return;
+    if (scale_ == 100) {
+        for (int64_t y = y0; y < y1; ++y) copy_pixels(out + (y + oy) * pitch + x0 + ox, back_.row(y) + x0, uint64_t(x1 - x0));
+        return;
+    }
     for (int64_t py = y0; py < y1; ++py) {
         const Tap& ty = taps_y_[py];
-        uint32_t* out = screen_->row(py);
+        uint32_t* row_out = out + (py + oy) * pitch + ox;
         for (int64_t px = x0; px < x1; ++px) {
             const Tap& tx = taps_x_[px];
             uint32_t r8 = 0, g8 = 0, b8 = 0;
@@ -1467,9 +1482,42 @@ void Desktop::present(const Rect& r) {
                 const uint32_t w = ty.w[j];
                 r8 += (rr >> 8) * w; g8 += (gg >> 8) * w; b8 += (bb >> 8) * w;
             }
-            out[px] = ((r8 >> 8) << 16) | ((g8 >> 8) << 8) | (b8 >> 8);
+            row_out[px] = ((r8 >> 8) << 16) | ((g8 >> 8) << 8) | (b8 >> 8);
         }
     }
+}
+
+void Desktop::present(const Rect& r) {
+    const int64_t pitch = int64_t(screen_->pitch_pixels()), sw = int64_t(screen_->width()), sh = int64_t(screen_->height());
+    if (screen_ != primary_ || !gpu::active()) {             // знімок екрана у тимчасовий буфер, або без GM45
+        present_to(screen_->row(0), pitch, sw, sh, 0, 0, r);
+        return;
+    }
+    // Відеокарта: малюємо в невидимий кадр (або у видимий, якщо без подвійного буфера).
+    gpu::wait_flip(false);                                    // попередній кадр ще не показано — дочекатися
+    auto* target = static_cast<uint32_t*>(gpu::back_pixels());
+    const bool dbl = gpu::double_buffered();
+    if (dbl && prev_.w > 0) {
+        // У невидимому кадрі бракує змін попереднього кадру: блітером із видимого, інакше — процесором.
+        const Rect pp = phys_cover(prev_);
+        if (!gpu::blt_copy_front_to_back({pp.x, pp.y, pp.w, pp.h})) present_to(target, pitch, sw, sh, 0, 0, prev_);
+    }
+    present_to(target, pitch, sw, sh, 0, 0, r);
+    // Дзеркало на зовнішній монітор.
+    void* ep; int64_t ew, eh, epitch, ox, oy;
+    if (gpu::ext_fb(ep, ew, eh, epitch, ox, oy)) {
+        const Rect p = phys_cover(r);
+        if (!gpu::blt_mirror({p.x, p.y, p.w, p.h}, true))
+            present_to(static_cast<uint32_t*>(ep), epitch / 4, ew, eh, ox, oy, r);
+    }
+    prev_ = r;
+    if (dbl) gpu::flip();
+}
+
+void Desktop::redraw_all() {
+    IrqGuard guard;
+    invalidate({0, 0, lw(), lh()});
+    prev_ = {0, 0, lw(), lh()};
 }
 
 void Desktop::set_focus(Window* w) {
@@ -1928,6 +1976,7 @@ void Desktop::update() {
         }
     }
 
+    gpu::wait_flip(true);         // подвійний буфер: попередній кадр має бути вже на екрані (з перериваннями)
     IrqGuard guard; // захист від втручання інших потоків
     if (taskbar_signature() != task_sig_) draw_taskbar();
     if (toast_.pending) { toast_.pending = false; render_toast(); }   // вікна відкрились/закрились/згорнулись
@@ -2135,11 +2184,12 @@ Rect Desktop::physical(Rect r) const {
 bool Desktop::capture_physical(Rect r, bool pointer, uint32_t* out) {
     if (scale_ == 100) return capture(r, pointer, out);
     const uint64_t sw = screen_->width(), sh = screen_->height();
-    auto* full = static_cast<uint32_t*>(heap::alloc(sw * sh * 4));
+    if (!cap_full_) cap_full_ = static_cast<uint32_t*>(heap::alloc(sw * sh * 4));   // один раз: запис відео бере кадр щоразу
+    uint32_t* full = cap_full_;
     if (!full) return false;
     IrqGuard guard;
     const Rect c = r.intersect({0, 0, lw(), lh()});
-    if (c.empty()) { heap::free(full); return false; }
+    if (c.empty()) return false;
     no_present_ = true;
     hide_cursor_ = !pointer;
     const int saved_sel = sel_mode_;
@@ -2156,7 +2206,6 @@ bool Desktop::capture_physical(Rect r, bool pointer, uint32_t* out) {
     sel_mode_ = saved_sel;
     compose(c);
     no_present_ = false;
-    heap::free(full);
     return true;
 }
 

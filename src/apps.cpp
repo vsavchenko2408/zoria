@@ -1,5 +1,6 @@
 #include "version.hpp"
 #include "apps.hpp"
+#include "gm45.hpp"
 #include "sysinfo.hpp"
 #include "keyboard.hpp"
 #include "smp.hpp"
@@ -564,6 +565,16 @@ void apps_unhide() { gui::desktop.unhide_all_apps(); settings_changed(); }
 template <int I> void startup_rm() { startup_remove(I); settings_changed(); }
 void startup_add() { startup_add_form(); }
 void sleep_btn()   { request_sleep(); }
+template <int W> void gpu_toggle() {
+    gpu::Options o = gpu::options();
+    if (W == 0) o.vsync = !o.vsync;
+    if (W == 1) o.blitter = !o.blitter;
+    if (W == 2) o.mirror = !o.mirror;
+    gpu::set_options(o);
+    desktop_save();
+    settings_changed();
+}
+void gpu_detect() { gpu::detect_now(); gui::desktop.notify("External monitor", "Checking the VGA port..."); }
 template <int S> void set_scale() {
     g_scale = S;
     gui::desktop.set_scale(S);
@@ -640,6 +651,26 @@ void SettingsWindow::refresh() {
         heading(182, "Dim screen");
         button(B, 174, 72, 32, power::dim_enabled() ? "On" : "Off", power::dim_enabled(), dim_toggle);
         c.draw_text(B + 84, 184, "after 1 minute idle, on battery", dim, 1);
+        if (gpu::active()) {
+            const gpu::Options go = gpu::options();
+            heading(232, "Video memory");
+            c.draw_text(B, 236, gpu::status_line(0), text, 1);
+            heading(266, "No tearing");
+            button(B, 258, 72, 32, go.vsync ? "On" : "Off", go.vsync, gpu_toggle<0>);
+            c.draw_text(B + 84, 268, gpu::status_line(1), dim, 1);
+            heading(306, "2D engine");
+            button(B, 298, 72, 32, go.blitter ? "On" : "Off", go.blitter, gpu_toggle<1>);
+            c.draw_text(B + 84, 308, gpu::status_line(2), dim, 1);
+            heading(346, "VGA monitor");
+            button(B, 338, 72, 32, go.mirror ? "On" : "Off", go.mirror, gpu_toggle<2>);
+            button(B + 80, 338, 88, 32, "Detect", false, gpu_detect);
+            const gpu::ExtInfo e = gpu::external();
+            Text t;
+            if (e.on) t << (e.name[0] ? e.name : "monitor") << " " << uint64_t(e.w) << "x" << uint64_t(e.h) << " " << uint64_t(e.hz) << " Hz, mirror";
+            else if (e.connected) t << "connected" << (go.mirror ? ", mode not set" : ", off");
+            else t << "nothing connected";
+            c.draw_text(B, 378, t.c_str(), dim, 1);
+        }
         break;
     }
     case PPower: {
@@ -1698,6 +1729,8 @@ void desktop_save() {
     char cap_line[24];
     capture::settings_text(cap_line, sizeof(cap_line));
     k << cap_line;
+    const gpu::Options go = gpu::options();                    // gpu=vsync,блітер,дзеркало
+    k << "gpu=" << uint64_t(go.vsync) << "," << uint64_t(go.blitter) << "," << uint64_t(go.mirror) << "\n";
     for (const char* p = k.c_str(); *p && n < 2040; ++p) text[n++] = *p;
     char path[64];
     desktop_path(path);
@@ -1733,6 +1766,12 @@ void desktop_load() {
     for (int64_t i = 0; i + 4 < n; ++i)                  // cap=налаштування знімків
         if ((i == 0 || text[i - 1] == '\n') && text[i] == 'c' && text[i + 1] == 'a' && text[i + 2] == 'p' && text[i + 3] == '=')
             capture::load_settings(text + i + 4);
+    for (int64_t i = 0; i + 9 < n; ++i)                  // gpu=1,1,1
+        if ((i == 0 || text[i - 1] == '\n') && text[i] == 'g' && text[i + 1] == 'p' && text[i + 2] == 'u' && text[i + 3] == '=') {
+            gpu::Options o;
+            o.vsync = text[i + 4] != '0'; o.blitter = text[i + 6] != '0'; o.mirror = text[i + 8] != '0';
+            gpu::set_options(o);
+        }
 }
 
 // ---- Свої програми в автозапуску: файл <config>/startup, команда на рядок -----------------

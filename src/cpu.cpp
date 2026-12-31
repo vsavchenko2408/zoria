@@ -1,4 +1,5 @@
 #include "cpu.hpp"
+#include "gm45.hpp"
 #include "console.hpp"
 #include "gui.hpp"
 #include "pic.hpp"
@@ -91,6 +92,7 @@ const char* const kExceptionNames[32] = {
 [[noreturn]] void panic(const InterruptFrame* f) {
     if (sched::running() && !sched::current()->critical) kill_faulting_thread(f);
     // Kernel panic видно завжди: друкуємо прямо на екран, поверх робочого столу.
+    gpu::show_primary();                     // подвійний буфер: показати основний кадр, у який друкуємо
     if (sched::running())
         if (Console* pc = panic_console(gui::desktop.screen())) sched::current()->con = pc;
 

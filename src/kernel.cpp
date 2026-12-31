@@ -157,10 +157,18 @@ extern "C" [[noreturn]] void kmain() {
     bool native = false;
     if (gm45::detect()) {
         gm45::Mode m;
-        if (gm45::switch_to_native(m)) {
+        if (gm45::switch_to_native(m) || gm45::current_native(m)) {
             screen = Framebuffer(m.address, m.width, m.height, m.pitch);
             sysinfo::set_screen(m.width, m.height, 32);
             native = true;
+            // Пункт меню "safe video" (cmdline: nogpu) — без прискорення, як до v0.51.
+            bool nogpu = false;
+            if (kernel_file_request.response && kernel_file_request.response->kernel_file->cmdline) {
+                const char* c = kernel_file_request.response->kernel_file->cmdline;
+                for (const char* q = c; *q; ++q)
+                    if ((q == c || q[-1] == ' ') && q[0] == 'n' && q[1] == 'o' && q[2] == 'g' && q[3] == 'p' && q[4] == 'u' && (q[5] == 0 || q[5] == ' ')) nogpu = true;
+            }
+            if (!nogpu) gpu::init(m);   // write-combining, подвійний буфер, блітер
         }
     }
 
@@ -180,6 +188,7 @@ extern "C" [[noreturn]] void kmain() {
 
     // Віконна система: з цього моменту консоль живе у вікні "Terminal".
     apps::start_desktop(&screen);
+    gpu::start_hotplug_thread();   // зовнішній монітор VGA: перевірка роз'єму кожні 3 с
     console.set_color({120, 220, 255});
     console.print("Zoria OS v" ZORIA_VERSION " - welcome!\n");
     console.set_color({220, 220, 220});
