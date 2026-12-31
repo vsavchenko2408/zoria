@@ -31,6 +31,7 @@ int  wifi_network(int index, struct zwifi_net* out) { return (int)syscall3(SYS_W
 int  wifi_connect(int index, const char* password) { return (int)syscall3(SYS_WIFI_CONNECT, index, (long)password, 0); }
 long audio_read_nowait(void* pcm, long len) { return syscall3(SYS_AUDIO_READ, (long)pcm, len, 1); }
 int  screen_grab(uint32_t* px, int x, int y, int w, int h, int pointer) { return (int)syscall5(SYS_SCREEN_GRAB, (long)px, x, y, w, (long)h | (pointer ? 1L << 20 : 0)); }
+int  disk_space(const char* mount, unsigned long out[3]) { return (int)syscall3(SYS_DISK_SPACE, (long)mount, (long)out, 0); }
 int  rec_done(int ok, const char* message) { return (int)syscall3(SYS_REC_DONE, ok, (long)message, 0); }
 int  wifi_saved(int index, char ssid[33]) { return (int)syscall3(SYS_WIFI_SAVED, index, (long)ssid, 0); }
 int  wifi_save(const char* ssid, const char* password) { return (int)syscall3(SYS_WIFI_SAVE, (long)ssid, (long)password, 0); }

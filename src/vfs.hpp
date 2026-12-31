@@ -7,8 +7,8 @@
 
 namespace vfs {
 
-constexpr int kMaxName = 64;
-constexpr int kMaxPath = 256;
+constexpr int kMaxName = 768;   // байтів UTF-8: 255 літер довгого імені exFAT/FAT, навіть кирилицею (до 3 байтів на літеру)
+constexpr int kMaxPath = 1024;
 
 struct Entry {
     char name[kMaxName];

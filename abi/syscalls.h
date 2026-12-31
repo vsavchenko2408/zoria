@@ -61,6 +61,7 @@
 #define SYS_SCREEN_GRAB 39   /* (uint32_t* px, x, y, w, h | 1<<20 курсор) -> 0 кадр, 1 — зупинитись; лише під час запису,
                                 який почав користувач (панель знімків) */
 #define SYS_REC_DONE    40   /* (int ok, const char* message) -> 0: запис закінчено */
+#define SYS_DISK_SPACE  41   /* (const char* mount, unsigned long out[3]) -> 0; out: усього байтів, вільно, чи можна писати */
 #define E_BUSY -7
 
 struct zwifi_net {

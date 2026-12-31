@@ -57,6 +57,7 @@ void dos_now(uint16_t& date, uint16_t& time) {
 }
 
 constexpr int kLfnPos[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
+constexpr int kMaxLfn = 20;   // 20 x 13 = 260 >= 255 літер — найдовше ім'я FAT
 
 } // namespace
 
@@ -211,10 +212,10 @@ bool FatFs::for_each_raw(const Node& dir, Fn fn) {
 
 template <typename Fn>
 bool FatFs::for_each_entry(const Node& dir, Fn fn) {
-    uint16_t lfn[8 * 13 + 1];
+    uint16_t lfn[kMaxLfn * 13 + 1];
     int lfn_parts = 0;
     bool have_lfn = false;
-    Loc lfn_locs[8];
+    Loc lfn_locs[kMaxLfn];
     int nloc = 0;
     return for_each_raw(dir, [&](const uint8_t* e, const Loc& loc) {
         if (e[0] == 0x00) return false;                      // кінець теки
@@ -227,9 +228,9 @@ bool FatFs::for_each_entry(const Node& dir, Fn fn) {
                 lfn_parts = order + 1;
                 nloc = 0;
             }
-            if (order >= 0 && order < 8) {
+            if (order >= 0 && order < kMaxLfn) {
                 for (int i = 0; i < 13; ++i) lfn[order * 13 + i] = le16(e + kLfnPos[i]);
-                if (nloc < 8) lfn_locs[nloc++] = loc;
+                if (nloc < kMaxLfn) lfn_locs[nloc++] = loc;
             }
             return true;
         }
@@ -244,7 +245,7 @@ bool FatFs::for_each_entry(const Node& dir, Fn fn) {
         n.mtime = vfs::dos_time(le16(e + 24), le16(e + 22));
         memcpy(n.raw, e, 32);
         n.loc = loc;
-        if (have_lfn && lfn[0] && lfn_parts <= 8) {
+        if (have_lfn && lfn[0] && lfn_parts <= kMaxLfn) {
             int o = 0;
             for (int i = 0; i < lfn_parts * 13 && lfn[i] && lfn[i] != 0xFFFF; ++i) {
                 char tmp[4];
@@ -432,7 +433,7 @@ bool FatFs::add_entry(const Node& dir, const char* name, uint8_t attr, uint32_t 
     // Довге ім'я в UCS-2.
     uint16_t u[vfs::kMaxName + 1];
     int ul = 0;
-    for (const char* s = name; *s && ul < vfs::kMaxName;) u[ul++] = uint16_t(utf8_next(s));
+    for (const char* s = name; *s && ul < 255;) u[ul++] = uint16_t(utf8_next(s));   // FAT: до 255 літер
     if (!ul) return false;
     uint8_t sfn[11];
     if (!make_short_name(dir, name, sfn)) return false;
@@ -507,7 +508,7 @@ bool FatFs::add_entry(const Node& dir, const char* name, uint8_t attr, uint32_t 
         memcpy(out->raw, e, 32);
         out->loc = locs[nlfn];
         out->nlfn = uint8_t(nlfn);
-        for (int k = 0; k < nlfn && k < 8; ++k) out->lfn[k] = locs[k];
+        for (int k = 0; k < nlfn && k < kMaxLfn; ++k) out->lfn[k] = locs[k];
     }
     return true;
 }

@@ -47,6 +47,7 @@ int  wifi_saved(int index, char ssid[33]);                 /* назва від�
 int  wifi_save(const char* ssid, const char* password);    /* запам'ятати мережу / новий пароль */
 long audio_read_nowait(void* pcm, long len);   /* як audio_read, але одразу: лише вже записане (може бути 0) */
 int  screen_grab(uint32_t* px, int x, int y, int w, int h, int pointer);   /* кадр екрана під час запису: 0, 1 — стоп */
+int  disk_space(const char* mount, unsigned long out[3]);   /* "sd0p1" -> усього, вільно (байти), 1 — можна писати */
 int  rec_done(int ok, const char* message);               /* програма запису закінчила */
 int  spawn(const char* path, const char* args);      /* запустити іншу програму окремо */
 /* Запустити програму, її вивід писати у файл out. Повертає номер завдання (або помилку < 0). */

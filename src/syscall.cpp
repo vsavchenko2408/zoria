@@ -402,6 +402,29 @@ void dispatch_body(InterruptFrame* f) {
             r = g < 0 ? uint64_t(E_DENIED) : uint64_t(g);
             break;
         }
+        case SYS_DISK_SPACE: {                          // розмір носія для Files ("SD card 128 GB")
+            char name[24]; int n = 0;
+            if (!user_range(b, 24)) { r = E_BADPTR; break; }
+            if (!a || !user_range(a, 1)) { r = E_BADPTR; break; }
+            { const char* s = reinterpret_cast<const char*>(a); for (; n < 23 && user_range(a + uint64_t(n), 1) && s[n]; ++n) name[n] = s[n]; }
+            name[n] = 0;
+            r = E_NOENT;
+            for (int i = 0; i < vfs::mount_count(); ++i) {
+                const char* m = vfs::mount_name(i);
+                int k = 0;
+                while (m[k] && m[k] == name[k]) ++k;
+                if (m[k] || name[k]) continue;
+                uint64_t total = 0, free = 0;
+                if (!vfs::mount_fs(i)->space(total, free)) total = free = 0;
+                char root[28] = "/";
+                for (int j = 0; name[j] && j < 26; ++j) { root[j + 1] = name[j]; root[j + 2] = 0; }
+                auto* out = reinterpret_cast<uint64_t*>(b);
+                out[0] = total; out[1] = free; out[2] = vfs::writable(root) ? 1 : 0;
+                r = 0;
+                break;
+            }
+            break;
+        }
         case SYS_REC_DONE: {
             if (!perms::need_cap(p->perms, perms::Screen)) { r = E_DENIED; break; }
             char msg[64]; int n = 0;

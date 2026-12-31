@@ -985,6 +985,9 @@ int zimg_decode(const unsigned char* data, long len, zimage* out, char* err, int
     if (len >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) return zimg_webp_decode(data, len, out, err, errlen);
     if (len >= 2 && data[0] == 'B' && data[1] == 'M') return bmp_decode(data, len, out, err, errlen);
     if (len >= 5 && (!memcmp(data, "<svg", 4) || !memcmp(data, "<?xml", 5))) { seterr(err, errlen, "SVG pictures are not supported"); return -1; }
+    if (len >= 4 && data[0] == 0 && data[1] == 5 && data[2] == 0x16 && data[3] == 7) {   /* AppleDouble */
+        seterr(err, errlen, "macOS service file (._name), not a picture"); return -1;
+    }
     seterr(err, errlen, "unknown picture format");
     return -1;
 }

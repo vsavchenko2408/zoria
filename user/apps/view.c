@@ -16,10 +16,10 @@
 #define AREA_H (H - BAR - STATUS)
 
 #define MAX_FILES 512
-#define NAME_LEN 96
+#define NAME_LEN 256
 
 static canvas cv;
-static char dir[256] = "/home/Pictures";
+static char dir[512] = "/home/Pictures";
 static char names[MAX_FILES][NAME_LEN];
 static int nfiles = 0, cur = -1;
 
@@ -64,7 +64,7 @@ static int name_cmp(const char* a, const char* b) {          /* без різн�
 }
 
 static void scan_dir(const char* select) {
-    static char buf[32768];
+    static char buf[131072];
     nfiles = 0; cur = -1;
     long n = listdir(dir, buf, sizeof buf - 1);
     if (n < 0) n = 0;
@@ -76,7 +76,7 @@ static void scan_dir(const char* select) {
         if (len > 0 && p[len - 1] != '/' && len < NAME_LEN) {
             memcpy(names[nfiles], p, (size_t)len);
             names[nfiles][len] = 0;
-            if (is_picture(names[nfiles])) ++nfiles;
+            if (is_picture(names[nfiles]) && !(names[nfiles][0] == '.' && names[nfiles][1] == '_')) ++nfiles;   /* "._" — метадані macOS */
         }
         p = *e ? e + 1 : e;
     }
@@ -171,7 +171,7 @@ static void draw_bar(void) {
 
 static void draw_status(void) {
     gfx_fill_rect(&cv, 0, H - STATUS, W, STATUS, C_BAR);
-    char s[200];
+    char s[400];
     if (cur < 0) snprintf(s, sizeof s, "No pictures in %s", dir);
     else {
         char size[24];
@@ -249,7 +249,7 @@ static void load_current(void) {
     file_size = 0;
     fit = 1;
     if (cur < 0) { redraw(); return; }
-    char path[400];
+    char path[800];
     snprintf(path, sizeof path, "%s%s%s", dir, dir[strlen(dir) - 1] == '/' ? "" : "/", names[cur]);
     struct zstat st;
     if (stat_info(path, &st) != 0 || st.is_dir) { snprintf(err, sizeof err, "Cannot open the file"); redraw(); return; }
