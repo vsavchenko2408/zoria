@@ -219,7 +219,7 @@ uint64_t get64(const uint8_t* p) { return get32(p) | uint64_t(get32(p + 4)) << 3
 
 const char* g_why = "";
 bool try_mount(BlockDevice* part, int number) {
-    vfs::FileSystem* fs = FatFs::try_mount(part);
+    vfs::FileSystem* fs = FatFs::try_mount(part, true);   // знімний носій — можна писати
     if (!fs) fs = Ext2Fs::try_mount(part);
     if (!fs) fs = ExFatFs::try_mount(part);          // картки від 64 ГБ — лише читання
     if (!fs) {

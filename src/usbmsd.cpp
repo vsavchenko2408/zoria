@@ -126,7 +126,7 @@ int g_mounted = 0;          // скільки розділів підмонто�
 bool g_exfat = false, g_ntfs = false;
 
 bool try_mount(BlockDevice* part, int slot, int number) {
-    vfs::FileSystem* fs = FatFs::try_mount(part);
+    vfs::FileSystem* fs = FatFs::try_mount(part, true);   // знімний носій — можна писати
     if (!fs) fs = Ext2Fs::try_mount(part);
     if (!fs) fs = ExFatFs::try_mount(part);          // картки від 64 ГБ — лише читання
     if (!fs) {
