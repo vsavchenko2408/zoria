@@ -23,6 +23,9 @@ long   listdir(const char* path, char* buf, size_t len);
 int    mkdir(const char* path, ...);
 int    remove(const char* path);
 int    stat_file(const char* path, unsigned long* size, int* is_dir);
+struct zstat { unsigned long size; int is_dir; long mtime, btime; };   /* час — unix, 0 — невідомо */
+int    stat_info(const char* path, struct zstat* st);
+int    rename_file(const char* from, const char* to);   /* у межах одного диска; інакше <0 — копіювати */
 
 /* ---- вікно програми (див. також zgfx.h для малювання) ---- */
 int  win_create(const char* title, int w, int h);

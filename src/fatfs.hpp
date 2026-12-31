@@ -19,6 +19,7 @@ private:
         uint32_t cluster;   // 0 = корінь FAT16 (фіксована область)
         uint32_t size;
         bool is_dir;
+        uint32_t mtime, btime;
         char name[vfs::kMaxName];
     };
 

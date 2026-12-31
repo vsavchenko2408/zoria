@@ -24,6 +24,10 @@ class Device;
 void attach(Device* d);
 void detach(Device* d);
 Config config();
+// Ручні налаштування мережі. static_ip — без DHCP; dns ≠ 0 — свій DNS (і з DHCP теж).
+struct Manual { bool static_ip; uint32_t ip, mask, gateway, dns; };
+void set_manual(const Manual& m);              // застосовується одразу (наново налаштовує адресу)
+Manual manual();
 void format_ip(uint32_t ip, char out[16]);
 bool parse_ip(const char* s, uint32_t& ip);
 

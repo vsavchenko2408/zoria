@@ -23,12 +23,21 @@
 #include "hda.hpp"
 #include "sdhci.hpp"
 #include "suspend.hpp"
+#include "installer.hpp"
+#include "process.hpp"
+#include "net.hpp"
 
 namespace apps {
 namespace {
 bool g_lid_sleep = false;            // засинати, коли закривають кришку (вмикається командою lid on)
 void request_sleep();
 bool save_autostart();
+void desktop_save();
+void net_watch();
+int bootmenu_state();
+bool bootmenu_busy();
+const char* bootmenu_msg();
+void bootmenu_set(bool hidden);
 }
 }
 
@@ -123,58 +132,172 @@ void open_terminal() {
 }
 
 // ---- Системний монітор ------------------------------------------------------------
-SysMonWindow::SysMonWindow(int64_t x, int64_t y) : Window("System monitor", x, y, 300, 236, true) {
-    on_second();
+SysMonWindow::SysMonWindow(int64_t x, int64_t y) : Window("System monitor", x, y, kW, kH, true) {
+    redraw();
 }
 
-void SysMonWindow::on_second() {
-    Framebuffer& c = content();
-    c.fill({22, 24, 38});
-    const Color label{150, 160, 190}, value{255, 255, 255};
+namespace {
+struct MonRow { uint32_t id; char name[24]; int cpu; uint64_t mem_kb; uint64_t secs; const char* state; bool critical; bool has_window; };
+MonRow g_mon[64];
+int g_mon_count = 0;
+constexpr int64_t kMonListY = 196, kMonRowH = 24, kMonBtnY = SysMonWindow::kH - 42;
 
+void mon_collect(int tab) {
+    IrqGuard g;
+    g_mon_count = 0;
+    for (int i = 0; i < sched::count() && g_mon_count < 64; ++i) {
+        const sched::Thread* th = sched::at(i);
+        if (th->state == sched::State::Dead) continue;
+        auto* p = static_cast<proc::Process*>(th->process);
+        if (tab == 0 && !p) continue;                    // "Programs": лише програми
+        MonRow& r = g_mon[g_mon_count++];
+        r.id = th->id;
+        const char* nm = p ? p->name : th->name;
+        int k = 0; for (; nm[k] && k < 23; ++k) r.name[k] = nm[k]; r.name[k] = 0;
+        r.cpu = int(th->ticks_last_window * 100 / timer::kHz);
+        r.mem_kb = p && p->brk > p->brk_start ? (p->brk - p->brk_start) / 1024 : 0;
+        r.secs = th->ticks_used / timer::kHz;
+        r.state = th->state == sched::State::Running ? "running" : th->state == sched::State::Ready ? "ready" : "waiting";
+        r.critical = th->critical;
+        r.has_window = p && p->window;
+    }
+}
+
+// Закрити програму "чемно": її вікну — те саме, що натиснути хрестик.
+bool mon_close(uint32_t id) {
+    IrqGuard g;
+    for (int i = 0; i < sched::count(); ++i) {
+        const sched::Thread* th = sched::at(i);
+        if (th->id != id) continue;
+        auto* p = static_cast<proc::Process*>(th->process);
+        if (!p || !p->window) return false;
+        static_cast<gui::Window*>(p->window)->on_close();
+        return true;
+    }
+    return false;
+}
+}
+
+void SysMonWindow::redraw() {
+    Framebuffer& c = content();
+    const Color bg{22, 24, 38}, label{150, 160, 190}, value{255, 255, 255}, hot{255, 140, 60};
+    c.fill(bg);
+
+    // Зведення: дві колонки.
     const auto t = rtc::local_now();
     Text time;
     time.two(t.hour) << ":"; time.two(t.minute) << ":"; time.two(t.second);
-    c.draw_text(16, 14, time.c_str(), {255, 190, 80}, 3);
-
+    c.draw_text(16, 12, time.c_str(), {255, 190, 80}, 3);
     const uint64_t s = timer::ticks() / timer::kHz;
-    Text up;
-    up << "Uptime " << s / 3600 << "h " << s / 60 % 60 << "m " << s % 60 << "s";
-    c.draw_text(16, 54, up.c_str(), value, 2);
+    Text up; up << "up " << s / 3600 << "h " << s / 60 % 60 << "m";
+    c.draw_text(230, 22, up.c_str(), label, 2);
 
     const uint64_t used = pmm::used_pages() * pmm::kPageSize / (1024 * 1024);
     const uint64_t total = pmm::total_pages() * pmm::kPageSize / (1024 * 1024);
-    Text ram;
-    ram << "RAM " << used << " / " << total << " MB";
-    c.draw_text(16, 84, ram.c_str(), value, 2);
+    Text ram; ram << "Memory " << used << " / " << total << " MB";
+    c.draw_text(16, 52, ram.c_str(), value, 2);
+    c.fill_rect(16, 74, kW - 32, 8, {50, 54, 76});
+    const uint64_t bar = total ? uint64_t(kW - 32) * used / total : 0;
+    c.fill_rect(16, 74, bar ? bar : 1, 8, {90, 220, 120});
 
-    // Смужка використання пам'яті.
-    c.fill_rect(16, 110, 268, 10, {50, 54, 76});
-    const uint64_t bar = total ? 268 * used / total : 0;
-    c.fill_rect(16, 110, bar ? bar : 1, 10, {90, 220, 120});
-
-    Text speed;   // частота процесора і яскравість — те, що впливає на батарею
+    const int busy = 100 - int(sched::idle_percent());
+    Text cpu; cpu << "Processor " << uint64_t(busy) << "%";
+    if (smp::count() > 1) cpu << "   core 2: " << smp::busy_percent(1) << "%";
     const uint32_t mhz = cpufreq::current_mhz();
-    if (mhz) speed << "CPU " << uint64_t(mhz) << " MHz";
-    else speed << "Heap " << heap::stats().mapped_bytes / 1024 << " KB";
-    if (power::backlight_method() != power::Backlight::None) speed << "  *" << uint64_t(power::brightness()) << "%";
-    c.draw_text(16, 136, speed.c_str(), label, 2);
-
-    Text cpu;
-    cpu << "CPU " << 100 - sched::idle_percent() << "%  Thr " << uint64_t(sched::count());
-    c.draw_text(16, 166, cpu.c_str(), {255, 190, 80}, 2);
+    if (mhz) cpu << "   " << uint64_t(mhz) << " MHz";
+    c.draw_text(16, 94, cpu.c_str(), value, 2);
+    c.fill_rect(16, 116, kW - 32, 8, {50, 54, 76});
+    c.fill_rect(16, 116, uint64_t(kW - 32) * uint64_t(busy < 0 ? 0 : busy) / 100 + 1, 8, {255, 170, 70});
 
     acpi::Battery b;
     Text bat;
     if (acpi::battery(b)) {
-        bat << "Bat " << uint64_t(b.percent) << "% " << (b.charging ? "charging" : b.on_ac ? "AC" : "");
-        if (b.minutes_left) bat << uint64_t(b.minutes_left / 60) << "h" << uint64_t(b.minutes_left % 60) << "m";
-    } else {
-        bat << (acpi::ready() ? "No battery" : "ACPI...");
-    }
-    c.draw_text(16, 196, bat.c_str(), {150, 230, 160}, 2);
+        bat << "Battery " << uint64_t(b.percent) << "% " << (b.charging ? "charging" : b.on_ac ? "on AC" : "");
+        if (b.minutes_left) bat << " " << uint64_t(b.minutes_left / 60) << "h" << uint64_t(b.minutes_left % 60) << "m left";
+    } else bat << (acpi::ready() ? "No battery" : "ACPI...");
+    c.draw_text(16, 136, bat.c_str(), {150, 230, 160}, 2);
 
-    mark_dirty({0, 0, int64_t(c.width()), int64_t(c.height())});
+    // Вкладки.
+    mon_collect(tab_);
+    const char* tabs[2] = {"Programs", "All threads"};
+    for (int k = 0; k < 2; ++k) {
+        const int64_t x = 16 + k * 200;
+        c.fill_rect(x, 162, 194, 28, k == tab_ ? hot : Color{60, 56, 86});
+        c.draw_text(x + 12, 168, tabs[k], value, 2);
+    }
+    // Заголовки стовпців.
+    c.draw_text(24, kMonListY + 2, "Name", label, 1);
+    c.draw_text(250, kMonListY + 2, "ID", label, 1);
+    c.draw_text(300, kMonListY + 2, "CPU", label, 1);
+    c.draw_text(350, kMonListY + 2, tab_ == 0 ? "Memory" : "Time", label, 1);
+    c.draw_text(450, kMonListY + 2, "State", label, 1);
+    const int rows = int((kMonBtnY - 8 - kMonListY - 16) / kMonRowH);
+    if (top_ > g_mon_count - rows) top_ = g_mon_count - rows;
+    if (top_ < 0) top_ = 0;
+    bool sel_found = false;
+    for (int v = 0; v < rows && top_ + v < g_mon_count; ++v) {
+        const MonRow& r = g_mon[top_ + v];
+        const int64_t y = kMonListY + 16 + v * kMonRowH;
+        const bool sel = r.id == selected_;
+        if (sel) { c.fill_rect(12, y, kW - 24, kMonRowH - 2, hot); sel_found = true; }
+        else if (v & 1) c.fill_rect(12, y, kW - 24, kMonRowH - 2, {28, 30, 46});
+        c.draw_text(24, y + 4, r.name, value, 2);
+        Text id; id << uint64_t(r.id); c.draw_text(250, y + 8, id.c_str(), value, 1);
+        Text cp; cp << uint64_t(r.cpu) << "%"; c.draw_text(300, y + 8, cp.c_str(), value, 1);
+        Text m; if (tab_ == 0) m << r.mem_kb << " KB"; else m << r.secs << " s";
+        c.draw_text(350, y + 8, m.c_str(), value, 1);
+        c.draw_text(450, y + 8, r.critical ? "system" : r.state, sel ? value : label, 1);
+    }
+    if (!g_mon_count) c.draw_text(24, kMonListY + 24, tab_ == 0 ? "No programs are running." : "No threads.", label, 2);
+    if (!sel_found) {                                    // вибраний зник — дивимось, чи він узагалі є
+        bool exists = false;
+        for (int i = 0; i < g_mon_count; ++i) if (g_mon[i].id == selected_) exists = true;
+        if (!exists) selected_ = 0;
+    }
+
+    // Кнопки.
+    const MonRow* sel = nullptr;
+    for (int i = 0; i < g_mon_count; ++i) if (g_mon[i].id == selected_) sel = &g_mon[i];
+    const bool can_close = sel && sel->has_window, can_kill = sel && !sel->critical;
+    c.fill_rect(16, kMonBtnY, 120, 30, can_close ? Color{70, 64, 96} : Color{40, 38, 56});
+    c.draw_text(46, kMonBtnY + 7, "Close", can_close ? value : label, 2);
+    c.fill_rect(144, kMonBtnY, 150, 30, can_kill ? Color{200, 70, 60} : Color{40, 38, 56});
+    c.draw_text(156, kMonBtnY + 7, tab_ == 0 ? "End task" : "Stop", can_kill ? value : label, 2);
+    if (message_[0]) c.draw_text(306, kMonBtnY + 11, message_, label, 1);
+    else c.draw_text(306, kMonBtnY + 11, tab_ == 0 ? "End task: force it to quit" : "System threads stay", label, 1);
+    mark_dirty({0, 0, kW, kH});
+}
+
+void SysMonWindow::on_second() {
+    net_watch();                                 // своя IP/DNS для мережі, до якої щойно підключились
+    if (!visible) return;
+    redraw();
+}
+
+void SysMonWindow::on_wheel(int steps, int64_t, int64_t) { top_ -= steps * 2; redraw(); }
+
+void SysMonWindow::on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_t) {
+    if (kind != MouseDown) return;
+    if (y >= 162 && y < 190) {
+        const int k = int((x - 16) / 200);
+        if (k >= 0 && k < 2 && k != tab_) { tab_ = k; top_ = 0; selected_ = 0; message_[0] = 0; redraw(); }
+        return;
+    }
+    if (y >= kMonBtnY && y < kMonBtnY + 30) {
+        const MonRow* sel = nullptr;
+        for (int i = 0; i < g_mon_count; ++i) if (g_mon[i].id == selected_) sel = &g_mon[i];
+        if (!sel) return;
+        const char* msg = message_;
+        if (x >= 16 && x < 136 && sel->has_window) msg = mon_close(sel->id) ? "Asked it to close." : "It has no window.";
+        else if (x >= 144 && x < 294 && !sel->critical) msg = sched::kill(sel->id) ? "Stopped." : "Could not stop it.";
+        int k = 0; for (; msg[k] && k < 63; ++k) message_[k] = msg[k]; message_[k] = 0;
+        redraw();
+        return;
+    }
+    if (y >= kMonListY + 16 && y < kMonBtnY - 8) {
+        const int v = top_ + int((y - kMonListY - 16) / kMonRowH);
+        if (v < g_mon_count) { selected_ = g_mon[v].id; message_[0] = 0; redraw(); }
+    }
 }
 
 bool SysMonWindow::take_dirty(gui::Rect& r) {
@@ -352,6 +475,12 @@ void lid_off()     { g_lid_sleep = false; save_autostart(); settings_changed(); 
 void kbd_en()      { keyboard::set_layout(0); settings_changed(); }
 void kbd_uk()      { keyboard::set_layout(1); settings_changed(); }
 void wifi_scan()   { wifi::request_scan(); settings_changed(); }
+template <int M> void kbd_switch() { keyboard::set_switch_mode(M); desktop_save(); settings_changed(); }
+template <int D> void kbd_delay() { keyboard::set_repeat(D, keyboard::repeat_rate()); desktop_save(); settings_changed(); }
+template <int R> void kbd_rate() { keyboard::set_repeat(keyboard::repeat_delay(), R); desktop_save(); settings_changed(); }
+void boot_hide() { bootmenu_set(true); settings_changed(); }
+void boot_show() { bootmenu_set(false); settings_changed(); }
+void apps_unhide() { gui::desktop.unhide_all_apps(); settings_changed(); }
 void sleep_btn()   { request_sleep(); }
 template <int S> void set_scale() {
     g_scale = S;
@@ -379,7 +508,7 @@ void SettingsWindow::button(int64_t x, int64_t y, int64_t w, int64_t h, const ch
     c.fill_rect(x, y, w, h, active ? Color{255, 140, 60} : Color{70, 64, 96});
     uint64_t n = 0;
     while (label[n]) ++n;
-    const unsigned sc = int64_t(n) * 16 + 8 <= w ? 2 : 1;
+    const unsigned sc = w >= 64 && int64_t(n) <= 4 && int64_t(n) * 16 + 8 <= w ? 2 : 1;   // короткі "On/Off/-/+" — великим
     c.draw_text(x + (w - int64_t(n) * 8 * sc) / 2, y + (h - 8 * int64_t(sc)) / 2, label, {255, 255, 255}, sc);
     if (a && nbuttons_ < 32) buttons_[nbuttons_++] = {x, y, w, h, a};
 }
@@ -487,17 +616,47 @@ void SettingsWindow::refresh() {
         heading(62, "Layout");
         button(B, 54, 112, 32, "English", keyboard::layout() == 0, kbd_en);
         button(B + 120, 54, 132, 32, "Ukrainian", keyboard::layout() == 1, kbd_uk);
-        c.draw_text(X, 110, "Switch while typing: Alt+Shift,", dim, 1);
-        c.draw_text(X, 126, "or click EN / UK in the top bar.", dim, 1);
+        heading(114, "Switch with");
+        const int sw = keyboard::switch_mode();
+        button(B, 106, 120, 32, "Alt+Shift", sw == keyboard::SwitchAltShift, kbd_switch<keyboard::SwitchAltShift>);
+        button(B + 128, 106, 120, 32, "Ctrl+Shift", sw == keyboard::SwitchCtrlShift, kbd_switch<keyboard::SwitchCtrlShift>);
+        button(B, 144, 120, 32, "Win+Space", sw == keyboard::SwitchWinSpace, kbd_switch<keyboard::SwitchWinSpace>);
+        button(B + 128, 144, 120, 32, "Caps Lock", sw == keyboard::SwitchCaps, kbd_switch<keyboard::SwitchCaps>);
+        if (sw == keyboard::SwitchCaps) c.draw_text(X, 184, "Caps Lock no longer types capitals (use Shift).", dim, 1);
+        c.draw_text(X, 192, "When a key is held down:", dim, 1);
+        heading(214, "Delay");
+        const int d = keyboard::repeat_delay(), r = keyboard::repeat_rate();
+        button(B, 206, 60, 32, "0.25s", d == 0, kbd_delay<0>);
+        button(B + 66, 206, 60, 32, "0.5s", d == 1, kbd_delay<1>);
+        button(B + 132, 206, 60, 32, "0.75s", d == 2, kbd_delay<2>);
+        button(B + 198, 206, 60, 32, "1s", d == 3, kbd_delay<3>);
+        heading(262, "Speed");
+        button(B, 254, 80, 32, "Slow", r == 0, kbd_rate<0>);
+        button(B + 88, 254, 80, 32, "Normal", r == 1, kbd_rate<1>);
+        button(B + 176, 254, 80, 32, "Fast", r == 2, kbd_rate<2>);
+        c.draw_text(X, 304, "Hold a key in a text field to try it.", dim, 1);
+        c.draw_text(X, 320, "EN / UK in the top bar also switches.", dim, 1);
         break;
     }
     case PStartup: {
         c.draw_text(X, 50, g_config_dir[0] ? "Programs that open after start (saved on disk):" : "No disk: these choices are not saved.", dim, 1);
         static constexpr PageAction kToggle[] = {auto_toggle<0>, auto_toggle<1>, auto_toggle<2>, auto_toggle<3>, auto_toggle<4>};
         for (int i = 0; i < kAutoCount && i < 5; ++i) {
-            const int64_t y = 70 + i * 40;
+            const int64_t y = 70 + i * 36;
             c.draw_text(X, y + 10, g_auto[i].label, text, 2);
-            button(B, y, 72, 32, g_auto[i].on ? "On" : "Off", g_auto[i].on, kToggle[i]);
+            button(B, y, 72, 30, g_auto[i].on ? "On" : "Off", g_auto[i].on, kToggle[i]);
+        }
+        // Меню Limine: сховане (клавіша під час старту показує) чи завжди.
+        const int bm = bootmenu_state();
+        heading(266, "Boot menu");
+        button(B, 258, 96, 30, "Hidden", bm == 1, bootmenu_busy() ? nullptr : boot_hide);
+        button(B + 104, 258, 96, 30, "Shown", bm == 0, bootmenu_busy() ? nullptr : boot_show);
+        c.draw_text(X, 296, bm == 1 ? "Press any key in the first 2 s of start to see it." : "Shown for 5 seconds every start.", dim, 1);
+        if (bootmenu_msg()[0]) c.draw_text(X, 312, bootmenu_msg(), text, 1);
+        const int hid = gui::desktop.hidden_apps();
+        if (hid) {
+            Text t; t << "Show " << uint64_t(hid) << " hidden app" << (hid > 1 ? "s" : "");
+            button(X, 336, 220, 30, t.c_str(), false, apps_unhide);
         }
         break;
     }
@@ -710,6 +869,7 @@ int network_popup(gui::Desktop::PopupItem* items, int max) {
             it.enabled = true;
             it.fn = connect_network;
             it.arg = i;
+            it.ctx = i;                      // права кнопка — налаштування цієї мережі
             put(it);
         }
         gui::Desktop::PopupItem again{};
@@ -728,9 +888,14 @@ int network_popup(gui::Desktop::PopupItem* items, int max) {
             put(f);
         }
     }
+    if (wifi::present()) put(info("  right-click a network: IP and DNS settings"));
     sep();
     const net::Config c = net::config();
-    put(info("Wired"));
+    {
+        gui::Desktop::PopupItem w = info("Wired  (right-click: settings)");
+        w.ctx = 100;
+        put(w);
+    }
     if (!c.device) {
         put(info("  no supported network card"));
     } else if (!c.link) {
@@ -1031,6 +1196,420 @@ void volume_key(uint32_t code) {
     if (!hda::muted()) hda::beep(880, 60);            // коротке "тук" — чутно, яка гучність
 }
 
+// ---- Форми: перейменування, налаштування мережі -------------------------------------------
+// Вікно ядра з кількома полями введення. Клавіші приносить робочий стіл (desktop_keys).
+namespace {
+
+class FormWindow : public gui::Window {
+public:
+    static constexpr int kMaxFields = 5, kLen = 40;
+    static constexpr int64_t kW = 460;
+    using Done = void (*)(FormWindow& f, int button);    // button: 0 — Save, 1 — Cancel, 2 — третя кнопка
+
+    FormWindow() : Window("Settings", 200, 120, kW, 300, true) {}
+
+    void setup(const char* title, const char* heading, int n, const char* const* labels, bool with_mode,
+               const char* extra_button, Done done) {
+        set_title(title);
+        copy(heading_, heading, 60);
+        nfields = n < kMaxFields ? n : kMaxFields;
+        for (int i = 0; i < nfields; ++i) { copy(labels_[i], labels[i], 20); value[i][0] = 0; }
+        with_mode_ = with_mode;
+        mode_static = false;
+        copy(extra_, extra_button ? extra_button : "", 16);
+        done_ = done;
+        focus = first_enabled();
+        error_[0] = 0;
+        refresh();
+    }
+    void set_value(int i, const char* v) { if (i >= 0 && i < nfields) { copy(value[i], v, kLen); refresh(); } }
+    void set_error(const char* e) { copy(error_, e, 60); refresh(); }
+    bool field_enabled(int i) const { return !with_mode_ || mode_static || i == nfields - 1; }   // DHCP: лише DNS
+
+    bool wants_keys() const override { return true; }
+    bool desktop_keys() const override { return true; }
+    bool take_dirty(gui::Rect& r) override { if (!dirty_) return false; dirty_ = false; r = dirty_rect_; return true; }
+
+    void on_key(int k) override {
+        if (k == 27) { finish(1); return; }
+        if (k == '\n') { finish(0); return; }
+        if (k == '\t' || k == keyboard::KeyDown) { next(1); return; }
+        if (k == keyboard::KeyUp) { next(-1); return; }
+        if (focus < 0) return;
+        char* v = value[focus];
+        int n = 0; while (v[n]) ++n;
+        if (k == '\b') {
+            while (n > 0 && (uint8_t(v[n - 1]) & 0xC0) == 0x80) --n;   // UTF-8: усю літеру
+            if (n > 0) --n;
+            v[n] = 0;
+        } else if (k >= 32 && k < 127 && n < kLen - 1) { v[n++] = char(k); v[n] = 0; }
+        else if (k >= 0x400 && k < 0x500 && n < kLen - 2) { v[n++] = char(0xC0 | (k >> 6)); v[n++] = char(0x80 | (k & 63)); v[n] = 0; }
+        else return;
+        refresh();
+    }
+
+    void on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_t) override {
+        if (kind != MouseDown) return;
+        if (with_mode_ && y >= mode_y() && y < mode_y() + 30) {
+            if (x >= 20 && x < 220) mode_static = false;
+            else if (x >= 228 && x < 428) mode_static = true;
+            if (!field_enabled(focus)) focus = first_enabled();
+            refresh();
+            return;
+        }
+        for (int i = 0; i < nfields; ++i)
+            if (y >= field_y(i) && y < field_y(i) + 28 && field_enabled(i)) { focus = i; refresh(); return; }
+        const int64_t by = buttons_y();
+        if (y >= by && y < by + 32) {
+            if (x >= kW - 220 && x < kW - 120) finish(0);
+            else if (x >= kW - 112 && x < kW - 12) finish(1);
+            else if (extra_[0] && x >= 16 && x < 176) finish(2);
+        }
+    }
+    bool on_close() override { finish(1); return true; }
+
+    char value[kMaxFields][kLen];
+    int nfields = 0, focus = 0, tag = 0;
+    bool mode_static = false;
+    char key[40] = {};                                    // що налаштовуємо (назва мережі)
+
+private:
+    static void copy(char* d, const char* s, int cap) { int i = 0; for (; s && s[i] && i < cap - 1; ++i) d[i] = s[i]; d[i] = 0; }
+    int64_t mode_y() const { return 52; }
+    int64_t field_y(int i) const { return (with_mode_ ? 96 : 56) + i * 38; }
+    int64_t buttons_y() const { return field_y(nfields) + 14; }
+    int64_t height() const { return buttons_y() + 48; }
+    int first_enabled() const { for (int i = 0; i < nfields; ++i) if (field_enabled(i)) return i; return -1; }
+    void next(int d) {
+        if (!nfields) return;
+        int f = focus;
+        for (int k = 0; k < nfields; ++k) { f = (f + d + nfields) % nfields; if (field_enabled(f)) break; }
+        focus = f;
+        refresh();
+    }
+    void finish(int button) {
+        if (done_) done_(*this, button);
+    }
+    void refresh() {
+        if (int64_t(content().height()) != height()) resize(kW, height());
+        Framebuffer& c = content();
+        const Color bg{30, 28, 44}, text{220, 218, 240}, dim{150, 146, 180}, hot{255, 140, 60};
+        c.fill(bg);
+        c.draw_text(20, 18, heading_, {255, 255, 255}, 2);
+        if (with_mode_) {
+            c.fill_rect(20, uint64_t(mode_y()), 200, 30, mode_static ? Color{70, 64, 96} : hot);
+            c.draw_text(36, uint64_t(mode_y() + 11), "Automatic (DHCP)", {255, 255, 255}, 1);
+            c.fill_rect(228, uint64_t(mode_y()), 200, 30, mode_static ? hot : Color{70, 64, 96});
+            c.draw_text(260, uint64_t(mode_y() + 11), "Manual address", {255, 255, 255}, 1);
+        }
+        for (int i = 0; i < nfields; ++i) {
+            const int64_t y = field_y(i);
+            const bool on = field_enabled(i);
+            c.draw_text(20, uint64_t(y + 10), labels_[i], on ? text : dim, 1);
+            c.fill_rect(150, uint64_t(y), kW - 170, 28, on ? Color{18, 17, 28} : Color{36, 34, 50});
+            if (i == focus) c.fill_rect(150, uint64_t(y + 26), kW - 170, 2, hot);
+            c.draw_text(158, uint64_t(y + 6), value[i], on ? Color{255, 255, 255} : dim, 2);
+            if (i == focus) {
+                int w = 0; for (const char* p = value[i]; *p; ++p) if ((uint8_t(*p) & 0xC0) != 0x80) ++w;
+                c.fill_rect(uint64_t(158 + w * 16 + 1), uint64_t(y + 5), 2, 18, hot);
+            }
+        }
+        const int64_t by = buttons_y();
+        if (error_[0]) c.draw_text(20, uint64_t(by - 12), error_, {255, 120, 110}, 1);
+        if (extra_[0]) { c.fill_rect(16, uint64_t(by), 160, 32, {70, 64, 96}); c.draw_text(28, uint64_t(by + 12), extra_, text, 1); }
+        c.fill_rect(kW - 220, uint64_t(by), 100, 32, hot);
+        c.draw_text(kW - 194, uint64_t(by + 9), "Save", {255, 255, 255}, 2);
+        c.fill_rect(kW - 112, uint64_t(by), 100, 32, {70, 64, 96});
+        c.draw_text(kW - 102, uint64_t(by + 9), "Cancel", {255, 255, 255}, 2);
+        mark_dirty({0, 0, kW, height()});
+    }
+
+    char heading_[60] = {}, labels_[kMaxFields][20] = {}, extra_[16] = {}, error_[60] = {};
+    bool with_mode_ = false;
+    Done done_ = nullptr;
+};
+
+FormWindow* g_form = nullptr;
+
+void show_form() {
+    if (!g_form) {
+        g_form = new FormWindow();
+        g_form->visible = false;
+        gui::desktop.add(g_form);
+        if (g_form->visible) gui::desktop.toggle(g_form);
+    }
+    const gui::Rect a = gui::desktop.screen_rect();
+    g_form->move_to(a.x + (a.w - FormWindow::kW) / 2, a.y + 90);
+    gui::desktop.show(g_form);
+}
+void hide_form() { if (g_form && g_form->visible) gui::desktop.toggle(g_form); }
+
+// ---- Перейменування програми (меню "Zoria" і ярлики) ----
+void rename_done(FormWindow& f, int button) {
+    if (button == 0) gui::desktop.rename_app(f.tag, f.value[0]);
+    if (button == 2) gui::desktop.rename_app(f.tag, "");              // початкова назва
+    gui::desktop.defer(hide_form);
+}
+int g_rename_app = 0;
+char g_rename_cur[24];
+void rename_show() {
+    static const char* const labels[] = {"Name"};
+    if (!g_form) show_form();
+    g_form->setup("Rename", "New name for the program", 1, labels, false, "Original name", rename_done);
+    g_form->tag = g_rename_app;
+    g_form->set_value(0, g_rename_cur);
+    show_form();
+}
+void rename_hook(int app, const char* current) {
+    g_rename_app = app;
+    int i = 0; for (; current[i] && i < 23; ++i) g_rename_cur[i] = current[i];
+    g_rename_cur[i] = 0;
+    gui::desktop.defer(rename_show);
+}
+
+// ---- Налаштування мережі: DHCP або вручну, свій DNS --------------------------------------
+// Файл <config>/netcfg, рядок на мережу: назва \t A|M \t адреса \t маска \t шлюз \t DNS.
+struct NetCfg { char key[40]; net::Manual m; };
+NetCfg g_netcfg[16];
+int g_netcfg_count = 0;
+bool g_netcfg_loaded = false;
+
+void netcfg_path(char* out) {
+    int n = 0;
+    for (; g_config_dir[n]; ++n) out[n] = g_config_dir[n];
+    const char* f = "/netcfg";
+    for (int k = 0; f[k]; ++k) out[n++] = f[k];
+    out[n] = 0;
+}
+
+bool same_str(const char* a, const char* b) { while (*a && *a == *b) { ++a; ++b; } return *a == *b; }
+
+void netcfg_load() {
+    g_netcfg_loaded = true;
+    g_netcfg_count = 0;
+    if (!g_config_dir[0]) return;
+    char path[64], buf[2048];
+    netcfg_path(path);
+    const int64_t n = vfs::read(path, 0, buf, sizeof(buf) - 1);
+    if (n <= 0) return;
+    buf[n] = 0;
+    for (int64_t i = 0; i < n && g_netcfg_count < 16;) {
+        char cols[6][40] = {};
+        int c = 0, k = 0;
+        while (i < n && buf[i] != '\n') {
+            if (buf[i] == '\t') { if (c < 5) ++c; k = 0; }
+            else if (k < 39) { cols[c][k++] = buf[i]; cols[c][k] = 0; }
+            ++i;
+        }
+        ++i;
+        if (c < 5 || !cols[0][0]) continue;
+        NetCfg& e = g_netcfg[g_netcfg_count++];
+        int q = 0; for (; cols[0][q] && q < 39; ++q) e.key[q] = cols[0][q]; e.key[q] = 0;
+        e.m = {};
+        e.m.static_ip = cols[1][0] == 'M';
+        net::parse_ip(cols[2], e.m.ip);
+        net::parse_ip(cols[3], e.m.mask);
+        net::parse_ip(cols[4], e.m.gateway);
+        net::parse_ip(cols[5], e.m.dns);
+    }
+}
+
+void netcfg_save() {
+    if (!g_config_dir[0]) return;
+    char path[64], text[2048];
+    netcfg_path(path);
+    int n = 0;
+    auto put = [&](const char* s) { while (*s && n < 2040) text[n++] = *s++; };
+    for (int i = 0; i < g_netcfg_count; ++i) {
+        const NetCfg& e = g_netcfg[i];
+        char a[16];
+        put(e.key); put("\t"); put(e.m.static_ip ? "M" : "A");
+        put("\t"); if (e.m.ip) { net::format_ip(e.m.ip, a); put(a); }
+        put("\t"); if (e.m.mask) { net::format_ip(e.m.mask, a); put(a); }
+        put("\t"); if (e.m.gateway) { net::format_ip(e.m.gateway, a); put(a); }
+        put("\t"); if (e.m.dns) { net::format_ip(e.m.dns, a); put(a); }
+        put("\n");
+    }
+    vfs::mkdir(g_config_dir);
+    vfs::Entry st;
+    if (!vfs::stat(path, st)) { if (!vfs::create(path)) return; }
+    else vfs::truncate(path);
+    if (n) vfs::write(path, 0, text, uint64_t(n));
+}
+
+NetCfg* netcfg_find(const char* key) {
+    if (!g_netcfg_loaded) netcfg_load();
+    for (int i = 0; i < g_netcfg_count; ++i) if (same_str(g_netcfg[i].key, key)) return &g_netcfg[i];
+    return nullptr;
+}
+
+// Яка мережа зараз: назва Wi-Fi або "(wired)".
+const char* current_net_key() {
+    if (wifi::connected()) return wifi::connected_ssid();
+    return net::config().link ? "(wired)" : "";
+}
+
+char g_applied_key[40] = "\x01";              // для якої мережі вже застосовано ручні налаштування
+void net_watch() {                             // раз на секунду: підключились до іншої мережі — свої налаштування
+    const char* key = current_net_key();
+    if (same_str(key, g_applied_key)) return;
+    int i = 0; for (; key[i] && i < 39; ++i) g_applied_key[i] = key[i]; g_applied_key[i] = 0;
+    const NetCfg* e = key[0] ? netcfg_find(key) : nullptr;
+    const net::Manual now = net::manual();
+    const net::Manual want = e ? e->m : net::Manual{};
+    if (now.static_ip != want.static_ip || now.ip != want.ip || now.mask != want.mask || now.gateway != want.gateway || now.dns != want.dns)
+        net::set_manual(want);
+}
+
+void netform_done(FormWindow& f, int button) {
+    if (button == 1) { gui::desktop.defer(hide_form); return; }
+    if (button == 2) {                         // "Automatic" — забути ручні налаштування
+        for (int i = 0; i < g_netcfg_count; ++i)
+            if (same_str(g_netcfg[i].key, f.key)) { g_netcfg[i] = g_netcfg[--g_netcfg_count]; break; }
+        netcfg_save();
+        g_applied_key[0] = 1; g_applied_key[1] = 0;
+        gui::desktop.defer(hide_form);
+        gui::desktop.notify("Network", "Back to automatic settings.");
+        return;
+    }
+    net::Manual m{};
+    m.static_ip = f.mode_static;
+    const char* names[4] = {"address", "mask", "gateway", "DNS"};
+    uint32_t* dst[4] = {&m.ip, &m.mask, &m.gateway, &m.dns};
+    for (int i = 0; i < 4; ++i) {
+        if (!f.field_enabled(i) || !f.value[i][0]) continue;
+        if (!net::parse_ip(f.value[i], *dst[i])) {
+            static char err[60];
+            Text t; t << "The " << names[i] << " should look like 192.168.1.10";
+            int k = 0; for (const char* p = t.c_str(); *p && k < 59; ++p) err[k++] = *p; err[k] = 0;
+            f.set_error(err);
+            return;
+        }
+    }
+    if (m.static_ip && (!m.ip || !m.gateway)) { f.set_error("A manual address needs an address and a gateway"); return; }
+    if (m.static_ip && !m.mask) m.mask = 0x00FFFFFFu;
+    NetCfg* e = netcfg_find(f.key);
+    if (!e && g_netcfg_count < 16) {
+        e = &g_netcfg[g_netcfg_count++];
+        int i = 0; for (; f.key[i] && i < 39; ++i) e->key[i] = f.key[i]; e->key[i] = 0;
+    }
+    if (e) e->m = m;
+    netcfg_save();
+    g_applied_key[0] = 1; g_applied_key[1] = 0;   // застосувати зараз, якщо це поточна мережа
+    gui::desktop.defer(hide_form);
+    gui::desktop.notify("Network", "Settings saved.");
+}
+
+char g_netform_key[40];
+void netform_show() {
+    static const char* const labels[] = {"IP address", "Subnet mask", "Gateway", "DNS server"};
+    if (!g_form) show_form();
+    Text h; h << (same_str(g_netform_key, "(wired)") ? "Wired network" : g_netform_key);
+    g_form->setup("Network settings", h.c_str(), 4, labels, true, "Forget settings", netform_done);
+    int i = 0; for (; g_netform_key[i] && i < 39; ++i) g_form->key[i] = g_netform_key[i]; g_form->key[i] = 0;
+    const NetCfg* e = netcfg_find(g_netform_key);
+    const net::Config c = net::config();
+    const bool here = same_str(current_net_key(), g_netform_key);
+    char a[16];
+    if (e) {
+        g_form->mode_static = e->m.static_ip;
+        if (e->m.ip) { net::format_ip(e->m.ip, a); g_form->set_value(0, a); }
+        if (e->m.mask) { net::format_ip(e->m.mask, a); g_form->set_value(1, a); }
+        if (e->m.gateway) { net::format_ip(e->m.gateway, a); g_form->set_value(2, a); }
+        if (e->m.dns) { net::format_ip(e->m.dns, a); g_form->set_value(3, a); }
+    } else if (here && c.configured) {         // підказка: що зараз видав DHCP
+        net::format_ip(c.ip, a); g_form->set_value(0, a);
+        net::format_ip(c.mask, a); g_form->set_value(1, a);
+        net::format_ip(c.gateway, a); g_form->set_value(2, a);
+    }
+    if (!g_form->mode_static && !g_form->field_enabled(g_form->focus)) g_form->focus = 3;
+    g_form->set_error(here ? "" : "Applied when Zoria connects to this network");
+    show_form();
+}
+
+void net_context(int ctx) {                    // права кнопка в меню Wi-Fi
+    const char* key = "(wired)";
+    static wifi::Network nets[16];
+    if (ctx < 100) {
+        const int n = wifi::networks(nets, 16);
+        if (ctx >= n || !nets[ctx].ssid[0]) return;
+        key = nets[ctx].ssid;
+    }
+    int i = 0; for (; key[i] && i < 39; ++i) g_netform_key[i] = key[i]; g_netform_key[i] = 0;
+    netform_show();
+}
+
+// ---- Робочий стіл і клавіатура: файл <config>/desktop ----------------------------------
+void desktop_path(char* out) {
+    int n = 0;
+    for (; g_config_dir[n]; ++n) out[n] = g_config_dir[n];
+    const char* f = "/desktop";
+    for (int k = 0; f[k]; ++k) out[n++] = f[k];
+    out[n] = 0;
+}
+
+void desktop_save() {
+    if (!g_config_dir[0]) return;
+    static char text[2048];
+    int n = gui::desktop.save_config(text, 1900);
+    Text k;
+    k << "kbd=" << uint64_t(keyboard::switch_mode()) << "," << uint64_t(keyboard::repeat_delay()) << "," << uint64_t(keyboard::repeat_rate()) << "\n";
+    for (const char* p = k.c_str(); *p && n < 2040; ++p) text[n++] = *p;
+    char path[64];
+    desktop_path(path);
+    vfs::mkdir(g_config_dir);
+    vfs::Entry st;
+    if (!vfs::stat(path, st)) { if (!vfs::create(path)) return; }
+    else vfs::truncate(path);
+    vfs::write(path, 0, text, uint64_t(n));
+}
+
+void desktop_load() {
+    if (!g_config_dir[0]) return;
+    static char text[2048];
+    char path[64];
+    desktop_path(path);
+    const int64_t n = vfs::read(path, 0, text, sizeof(text) - 1);
+    if (n <= 0) return;
+    text[n] = 0;
+    gui::desktop.load_config(text, int(n));
+    for (int64_t i = 0; i + 4 < n; ++i)                  // kbd=перемикач,затримка,швидкість
+        if ((i == 0 || text[i - 1] == '\n') && text[i] == 'k' && text[i + 1] == 'b' && text[i + 2] == 'd' && text[i + 3] == '=') {
+            int v[3] = {0, 1, 1}, c = 0;
+            for (int64_t k = i + 4; k < n && text[k] != '\n' && c < 3; ++k) {
+                if (text[k] == ',') { ++c; continue; }
+                if (text[k] >= '0' && text[k] <= '9') v[c] = text[k] - '0';
+            }
+            keyboard::set_switch_mode(v[0]);
+            if (v[1] != 1 || v[2] != 1) keyboard::set_repeat(v[1], v[2]);
+        }
+}
+
+// ---- Меню Limine при старті --------------------------------------------------------------
+volatile int g_bootmenu = -1;                  // -1 невідомо, 0 видно, 1 сховано
+int bootmenu_state() { if (g_bootmenu < 0 && !false) g_bootmenu = installer::boot_menu_hidden(0) ? 1 : 0; return g_bootmenu; }
+volatile bool g_bootmenu_busy = false;
+const char* volatile g_bootmenu_msg = "";
+void bootmenu_log(const char* s) { g_bootmenu_msg = s; }
+void bootmenu_thread(void* arg) {
+    const bool hidden = arg != nullptr;
+    const bool ok = installer::set_boot_menu(0, hidden, bootmenu_log);
+    g_bootmenu = installer::boot_menu_hidden(0) ? 1 : 0;
+    g_bootmenu_msg = ok ? "Saved." : "Could not change it (see the message above).";
+    g_bootmenu_busy = false;
+    if (ok) gui::desktop.notify("Boot menu", hidden ? "Hidden. Press any key while the laptop starts to show it." : "Shown for 5 seconds at start.");
+}
+bool bootmenu_busy() { return g_bootmenu_busy; }
+const char* bootmenu_msg() { return g_bootmenu_msg; }
+void bootmenu_set(bool hidden) {
+    if (g_bootmenu_busy) return;
+    g_bootmenu_busy = true;
+    g_bootmenu_msg = "Writing the boot partition...";
+    sched::spawn("bootmenu", bootmenu_thread, hidden ? reinterpret_cast<void*>(1) : nullptr, false);
+}
+
+} // namespace
+
 void start_desktop(Framebuffer* screen) {
     gui::desktop.init(screen, "v" ZORIA_VERSION);
     const int64_t sw = int64_t(screen->width()), sh = int64_t(screen->height());
@@ -1038,7 +1617,7 @@ void start_desktop(Framebuffer* screen) {
     // Робочий стіл стартує без терміналу: його відкривають з меню (скільки завгодно).
     (void)sh;
     perms::set_dialog_hook(permission_hook);
-    g_sysmon = new SysMonWindow(sw - 304 - 16, 48);
+    g_sysmon = new SysMonWindow(sw - SysMonWindow::kW - 24, 48);
 
     g_settings = new SettingsWindow((sw - SettingsWindow::kW) / 2, 120);
     g_settings->visible = false;   // відкривається з меню
@@ -1052,29 +1631,27 @@ void start_desktop(Framebuffer* screen) {
     using I = gui::Desktop::Icon;
     using D = gui::Desktop;
     // Меню програм: категорії, як у Cinnamon.
-    gui::desktop.add_app("Calculator", "Add, subtract, multiply", D::CatAccessories, I::Calc, menu_calc);
-    gui::desktop.add_app("Notes", "Write and keep text notes", D::CatAccessories, I::Notes, menu_notes);
-    gui::desktop.add_app("Paint", "Draw pictures, save as BMP", D::CatAccessories, I::Paint, menu_paint);
-    gui::desktop.add_app("Code editor", "Write C programs, build with zcc", D::CatDevelopment, I::Code, menu_code);
-    gui::desktop.add_app("Terminal", "Commands and object tables", D::CatDevelopment, I::Terminal, menu_terminal);
-    gui::desktop.add_app("Web", "Browse websites", D::CatInternet, I::Web, menu_web);
-    gui::desktop.add_app("Files", "Disks, USB sticks, SD cards", D::CatSystem, I::Files, menu_files);
-    gui::desktop.add_app("System monitor", "Processor, memory, threads", D::CatSystem, I::Monitor, menu_sysmon);
-    gui::desktop.add_app("System info", "About this computer", D::CatSystem, I::Info, menu_sysinfo);
+    gui::desktop.add_app("calc", "Calculator", "Add, subtract, multiply", D::CatAccessories, I::Calc, menu_calc);
+    gui::desktop.add_app("notes", "Notes", "Write and keep text notes", D::CatAccessories, I::Notes, menu_notes);
+    gui::desktop.add_app("paint", "Paint", "Draw pictures, save as BMP", D::CatAccessories, I::Paint, menu_paint);
+    gui::desktop.add_app("code", "Code editor", "Write C programs, build with zcc", D::CatDevelopment, I::Code, menu_code);
+    gui::desktop.add_app("terminal", "Terminal", "Commands and object tables", D::CatDevelopment, I::Terminal, menu_terminal);
+    gui::desktop.add_app("web", "Web", "Browse websites", D::CatInternet, I::Web, menu_web);
+    gui::desktop.add_app("files", "Files", "Disks, USB sticks, SD cards", D::CatSystem, I::Files, menu_files);
+    gui::desktop.add_app("monitor", "System monitor", "Programs, threads, memory", D::CatSystem, I::Monitor, menu_sysmon);
+    gui::desktop.add_app("sysinfo", "System info", "About this computer", D::CatSystem, I::Info, menu_sysinfo);
+    gui::desktop.add_app("settings", "Settings", "Display, power, sound, network", D::CatSystem, I::Settings, menu_settings);
     gui::desktop.add_session("Sleep", menu_sleep);
     gui::desktop.add_session("Restart", menu_reboot);
     gui::desktop.add_session("Power off", menu_poweroff);
     // Окреме меню налаштувань (шестерня).
     for (int pg = 0; pg < SettingsWindow::kPages; ++pg) gui::desktop.add_settings_item(kPageNames[pg], kPageIcons[pg], kPageOpen[pg]);
-                     // значки на столі: подвійний клік відкриває
-    gui::desktop.add_icon("Terminal", I::Terminal, menu_terminal);
-    gui::desktop.add_icon("Files", I::Files, menu_files);
-    gui::desktop.add_icon("Web", I::Web, menu_web);
-    gui::desktop.add_icon("Code", I::Code, menu_code);
-    gui::desktop.add_icon("Paint", I::Paint, menu_paint);
-    gui::desktop.add_icon("Calculator", I::Calc, menu_calc);
-    gui::desktop.add_icon("Monitor", I::Monitor, menu_sysmon);
-    gui::desktop.add_icon("Settings", I::Settings, menu_settings);
+    // Ярлики на столі за замовчуванням (свої — у файлі desktop, читається в run_autostart).
+    static const char* const kDefaultIcons[] = {"terminal", "files", "web", "code", "paint", "calc", "monitor", "settings"};
+    for (const char* id : kDefaultIcons) gui::desktop.place_icon(id);
+    gui::desktop.set_config_hook(desktop_save);
+    gui::desktop.set_rename_hook(rename_hook);
+    gui::desktop.set_network_context(net_context);
     gui::desktop.set_network_popup(network_popup);
     gui::desktop.set_network_state(network_state);
     usbmsd::set_event_handler(stick_event);
@@ -1100,6 +1677,7 @@ void start_desktop(Framebuffer* screen) {
 void run_autostart() {
     load_autostart();
     if (g_scale != 100) gui::desktop.set_scale(g_scale);
+    desktop_load();                     // ярлики, назви, розмір меню, клавіатура
     if (g_config_dir[0]) {               // збережені мережі Wi-Fi — поруч з іншими налаштуваннями
         vfs::mkdir(g_config_dir);
         char path[64];

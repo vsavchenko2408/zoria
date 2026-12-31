@@ -229,10 +229,14 @@ private:
 // ---- Конфігурація меню Limine -------------------------------------------------------------
 void append(char* out, uint64_t& pos, const char* s) { while (*s) out[pos++] = *s++; out[pos] = 0; }
 
-uint64_t make_config(char* out, bool have_old) {
+// hidden: меню Limine сховане (quiet), але будь-яка клавіша протягом 2 с його показує
+// (Limine CONFIG.md: "If TIMEOUT is not 0, the TIMEOUT still occurs, and pressing any key
+// during the timeout will reveal the menu and disable quiet mode").
+uint64_t make_config(char* out, bool have_old, bool hidden) {
     uint64_t p = 0;
+    append(out, p, hidden ? "timeout: 2\nquiet: yes\n# zoria-menu: hidden (press any key while starting)\n"
+                          : "timeout: 5\n# zoria-menu: shown\n");
     append(out, p,
-        "timeout: 5\n"
         "\n"
         "/Zoria OS\n"
         "    protocol: limine\n"
@@ -255,6 +259,24 @@ uint64_t make_config(char* out, bool have_old) {
         "    module_path: boot():/boot/initrd.old\n"
         "    resolution: 1280x800\n");
     return p;
+}
+
+// Чи сховане меню зараз (за limine.conf на диску). Старі встановлення без позначки — нове типове: сховане.
+bool conf_hidden(int index) {
+    char path[24] = "/hd0p1/limine.conf";
+    path[3] = char('0' + index);
+    uint64_t n = 0;
+    uint8_t* c = read_whole(path, n);
+    if (!c) return true;
+    const char* key = "# zoria-menu: shown";
+    bool shown = false;
+    for (uint64_t i = 0; i < n && !shown; ++i) {
+        uint64_t k = 0;
+        while (key[k] && i + k < n && c[i + k] == uint8_t(key[k])) ++k;
+        if (!key[k]) shown = true;
+    }
+    delete[] c;
+    return !shown;
 }
 
 bool check_layout(ahci::Disk* d) {
@@ -318,30 +340,24 @@ bool update_requested() {
     return false;
 }
 
-bool install(int index, void (*log)(const char*)) {
-    ahci::Disk* d = ahci::disk(index);
-    if (!d) { log("No such disk.\n"); return false; }
-    if (!g_kernel || !g_initrd) { log("Boot files are not in memory.\n"); return false; }
-    if (!check_layout(d)) { log("Disk layout is not Zoria's (run 'format' first).\n"); return false; }
+namespace {
 
+// Записати розділ завантаження: ядро + initrd (поточні), за бажання — попередня версія, конфіг меню.
+bool write_boot(ahci::Disk* d, int index, const uint8_t* kern, uint64_t kern_size, const uint8_t* ird, uint64_t ird_size,
+                const uint8_t* old_k, uint64_t old_k_size, const uint8_t* old_i, uint64_t old_i_size,
+                bool hidden, void (*log)(const char*)) {
     uint64_t sys_size = 0;
     uint8_t* sys = read_whole("/initrd/boot/limine-bios.sys", sys_size);
     if (!sys) { log("limine-bios.sys is missing in /initrd/boot.\n"); return false; }
-
-    // Попередню версію зберігаємо як резервну (якщо вона там є).
+    const bool have_old = old_k && old_i;
     char kpath[32] = "/hd0p1/boot/kernel", ipath[32] = "/hd0p1/boot/initrd.tar";
     kpath[3] = ipath[3] = char('0' + index);
-    uint64_t old_k_size = 0, old_i_size = 0;
-    uint8_t* old_k = read_whole(kpath, old_k_size);
-    uint8_t* old_i = old_k ? read_whole(ipath, old_i_size) : nullptr;
-    const bool have_old = old_k && old_i;
-    log(have_old ? "Keeping the installed version as 'previous'.\n" : "No previous version on disk.\n");
 
     vfs::unmount_prefix("home");
     vfs::unmount_prefix("hd");
     Partition part(d, kBootStart, kBootSectors);
     char* conf = new char[2048];
-    const uint64_t conf_size = make_config(conf, have_old);
+    const uint64_t conf_size = make_config(conf, have_old, hidden);
 
     log("Writing FAT32 boot partition...\n");
     bool ok;
@@ -351,8 +367,8 @@ bool install(int index, void (*log)(const char*)) {
         auto* lim = boot ? fat.mkdir(boot, "limine", "LIMINE     ") : nullptr;
         ok = boot && lim
           && fat.add_file(fat.root(), "limine.conf", "LIMINE~1CON", conf, conf_size)
-          && fat.add_file(boot, "kernel", "KERNEL     ", g_kernel, g_kernel_size)
-          && fat.add_file(boot, "initrd.tar", "INITRD  TAR", g_initrd, g_initrd_size)
+          && fat.add_file(boot, "kernel", "KERNEL     ", kern, kern_size)
+          && fat.add_file(boot, "initrd.tar", "INITRD  TAR", ird, ird_size)
           && fat.add_file(lim, "limine-bios.sys", "LIMINE~1SYS", sys, sys_size);
         if (ok && have_old)
             ok = fat.add_file(boot, "kernel.old", "KERNEL  OLD", old_k, old_k_size)
@@ -361,8 +377,6 @@ bool install(int index, void (*log)(const char*)) {
     }
     delete[] conf;
     delete[] sys;
-    delete[] old_k;
-    delete[] old_i;
 
     if (ok) { log("Writing Limine boot code (MBR + stage 2)...\n"); ok = write_bootloader(d); }
     ok = ok && d->flush();
@@ -372,14 +386,56 @@ bool install(int index, void (*log)(const char*)) {
         uint64_t ks = 0, is = 0;
         uint8_t* k = read_whole(kpath, ks);
         uint8_t* i = k ? read_whole(ipath, is) : nullptr;
-        bool same = k && i && ks == g_kernel_size && is == g_initrd_size;
-        for (uint64_t n = 0; same && n < ks; ++n) if (k[n] != g_kernel[n]) same = false;
-        for (uint64_t n = 0; same && n < is; ++n) if (i[n] != g_initrd[n]) same = false;
+        bool same = k && i && ks == kern_size && is == ird_size;
+        for (uint64_t n = 0; same && n < ks; ++n) if (k[n] != kern[n]) same = false;
+        for (uint64_t n = 0; same && n < is; ++n) if (i[n] != ird[n]) same = false;
         delete[] k; delete[] i;
-        if (!same) log("The files on the disk do not match the update!\n");
+        if (!same) log("The files on the disk do not match!\n");
         ok = same;
     }
+    return ok;
+}
+
+} // namespace
+
+bool install(int index, void (*log)(const char*)) {
+    ahci::Disk* d = ahci::disk(index);
+    if (!d) { log("No such disk.\n"); return false; }
+    if (!g_kernel || !g_initrd) { log("Boot files are not in memory.\n"); return false; }
+    if (!check_layout(d)) { log("Disk layout is not Zoria's (run 'format' first).\n"); return false; }
+
+    // Попередню версію зберігаємо як резервну (якщо вона там є).
+    char kpath[32] = "/hd0p1/boot/kernel", ipath[32] = "/hd0p1/boot/initrd.tar";
+    kpath[3] = ipath[3] = char('0' + index);
+    uint64_t old_k_size = 0, old_i_size = 0;
+    uint8_t* old_k = read_whole(kpath, old_k_size);
+    uint8_t* old_i = old_k ? read_whole(ipath, old_i_size) : nullptr;
+    log(old_k && old_i ? "Keeping the installed version as 'previous'.\n" : "No previous version on disk.\n");
+    const bool hidden = conf_hidden(index);
+    const bool ok = write_boot(d, index, g_kernel, g_kernel_size, g_initrd, g_initrd_size,
+                               old_k, old_k_size, old_i, old_i_size, hidden, log);
+    delete[] old_k;
+    delete[] old_i;
     log(ok ? "Install complete.\n" : "Install FAILED.\n");
+    return ok;
+}
+
+bool boot_menu_hidden(int index) { return conf_hidden(index); }
+
+bool set_boot_menu(int index, bool hidden, void (*log)(const char*)) {
+    ahci::Disk* d = ahci::disk(index);
+    if (!d || !check_layout(d)) { log("Zoria is not installed on this disk.\n"); return false; }
+    char k[32] = "/hd0p1/boot/kernel", r[32] = "/hd0p1/boot/initrd.tar", ko[32] = "/hd0p1/boot/kernel.old", ro[32] = "/hd0p1/boot/initrd.old";
+    k[3] = r[3] = ko[3] = ro[3] = char('0' + index);
+    uint64_t ks = 0, rs = 0, kos = 0, ros = 0;
+    uint8_t* kb = read_whole(k, ks);
+    uint8_t* rb = kb ? read_whole(r, rs) : nullptr;
+    uint8_t* kob = read_whole(ko, kos);
+    uint8_t* rob = kob ? read_whole(ro, ros) : nullptr;
+    bool ok = false;
+    if (kb && rb) ok = write_boot(d, index, kb, ks, rb, rs, kob, kos, rob, ros, hidden, log);
+    else log("Cannot read the installed files.\n");
+    delete[] kb; delete[] rb; delete[] kob; delete[] rob;
     return ok;
 }
 

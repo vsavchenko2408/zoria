@@ -285,7 +285,8 @@ int access(const char* p, int mode) { (void)mode; if (stat_file(p, 0, 0) != 0) {
 int creat(const char* p, mode_t m) { (void)m; return open(p, O_WRONLY | O_CREAT | O_TRUNC); }
 int chmod(const char* p, mode_t m) { (void)p; (void)m; return 0; }
 mode_t umask(mode_t m) { (void)m; return 022; }
-int rename(const char* a, const char* b) { (void)a; (void)b; errno = ENOSYS; return -1; }
+int rename_file(const char* from, const char* to);
+int rename(const char* a, const char* b) { if (rename_file(a, b) < 0) { errno = EIO; return -1; } return 0; }
 int stat(const char* path, struct stat* st) {
     unsigned long size; int dir;
     if (stat_file(path, &size, &dir) != 0) { errno = ENOENT; return -1; }

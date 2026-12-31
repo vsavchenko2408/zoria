@@ -286,6 +286,24 @@ void dispatch_body(InterruptFrame* f) {
             r = 0;
             break;
         }
+        case SYS_STAT2: {
+            char path[vfs::kMaxPath];
+            vfs::Entry e;
+            if (!user_path(p, a, path) || !user_range(b, 32)) { r = E_BADPTR; break; }
+            if (!perms::can_see(p->perms, path)) { r = E_NOENT; break; }
+            if (!vfs::stat(path, e)) { r = E_NOENT; break; }
+            auto* out = reinterpret_cast<uint64_t*>(b);
+            out[0] = e.size; out[1] = e.is_dir ? 1 : 0; out[2] = e.mtime; out[3] = e.btime;
+            r = 0;
+            break;
+        }
+        case SYS_RENAME: {
+            char from[vfs::kMaxPath], to[vfs::kMaxPath];
+            if (!user_path(p, a, from) || !user_path(p, b, to)) r = E_BADPTR;
+            else if (!perms::need_path(p->perms, from, true) || !perms::need_path(p->perms, to, true)) r = E_DENIED;
+            else r = vfs::rename(from, to) ? 0 : E_FAIL;
+            break;
+        }
         case SYS_SPAWN: {
             char path[vfs::kMaxPath], args[256];
             if (!user_path(p, a, path)) { r = E_BADPTR; break; }

@@ -90,6 +90,8 @@ bool FatFs::for_each_entry(const Node& dir, Fn fn) {
         n.cluster = (uint32_t(le16(e + 20)) << 16) | le16(e + 26);
         n.size = le32(e + 28);
         n.is_dir = e[11] & 0x10;
+        n.btime = vfs::dos_time(le16(e + 16), le16(e + 14));
+        n.mtime = vfs::dos_time(le16(e + 24), le16(e + 22));
         if (have_lfn && lfn[0]) { for (int i = 0; i < vfs::kMaxName; ++i) n.name[i] = lfn[i]; }
         else short_name(e, n.name);
         have_lfn = false;
@@ -149,6 +151,8 @@ bool FatFs::stat(const char* path, vfs::Entry& out) {
     for (int i = 0; i < vfs::kMaxName; ++i) out.name[i] = n.name[i];
     out.is_dir = n.is_dir;
     out.size = n.size;
+    out.mtime = n.mtime;
+    out.btime = n.btime;
     return true;
 }
 
@@ -160,6 +164,8 @@ bool FatFs::list(const char* path, vfs::ListFn fn, void* ctx) {
         for (int i = 0; i < vfs::kMaxName; ++i) e.name[i] = n.name[i];
         e.is_dir = n.is_dir;
         e.size = n.size;
+        e.mtime = n.mtime;
+        e.btime = n.btime;
         fn(e, ctx);
         return true;
     });

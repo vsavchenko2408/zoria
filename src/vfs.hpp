@@ -14,7 +14,12 @@ struct Entry {
     char name[kMaxName];
     bool is_dir;
     uint64_t size;
+    uint32_t mtime = 0;     // коли змінено (unix-час), 0 — невідомо
+    uint32_t btime = 0;     // коли створено (ext2 цього не зберігає — 0)
 };
+
+// Дата й час у форматі DOS (FAT, exFAT) -> unix-час.
+uint32_t dos_time(uint16_t date, uint16_t time);
 
 using ListFn = void (*)(const Entry& e, void* ctx);
 
@@ -37,6 +42,7 @@ public:
     }
     virtual bool truncate(const char* path) { (void)path; return false; } // обрізати до 0 байтів
     virtual bool remove(const char* path) { (void)path; return false; }   // файл або порожня тека
+    virtual bool rename(const char* from, const char* to) { (void)from; (void)to; return false; }
     virtual void sync() {}
     virtual bool space(uint64_t& total, uint64_t& free) { (void)total; (void)free; return false; }
 };
@@ -58,6 +64,7 @@ public:
     int64_t write(const char* p, uint64_t off, const void* buf, uint64_t len) override;
     bool truncate(const char* p) override;
     bool remove(const char* p) override;
+    bool rename(const char* from, const char* to) override;
     void sync() override { base_->sync(); }
     bool space(uint64_t& total, uint64_t& free) override { return base_->space(total, free); }
 private:
@@ -81,6 +88,7 @@ bool mkdir(const char* path);
 int64_t write(const char* path, uint64_t offset, const void* buf, uint64_t len);
 bool truncate(const char* path);
 bool remove(const char* path);
+bool rename(const char* from, const char* to);   // лише в межах однієї точки монтування
 
 // Склеїти поточну теку і введений шлях, прибрати "." і "..".
 void resolve(const char* cwd, const char* input, char out[kMaxPath]);

@@ -15,4 +15,8 @@ bool update_requested();
 // Записати поточну версію на диск index. log — куди писати кроки.
 bool install(int index, void (*log)(const char* text));
 
+// Меню Limine при старті: сховане (будь-яка клавіша в перші 2 с його показує) або завжди видиме.
+bool boot_menu_hidden(int index);
+bool set_boot_menu(int index, bool hidden, void (*log)(const char* text));
+
 } // namespace installer

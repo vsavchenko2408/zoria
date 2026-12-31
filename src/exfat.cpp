@@ -80,6 +80,8 @@ template <typename Fn> bool ExFatFs::for_each_entry(const Node& dir, Fn fn) {
                 if (type == 0x85) {                               // початок набору "файл"
                     cur = Node{};
                     cur.is_dir = get16(e + 4) & 0x10;
+                    cur.btime = vfs::dos_time(get16(e + 10), get16(e + 8));
+                    cur.mtime = vfs::dos_time(get16(e + 14), get16(e + 12));
                     secondary_left = e[1];
                     in_set = secondary_left >= 2;
                     name_len = name_pos = name_bytes = 0;
@@ -146,6 +148,8 @@ bool ExFatFs::stat(const char* path, vfs::Entry& out) {
     for (int i = 0; i < vfs::kMaxName; ++i) out.name[i] = n.name[i];
     out.is_dir = n.is_dir;
     out.size = n.is_dir ? 0 : n.size;
+    out.mtime = n.mtime;
+    out.btime = n.btime;
     return true;
 }
 
@@ -158,6 +162,8 @@ bool ExFatFs::list(const char* path, vfs::ListFn fn, void* ctx) {
         for (int i = 0; i < vfs::kMaxName; ++i) v.name[i] = e.name[i];
         v.is_dir = e.is_dir;
         v.size = e.is_dir ? 0 : e.size;
+        v.mtime = e.mtime;
+        v.btime = e.btime;
         fn(v, ctx);
         return true;
     });

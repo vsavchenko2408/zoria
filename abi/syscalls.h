@@ -52,6 +52,8 @@
 #define SYS_AUDIO_VOLUME 32  /* (int volume 0..100 або -1) -> поточна гучність */
 #define SYS_AUDIO_READ  33   /* (void* pcm, long len) -> байтів з мікрофона (48 кГц, 16 біт, стерео);
                                 pcm = 0 — вимкнути мікрофон; 0 — за секунду нічого не записалось */
+#define SYS_STAT2       34   /* (path, unsigned long out[4]) -> 0; out: розмір, тека?, змінено, створено (unix, 0 — невідомо) */
+#define SYS_RENAME      35   /* (from, to) -> 0; лише в межах одного диска (інакше E_FAIL — копіювати) */
 #define E_BUSY -7
 
 struct zwifi_net {
@@ -85,6 +87,8 @@ struct zwifi_net {
 #define KEY_HOME  0x104
 #define KEY_END   0x105
 #define KEY_DEL   0x106
+#define KEY_F1    0x109   /* F1..F12 = KEY_F1 .. KEY_F1+11 */
+#define KEY_F2    0x10A
 #define KEY_PGUP  0x107
 #define KEY_PGDN  0x108
 /* Клавіша дає літеру (а не керування чи стрілку): ASCII, Latin-1 або кирилиця. */

@@ -63,6 +63,14 @@ int getpid(void) { return (int)syscall3(SYS_GETPID, 0, 0, 0); }
 long listdir(const char* path, char* buf, size_t len) { return syscall3(SYS_LISTDIR, (long)path, (long)buf, (long)len); }
 int mkdir(const char* path, ...) { return (int)syscall3(SYS_MKDIR, (long)path, 0, 0); }
 int remove(const char* path) { return (int)syscall3(SYS_REMOVE, (long)path, 0, 0); }
+int stat_info(const char* path, struct zstat* st) {
+    unsigned long out[4];
+    long r = syscall3(SYS_STAT2, (long)path, (long)out, 0);
+    if (r < 0) return -1;
+    st->size = out[0]; st->is_dir = (int)out[1]; st->mtime = (long)out[2]; st->btime = (long)out[3];
+    return 0;
+}
+int rename_file(const char* from, const char* to) { return (int)syscall3(SYS_RENAME, (long)from, (long)to, 0); }
 int stat_file(const char* path, unsigned long* size, int* is_dir) {
     unsigned long out[2];
     long r = syscall3(SYS_STAT, (long)path, (long)out, 0);

@@ -25,6 +25,7 @@ public:
     int64_t write(const char* path, uint64_t offset, const void* buf, uint64_t len) override;
     bool truncate(const char* path) override;
     bool remove(const char* path) override;
+    bool rename(const char* from, const char* to) override;
     void sync() override;
     bool space(uint64_t& total, uint64_t& free) override { total = total_bytes(); free = free_bytes(); return true; }
 

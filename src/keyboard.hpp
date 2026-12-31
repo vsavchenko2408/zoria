@@ -10,7 +10,17 @@ namespace keyboard {
 enum Key : int {
     KeyUp = 0x100, KeyDown, KeyLeft, KeyRight,
     KeyHome, KeyEnd, KeyDelete, KeyPageUp, KeyPageDown,
+    KeyF1,                       // F1..F12 = KeyF1 .. KeyF1 + 11
 };
+
+// Чим міняти розкладку EN/UK.
+enum SwitchMode { SwitchAltShift, SwitchCtrlShift, SwitchWinSpace, SwitchCaps, SwitchCount };
+int switch_mode();
+void set_switch_mode(int mode);
+// Автоповтор: затримка 0..3 (250, 500, 750, 1000 мс), швидкість 0..2 (повільно, звичайно, швидко).
+int repeat_delay();
+int repeat_rate();
+void set_repeat(int delay, int rate);
 
 void init();
 void reinit();           // після сну: контролер i8042 наново

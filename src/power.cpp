@@ -47,7 +47,17 @@ const char* backlight_method_name() {
     }
 }
 
-unsigned brightness() { return get_raw(backlight_method()); }
+// Поточна яскравість. На SL500 регістр ШІМ до першої зміни показує 0 (BIOS тримає яскравість
+// в іншому місці), тож тоді питаємо ACPI (_BQC) або байт LBPC.
+unsigned brightness() {
+    const unsigned v = get_raw(backlight_method());
+    if (v) return v;
+    if (g_user) return g_user;
+    if (acpi::backlight_levels() > 0) { const unsigned a = acpi::backlight_percent(); if (a) return a; }
+    const unsigned l = gm45::lbpc();
+    if (l) return l * 100u / 255u;
+    return 100;                                // невідомо: BIOS зазвичай вмикає на повну
+}
 
 bool set_brightness(unsigned percent) {
     const bool ok = set_raw(backlight_method(), percent);

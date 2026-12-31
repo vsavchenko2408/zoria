@@ -36,6 +36,7 @@ public:
     Rect content_rect() const { return {x_ + kBorder, y_ + kTitleH, w_ - 2 * kBorder, h_ - kTitleH - kBorder}; }
     Rect close_button() const { return {x_ + w_ - kBorder - 26, y_ + 4, 22, 20}; }
     const char* title() const { return title_; }
+    void set_title(const char* t) { title_ = t; }      // рядок має жити, поки живе вікно
     bool closable() const { return closable_; }
 
     // Поверхня для малювання вмісту (без рамки).
@@ -66,6 +67,8 @@ public:
     // Колесо миші над вікном: steps >0 — від себе (вгору), x, y — у координатах вмісту.
     virtual void on_wheel(int steps, int64_t x, int64_t y) { (void)steps; (void)x; (void)y; }
     virtual bool wants_keys() const { return false; }  // клавіатура йде цьому вікну, коли воно у фокусі
+    virtual bool desktop_keys() const { return false; } // вікно ядра: клавіші приносить робочий стіл (on_key)
+    virtual void on_key(int key) { (void)key; }
     virtual bool on_close() { return false; }          // true — вікно саме обробило закриття
 
     bool visible = true;
@@ -114,11 +117,23 @@ public:
     // Значки на робочому столі (подвійний клік — відкрити).
     enum class Icon { Terminal, Files, Web, Code, Paint, Calc, Monitor, Settings, Notes, Info,
                       Display, Power, Sound, Network, Keyboard, Startup };
-    void add_icon(const char* label, Icon icon, Action action);
+    // Ярлик програми (за id з add_app) на робочому столі — у першу вільну клітинку.
+    void place_icon(const char* id);
     // Меню програм (кнопка "Zoria"), як у Cinnamon/KDE: категорії зліва, програми справа,
     // пошук згори, сон/перезапуск/вимкнення внизу ліворуч.
     enum Category { CatAccessories, CatDevelopment, CatInternet, CatSystem, kCategories };
-    void add_app(const char* name, const char* about, Category cat, Icon icon, Action action);
+    void add_app(const char* id, const char* name, const char* about, Category cat, Icon icon, Action action);
+    // Ярлики, назви, сховані програми, розмір меню — зберігаються в одному тексті (файл desktop).
+    int save_config(char* out, int cap);
+    void load_config(const char* text, int len);
+    void set_config_hook(Action save) { config_hook_ = save; }          // щось змінилось — збережіть
+    using RenameHook = void (*)(int app, const char* current);
+    void set_rename_hook(RenameHook fn) { rename_hook_ = fn; }          // показати вікно для нової назви
+    void rename_app(int app, const char* name);                         // "" — повернути початкову
+    void unhide_all_apps();
+    int hidden_apps() const;
+    // Права кнопка на мережі в меню Wi-Fi: fn(PopupItem.ctx).
+    void set_network_context(ActionArg fn) { net_ctx_ = fn; }
     void add_session(const char* label, Action action);            // Sleep / Restart / Power off
     // Окреме меню налаштувань (кнопка-шестерня поруч із "Zoria").
     void add_settings_item(const char* label, Icon icon, Action action);
@@ -126,7 +141,7 @@ public:
     void show(Window* w);                                   // показати (якщо сховане) і підняти
 
     // Значок мережі в треї: його меню наповнює модуль apps (Wi-Fi, дротова мережа).
-    struct PopupItem { char label[48]; ActionArg fn; int arg; bool enabled; bool separator; int icon = -1; };
+    struct PopupItem { char label[48]; ActionArg fn; int arg; bool enabled; bool separator; int icon = -1; int ctx = -1; };
     using PopupFill = int (*)(PopupItem* items, int max);
     void set_network_popup(PopupFill fill) { net_fill_ = fill; }
     // Сповіщення в правому нижньому куті (можна викликати з будь-якого потоку).
@@ -178,6 +193,7 @@ private:
         bool open = false;
         int hover = -1;
         int64_t x = 8, w = 264;
+        int64_t y = -1;                  // -1 — під верхньою панеллю
         Framebuffer buf;
     };
     Rect popup_rect(const Popup& p) const;
@@ -231,9 +247,21 @@ private:
     int (*snd_state_)() = nullptr;
     void (*snd_wheel_)(int) = nullptr;
     int snd_state_drawn_ = -2;
-    Popup menu_, netpop_, setmenu_;
+    Popup menu_, netpop_, setmenu_, ctx_;
+    int ctx_app_ = -1, ctx_icon_ = -1;       // для чого відкрито меню правої кнопки
+    Action config_hook_ = nullptr;
+    RenameHook rename_hook_ = nullptr;
+    ActionArg net_ctx_ = nullptr;
+    void open_ctx(int64_t x, int64_t y);
+    static void ctx_action(int code);       // code = дія | (номер << 4)
+    void changed() { if (config_hook_ && deferred_count_ < kMaxDeferred) deferred_[deferred_count_++] = {config_hook_, nullptr, 0}; }
+    int app_index(const char* id) const;
+    int icon_of_app(int app) const;
+    void remove_icon(int i);
+    int64_t appmenu_w_ = 620, appmenu_h_ = 480;
+    bool appmenu_resizing_ = false;
     // Меню програм.
-    struct AppEntry { char name[24]; char about[40]; Category cat; Icon icon; Action action; };
+    struct AppEntry { char id[16]; char name[24]; char defname[24]; char about[40]; Category cat; Icon icon; Action action; bool hidden; };
     struct SessionEntry { char label[16]; Action action; };
     AppEntry apps_[24];
     int app_count_ = 0;
@@ -241,6 +269,7 @@ private:
     int session_count_ = 0;
     bool appmenu_open_ = false;
     int app_cat_ = -1;                   // -1 — усі програми
+    int app_top_ = 0;                    // прокрутка списку програм
     int app_hover_ = -1, cat_hover_ = -2, session_hover_ = -1;
     char search_[24] = {};
     Window* focus_before_menu_ = nullptr;
@@ -251,7 +280,7 @@ private:
     void open_appmenu();
     void close_appmenu();
     void render_appmenu();
-    bool appmenu_mouse(bool pressed);
+    bool appmenu_mouse(bool pressed, bool released, bool left_down);
     void appmenu_key(int key);
     void filter_apps();
     static constexpr int64_t kGearX = kMenuButtonW, kGearW = 40;
@@ -269,9 +298,16 @@ private:
     Deferred deferred_[kMaxDeferred] = {};
     int deferred_count_ = 0;
     Framebuffer wallpaper_;    // фон + верхня панель
-    struct DeskIcon { char label[20]; Icon icon; Action action; };
-    DeskIcon icons_[12];
+    struct DeskIcon { int app; int col, row; };
+    DeskIcon icons_[24];
     int icon_count_ = 0, icon_sel_ = -1;
+    int icon_press_ = -1;                    // натиснули на значок (може, потягнуть)
+    int64_t icon_press_x_ = 0, icon_press_y_ = 0;
+    bool icon_dragging_ = false;
+    Rect drag_ghost_{0, 0, 0, 0};
+    bool right_click();
+    Rect icon_rect_at(int col, int row) const;
+    bool icon_cell_free(int col, int row, int except) const;
     uint64_t icon_click_tick_ = 0;
     Rect icon_cell(int i) const;
     void paint_backdrop(int64_t x, int64_t y, int64_t w, int64_t h);   // фон без значків (будь-який шматок)

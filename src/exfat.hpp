@@ -22,6 +22,7 @@ public:
         uint64_t valid;          // ValidDataLength: далі — нулі
         bool is_dir;
         bool contiguous;         // NoFatChain: кластери йдуть підряд, таблицю FAT не читати
+        uint32_t mtime, btime;   // змінено / створено (unix)
         char name[vfs::kMaxName];
     };
 

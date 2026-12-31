@@ -1,7 +1,11 @@
 /* files — файловий менеджер Zoria.
  * Подвійний клік: папка — відкрити, програма з /initrd/bin — запустити, текст — переглянути,
- * BMP, PNG, JPEG, GIF — показати картинку. Кнопки: Up, New folder, Delete, Copy, Paste.
- * Клавіші: стрілки — вибір, Enter — відкрити, Backspace — на рівень вище, Esc — вихід. */
+ * BMP, PNG, JPEG, GIF — показати картинку.
+ * Кнопки: Up, New folder, Rename, Copy, Cut, Paste, Delete, Info. Права кнопка — меню з тими ж діями.
+ * Копіювання — файли й теки будь-якого розміру (шматками по 64 КБ); переміщення в межах диска —
+ * миттєве (перейменування), між дисками — копія + видалення.
+ * Клавіші: стрілки — вибір, Enter — відкрити, F2 або Ctrl+R — перейменувати, Delete — видалити,
+ * Ctrl+C / Ctrl+X / Ctrl+V — копіювати / вирізати / вставити, Backspace — на рівень вище, Esc — вихід. */
 #include "../include/zgfx.h"
 #include "../include/zimage.h"
 
@@ -25,7 +29,18 @@ static char cwd[256] = "/";
 static Entry entries[MAX_ENTRIES];
 static int count = 0, selected = -1, top = 0;
 static char status[96] = "";
-static char clip[256] = "";          /* скопійований файл */
+static char clip[256] = "";          /* скопійований або вирізаний файл чи тека */
+static int clip_cut = 0;             /* 1 — вирізано (після вставки — прибрати оригінал) */
+/* Перейменування: рядок введення в нижній смузі */
+static int renaming = 0;
+static char rename_buf[NAME_LEN];
+static int rename_len = 0;
+/* Меню правої кнопки */
+static int ctx_open = 0, ctx_x = 0, ctx_y = 0, ctx_hover = -1;
+/* Вікно властивостей */
+static int info_open = 0;
+static char info_lines[8][96];
+static int info_count = 0;
 static long delete_armed_until = 0;  /* друге натискання Delete — підтвердження */
 static long last_click = 0;
 static int last_click_row = -1;
@@ -119,17 +134,26 @@ static void load_dir(void) {
     snprintf(status, sizeof status, "%d items", count);
 }
 
+static void draw_ctx(void);
+static void draw_info(void);
+static int remove_tree(const char* path, int depth);
+static const char* last_dot(const char* s) { const char* d = 0; for (; *s; ++s) if (*s == '.') d = s; return d; }
+
 /* ---------- малювання ---------- */
-static const char* kButtons[] = {"Up", "New folder", "Delete", "Copy", "Paste"};
-#define NBUTTONS 5
-static int button_x(int i) { static const int x[] = {8, 56, 156, 228, 288}; return x[i]; }
+static const char* kButtons[] = {"Up", "New folder", "Rename", "Copy", "Cut", "Paste", "Delete", "Info"};
+#define NBUTTONS 8
 static int button_w(int i) { return (int)strlen(kButtons[i]) * 8 + 16; }
+static int button_x(int i) { int x = 8; for (int k = 0; k < i; ++k) x += button_w(k) + (k == 0 || k == 1 ? 10 : 4); return x; }
+static int button_off(int i) {   /* сіра кнопка: нічого не вибрано / нема чого вставити */
+    if (i == 5) return !clip[0];
+    return (i == 2 || i == 3 || i == 4 || i == 6 || i == 7) && selected < 0;
+}
 
 static void draw_toolbar(void) {
     gfx_fill_rect(&cv, 0, 0, W, BAR, C_BAR);
     if (mode == MODE_LIST) {
         for (int i = 0; i < NBUTTONS; ++i) {
-            int dim = (i == 4 && !clip[0]) || ((i == 2 || i == 3) && selected < 0);
+            int dim = button_off(i);
             gfx_fill_rect(&cv, button_x(i), 8, button_w(i), 24, dim ? RGB(56, 52, 76) : C_BTN);
             gfx_text(&cv, button_x(i) + 8, 16, kButtons[i], dim ? C_DIM : C_TEXT, 1);
         }
@@ -149,7 +173,12 @@ static void draw_path(void) {
 
 static void draw_status(void) {
     gfx_fill_rect(&cv, 0, H - STATUS, W, STATUS, C_BAR);
-    gfx_text(&cv, 10, H - STATUS + 7, status, C_DIM, 1);
+    if (renaming) {
+        gfx_text(&cv, 10, H - STATUS + 7, "New name:", C_SEL, 1);
+        gfx_fill_rect(&cv, 88, H - STATUS + 3, W - 98, STATUS - 6, RGB(20, 19, 30));
+        gfx_text(&cv, 92, H - STATUS + 7, rename_buf, C_TEXT, 1);
+        gfx_fill_rect(&cv, 92 + gfx_text_width(rename_buf, 1), H - STATUS + 5, 2, STATUS - 10, C_SEL);
+    } else gfx_text(&cv, 10, H - STATUS + 7, status, C_DIM, 1);
     gfx_show(&cv, 0, H - STATUS, W, STATUS);
 }
 
@@ -327,7 +356,7 @@ static void draw_image_view(void) {
 static void redraw(void) {
     draw_toolbar();
     draw_path();
-    if (mode == MODE_LIST) draw_list();
+    if (mode == MODE_LIST) { draw_list(); if (ctx_open || info_open) { draw_ctx(); draw_info(); gfx_show(&cv, 0, 0, W, H); } }
     else if (mode == MODE_TEXT) draw_text_view();
     else draw_image_view();
     draw_status();
@@ -415,7 +444,8 @@ static void delete_selected(void) {
     if (selected < 0) return;
     if (uptime_ms() > delete_armed_until) {
         delete_armed_until = uptime_ms() + 3000;
-        snprintf(status, sizeof status, "Delete \"%s\"? Click Delete again to confirm", entries[selected].name);
+        snprintf(status, sizeof status, entries[selected].is_dir ? "Delete folder \"%s\" with everything in it? Delete again to confirm"
+                                                                 : "Delete \"%s\"? Click Delete again to confirm", entries[selected].name);
         draw_status();
         return;
     }
@@ -424,37 +454,321 @@ static void delete_selected(void) {
     join(path, cwd, entries[selected].name);
     char name[NAME_LEN];
     strcpy(name, entries[selected].name);
-    if (remove(path) == 0) { load_dir(); snprintf(status, sizeof status, "Deleted \"%s\"", name); }
-    else snprintf(status, sizeof status, "Cannot delete \"%s\" (read-only or folder not empty)", name);
+    if ((entries[selected].is_dir ? remove_tree(path, 0) : remove(path)) == 0) { load_dir(); snprintf(status, sizeof status, "Deleted \"%s\"", name); }
+    else snprintf(status, sizeof status, "Cannot delete \"%s\" (read-only disk?)", name);
     redraw();
 }
 
-static void copy_selected(void) {
+/* ---------- копіювання, переміщення, перейменування ---------- */
+static const char* base_name(const char* path) {
+    const char* n = path;
+    for (const char* c = path; *c; ++c) if (*c == '/') n = c + 1;
+    return n;
+}
+
+static int is_dir_path(const char* path) { unsigned long s; int d = 0; return stat_file(path, &s, &d) == 0 && d; }
+static int exists(const char* path) { unsigned long s; int d; return stat_file(path, &s, &d) == 0; }
+
+static unsigned long copy_done = 0;          /* для показу ходу */
+static long copy_shown_at = 0;
+
+static void show_progress(const char* what) {
+    if (uptime_ms() - copy_shown_at < 300) return;
+    copy_shown_at = uptime_ms();
+    char s[24];
+    if (copy_done < 1024 * 1024) snprintf(s, sizeof s, "%lu KB", copy_done / 1024);
+    else snprintf(s, sizeof s, "%lu MB", copy_done / (1024 * 1024));
+    snprintf(status, sizeof status, "%s... %s", what, s);
+    draw_status();
+}
+
+/* Файл шматками по 64 КБ: великі відео не мусять влазити в пам'ять. 0 — успіх. */
+static int copy_file(const char* from, const char* to) {
+    static char buf[64 * 1024];
+    int in = open(from, OPEN_READ);
+    if (in < 0) return -1;
+    int out = open(to, OPEN_WRITE);
+    if (out < 0) { close(in); return -2; }
+    int err = 0;
+    for (;;) {
+        long n = read(in, buf, sizeof buf);
+        if (n < 0) { err = -1; break; }
+        if (n == 0) break;
+        if (write(out, buf, (size_t)n) != n) { err = -2; break; }
+        copy_done += (unsigned long)n;
+        show_progress("Copying");
+    }
+    close(in);
+    close(out);
+    if (err) remove(to);
+    return err;
+}
+
+/* Тека з усім вмістом. */
+static int copy_tree(const char* from, const char* to, int depth) {
+    if (!is_dir_path(from)) return copy_file(from, to);
+    if (depth > 16) return -3;
+    if (!exists(to) && mkdir(to) != 0) return -2;
+    char* list = (char*)malloc(16384);
+    if (!list) return -1;
+    long n = listdir(from, list, 16383);
+    if (n < 0) { free(list); return -1; }
+    list[n] = 0;
+    int err = 0;
+    for (char* p = list; *p && !err;) {
+        char* e = p;
+        while (*e && *e != '\n') ++e;
+        int len = (int)(e - p);
+        if (len > 0 && p[len - 1] == '/') --len;
+        if (len > 0 && len < NAME_LEN) {
+            char name[NAME_LEN], a[320], b[320];
+            memcpy(name, p, (size_t)len); name[len] = 0;
+            join(a, from, name); join(b, to, name);
+            err = copy_tree(a, b, depth + 1);
+        }
+        p = *e ? e + 1 : e;
+    }
+    free(list);
+    return err;
+}
+
+static int remove_tree(const char* path, int depth) {
+    if (is_dir_path(path) && depth < 16) {
+        char* list = (char*)malloc(16384);
+        if (!list) return -1;
+        long n = listdir(path, list, 16383);
+        if (n > 0) {
+            list[n] = 0;
+            for (char* p = list; *p;) {
+                char* e = p;
+                while (*e && *e != '\n') ++e;
+                int len = (int)(e - p);
+                if (len > 0 && p[len - 1] == '/') --len;
+                if (len > 0 && len < NAME_LEN) {
+                    char name[NAME_LEN], a[320];
+                    memcpy(name, p, (size_t)len); name[len] = 0;
+                    join(a, path, name);
+                    remove_tree(a, depth + 1);
+                }
+                p = *e ? e + 1 : e;
+            }
+        }
+        free(list);
+    }
+    return remove(path);
+}
+
+static void select_name(const char* name) {
+    for (int i = 0; i < count; ++i) if (strcmp(entries[i].name, name) == 0) { selected = i; break; }
+}
+
+static void copy_selected(int cut) {
     if (selected < 0) return;
-    if (entries[selected].is_dir) { strcpy(status, "Only files can be copied for now"); draw_status(); return; }
     join(clip, cwd, entries[selected].name);
-    snprintf(status, sizeof status, "Copied %s - open a folder and press Paste", entries[selected].name);
+    clip_cut = cut;
+    snprintf(status, sizeof status, "%s %s - open a folder and press Paste", cut ? "Cut" : "Copied", entries[selected].name);
     draw_toolbar();
     draw_status();
 }
 
 static void paste(void) {
     if (!clip[0]) return;
-    const char* name = clip;
-    for (const char* c = clip; *c; ++c) if (*c == '/') name = c + 1;
+    const char* name = base_name(clip);
     char dst[320];
     join(dst, cwd, name);
-    if (strcmp(dst, clip) == 0) { strcpy(status, "The file is already here"); draw_status(); return; }
-    long len = 0;
-    char* data = read_file(clip, 32 * 1024 * 1024, &len);
-    if (!data) { strcpy(status, "Cannot read the copied file"); draw_status(); return; }
-    int fd = open(dst, OPEN_WRITE);
-    long done = -1;
-    if (fd >= 0) { done = write(fd, data, (size_t)len); close(fd); }
-    free(data);
-    if (done == len) { load_dir(); snprintf(status, sizeof status, "Pasted %s", name); }
-    else snprintf(status, sizeof status, "Cannot write here (read-only?)");
+    if (strcmp(dst, clip) == 0) {
+        if (clip_cut) { strcpy(status, "It is already here"); draw_status(); return; }
+        /* копія в ту саму теку — "name copy", "name copy 2" ... */
+        for (int i = 1; i < 100; ++i) {
+            char nn[NAME_LEN + 16];
+            if (i == 1) snprintf(nn, sizeof nn, "%s copy", name); else snprintf(nn, sizeof nn, "%s copy %d", name, i);
+            join(dst, cwd, nn);
+            if (!exists(dst)) break;
+        }
+    }
+    size_t cl = strlen(clip);
+    if (strncmp(dst, clip, cl) == 0 && dst[cl] == '/') { strcpy(status, "Cannot put a folder inside itself"); draw_status(); return; }
+    if (exists(dst)) { snprintf(status, sizeof status, "\"%s\" already exists here", base_name(dst)); draw_status(); return; }
+    if (clip_cut && rename_file(clip, dst) == 0) {          /* той самий диск — миттєво */
+        snprintf(status, sizeof status, "Moved %s", name);
+        clip[0] = 0;
+        load_dir(); select_name(base_name(dst)); redraw();
+        return;
+    }
+    copy_done = 0; copy_shown_at = 0;
+    int err = copy_tree(clip, dst, 0);
+    if (err == 0 && clip_cut) {
+        if (remove_tree(clip, 0) == 0) snprintf(status, sizeof status, "Moved %s", name);
+        else snprintf(status, sizeof status, "Copied %s, but the original could not be removed (read-only?)", name);
+        clip[0] = 0;
+    } else if (err == 0) snprintf(status, sizeof status, "Pasted %s", base_name(dst));
+    else if (err == -2) snprintf(status, sizeof status, "Cannot write here (read-only disk?)");
+    else snprintf(status, sizeof status, "Copy failed (cannot read %s)", name);
+    load_dir(); select_name(base_name(dst)); redraw();
+}
+
+static void start_rename(void) {
+    if (selected < 0) return;
+    renaming = 1;
+    strcpy(rename_buf, entries[selected].name);
+    rename_len = (int)strlen(rename_buf);
+    draw_status();
+}
+
+static void finish_rename(int apply) {
+    renaming = 0;
+    if (apply && selected >= 0 && rename_buf[0] && strcmp(rename_buf, entries[selected].name) != 0) {
+        if (strchr(rename_buf, '/')) strcpy(status, "A name cannot contain /");
+        else {
+            char a[320], b[320];
+            join(a, cwd, entries[selected].name);
+            join(b, cwd, rename_buf);
+            if (exists(b)) snprintf(status, sizeof status, "\"%s\" already exists", rename_buf);
+            else if (rename_file(a, b) == 0) { snprintf(status, sizeof status, "Renamed to %s", rename_buf); load_dir(); select_name(rename_buf); }
+            else strcpy(status, "Cannot rename here (read-only disk?)");
+        }
+    }
     redraw();
+}
+
+static void rename_key(int k) {
+    if (k == '\n') { finish_rename(1); return; }
+    if (k == 27) { finish_rename(0); return; }
+    if (k == '\b') {
+        while (rename_len > 0 && (rename_buf[rename_len - 1] & 0xC0) == 0x80) --rename_len;   /* UTF-8: вся літера */
+        if (rename_len > 0) --rename_len;
+        rename_buf[rename_len] = 0;
+    } else if (k >= 32 && k < 0x100 && k != 127) {          /* ASCII */
+        if (rename_len < NAME_LEN - 2) { rename_buf[rename_len++] = (char)k; rename_buf[rename_len] = 0; }
+    } else if (k >= 0x400 && k < 0x500) {                   /* кирилиця (українська розкладка) */
+        if (rename_len < NAME_LEN - 3) {
+            rename_buf[rename_len++] = (char)(0xC0 | (k >> 6));
+            rename_buf[rename_len++] = (char)(0x80 | (k & 63));
+            rename_buf[rename_len] = 0;
+        }
+    }
+    draw_status();
+}
+
+/* ---------- властивості ---------- */
+static void time_text(char* out, size_t n, long t) {
+    if (t <= 0) { snprintf(out, n, "unknown"); return; }
+    long days = t / 86400, sec = t % 86400;
+    /* дні -> дата (алгоритм Говарда Хіннанта) */
+    long z = days + 719468, era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    long y = (long)yoe + era * 400;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    unsigned mp = (5 * doy + 2) / 153, d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
+    if (m <= 2) ++y;
+    snprintf(out, n, "%04ld-%02u-%02u %02ld:%02ld", y, m, d, sec / 3600, (sec / 60) % 60);
+}
+
+static void tree_size(const char* path, unsigned long* bytes, int* files, int* dirs, int depth) {
+    char* list = (char*)malloc(16384);
+    if (!list) return;
+    long n = listdir(path, list, 16383);
+    if (n > 0) {
+        list[n] = 0;
+        for (char* p = list; *p;) {
+            char* e = p;
+            while (*e && *e != '\n') ++e;
+            int len = (int)(e - p);
+            int dir = len > 0 && p[len - 1] == '/';
+            if (dir) --len;
+            if (len > 0 && len < NAME_LEN) {
+                char name[NAME_LEN], a[320];
+                memcpy(name, p, (size_t)len); name[len] = 0;
+                join(a, path, name);
+                if (dir) { ++*dirs; if (depth < 16) tree_size(a, bytes, files, dirs, depth + 1); }
+                else { unsigned long s = 0; int d; stat_file(a, &s, &d); *bytes += s; ++*files; }
+            }
+            p = *e ? e + 1 : e;
+        }
+    }
+    free(list);
+}
+
+static void show_info(void) {
+    if (selected < 0) return;
+    char path[320], a[48];
+    join(path, cwd, entries[selected].name);
+    struct zstat st;
+    if (stat_info(path, &st) != 0) { strcpy(status, "Cannot read the file information"); draw_status(); return; }
+    info_count = 0;
+    snprintf(info_lines[info_count++], 96, "%s", entries[selected].name);
+    snprintf(info_lines[info_count++], 96, "Folder:   %s", cwd);
+    if (st.is_dir) {
+        strcpy(status, "Counting..."); draw_status();
+        unsigned long bytes = 0; int files = 0, dirs = 0;
+        tree_size(path, &bytes, &files, &dirs, 0);
+        size_text(a, sizeof a, bytes);
+        snprintf(info_lines[info_count++], 96, "Type:     folder");
+        snprintf(info_lines[info_count++], 96, "Contains: %d files, %d folders", files, dirs);
+        snprintf(info_lines[info_count++], 96, "Size:     %s (%lu bytes)", a, bytes);
+    } else {
+        const char* dot = last_dot(entries[selected].name);
+        size_text(a, sizeof a, st.size);
+        snprintf(info_lines[info_count++], 96, "Type:     %s file", dot && dot[1] ? dot + 1 : "plain");
+        snprintf(info_lines[info_count++], 96, "Size:     %s (%lu bytes)", a, st.size);
+    }
+    time_text(a, sizeof a, st.mtime); snprintf(info_lines[info_count++], 96, "Modified: %s", a);
+    time_text(a, sizeof a, st.btime); snprintf(info_lines[info_count++], 96, "Created:  %s", st.btime ? a : "not stored on this disk");
+    info_open = 1;
+    snprintf(status, sizeof status, "%d items", count);
+    redraw();
+}
+
+static void draw_info(void) {
+    if (!info_open) return;
+    int bw = 460 < W - 40 ? 460 : W - 40, bh = 40 + info_count * 20 + 40;
+    int x = (W - bw) / 2, y = LIST_Y + 20;
+    gfx_fill_rect(&cv, x + 4, y + 4, bw, bh, RGB(10, 10, 16));
+    gfx_fill_rect(&cv, x, y, bw, bh, RGB(44, 40, 64));
+    gfx_fill_rect(&cv, x, y, bw, 3, C_SEL);
+    gfx_text(&cv, x + 14, y + 14, info_lines[0], C_TEXT, 2);
+    for (int i = 1; i < info_count; ++i) gfx_text(&cv, x + 14, y + 26 + i * 20, info_lines[i], i == 1 ? C_DIM : C_TEXT, 1);
+    gfx_fill_rect(&cv, x + bw - 74, y + bh - 34, 60, 24, C_BTN);
+    gfx_text(&cv, x + bw - 60, y + bh - 26, "Close", C_TEXT, 1);
+}
+
+/* ---------- меню правої кнопки ---------- */
+static const char* kCtx[] = {"Open", "Rename", "Copy", "Cut", "Paste", "Delete", "Properties", "New folder"};
+#define NCTX 8
+#define CTX_W 150
+#define CTX_ROW 26
+static int ctx_enabled(int i) { if (i == 4) return clip[0] != 0; if (i == 7) return 1; return selected >= 0; }
+
+static void draw_ctx(void) {
+    if (!ctx_open) return;
+    int h = NCTX * CTX_ROW + 8;
+    gfx_fill_rect(&cv, ctx_x + 3, ctx_y + 3, CTX_W, h, RGB(10, 10, 16));
+    gfx_fill_rect(&cv, ctx_x, ctx_y, CTX_W, h, RGB(44, 40, 64));
+    gfx_fill_rect(&cv, ctx_x, ctx_y, CTX_W, 2, C_SEL);
+    for (int i = 0; i < NCTX; ++i) {
+        int y = ctx_y + 4 + i * CTX_ROW;
+        if (i == ctx_hover && ctx_enabled(i)) gfx_fill_rect(&cv, ctx_x + 3, y, CTX_W - 6, CTX_ROW - 2, C_SEL);
+        gfx_text(&cv, ctx_x + 14, y + 8, kCtx[i], ctx_enabled(i) ? C_TEXT : C_DIM, 1);
+    }
+}
+
+static void action(int i);   /* 0 Open .. 7 New folder */
+
+static void open_ctx(int x, int y) {
+    info_open = 0;
+    int h = NCTX * CTX_ROW + 8;
+    ctx_x = x + CTX_W < W ? x : W - CTX_W - 2;
+    ctx_y = y + h < H ? y : H - h - 2;
+    ctx_hover = -1;
+    ctx_open = 1;
+    redraw();
+}
+
+static int ctx_item_at(int x, int y) {
+    if (x < ctx_x || x >= ctx_x + CTX_W || y < ctx_y + 4) return -1;
+    int i = (y - ctx_y - 4) / CTX_ROW;
+    return i < NCTX ? i : -1;
 }
 
 static void ensure_visible(void) {
@@ -478,16 +792,42 @@ static void scroll_view(int d) {
     draw_text_view();
 }
 
+static void action(int i) {
+    switch (i) {
+    case 0: open_selected(); break;
+    case 1: start_rename(); break;
+    case 2: copy_selected(0); break;
+    case 3: copy_selected(1); break;
+    case 4: paste(); break;
+    case 5: delete_selected(); break;
+    case 6: show_info(); break;
+    case 7: new_folder(); break;
+    }
+}
+
 static void click(int x, int y) {
+    if (ctx_open) {
+        int i = ctx_item_at(x, y);
+        ctx_open = 0;
+        redraw();
+        if (i >= 0 && ctx_enabled(i)) action(i);
+        return;
+    }
+    if (info_open) { info_open = 0; redraw(); return; }
+    if (renaming) finish_rename(1);
     if (y < BAR) {
         if (mode != MODE_LIST) { if (x >= 8 && x < 64) back_to_list(); return; }
         for (int i = 0; i < NBUTTONS; ++i) {
             if (x < button_x(i) || x >= button_x(i) + button_w(i) || y < 8 || y >= 32) continue;
+            if (button_off(i)) return;
             if (i == 0) { go_up(); load_dir(); redraw(); }
             if (i == 1) new_folder();
-            if (i == 2) delete_selected();
-            if (i == 3) copy_selected();
-            if (i == 4) paste();
+            if (i == 2) start_rename();
+            if (i == 3) copy_selected(0);
+            if (i == 4) copy_selected(1);
+            if (i == 5) paste();
+            if (i == 6) delete_selected();
+            if (i == 7) show_info();
         }
         return;
     }
@@ -528,9 +868,26 @@ int main(int argc, char** argv) {
             else if (mode == MODE_TEXT) scroll_view(-ev.key * 3);
             continue;
         }
+        if (ev.type == EV_MOUSE_DOWN && (ev.buttons & 2) && mode == MODE_LIST) {   /* права кнопка */
+            if (renaming) finish_rename(0);
+            if (ev.y >= LIST_Y && ev.y < LIST_Y + LIST_H && ev.x < W - SCROLL_W) {
+                int r = top + (ev.y - LIST_Y) / ROW;
+                selected = r < count ? r : -1;
+                draw_toolbar();
+            }
+            open_ctx(ev.x, ev.y);
+            continue;
+        }
         if (ev.type == EV_MOUSE_DOWN) click(ev.x, ev.y);
+        if (ev.type == EV_MOUSE_MOVE && ctx_open) {
+            int i = ctx_item_at(ev.x, ev.y);
+            if (i != ctx_hover) { ctx_hover = i; draw_ctx(); gfx_show(&cv, ctx_x, ctx_y, CTX_W, NCTX * CTX_ROW + 8); }
+            continue;
+        }
         if (ev.type != EV_KEY) continue;
         int k = ev.key;
+        if (renaming) { rename_key(k); continue; }
+        if (ctx_open || info_open) { if (k == 27) { ctx_open = info_open = 0; redraw(); } continue; }
         if (k == 27) { if (mode != MODE_LIST) back_to_list(); else break; continue; }
         if (mode == MODE_TEXT) {
             if (k == KEY_UP) scroll_view(-1);
@@ -543,6 +900,12 @@ int main(int argc, char** argv) {
         if (k == KEY_DOWN && selected + 1 < count) { ++selected; ensure_visible(); draw_list(); }
         if (k == '\n') open_selected();
         if (k == '\b') { go_up(); load_dir(); redraw(); }
+        if (k == KEY_F2 || k == 18) start_rename();              /* F2 або Ctrl+R */
+        if (k == KEY_DEL) delete_selected();
+        if (k == 3) copy_selected(0);                            /* Ctrl+C */
+        if (k == 24) copy_selected(1);                           /* Ctrl+X */
+        if (k == 22) paste();                                    /* Ctrl+V */
+        if (k == 9) show_info();                                 /* Tab — властивості */
     }
     free_view();
     return 0;

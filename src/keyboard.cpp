@@ -55,7 +55,9 @@ constexpr unsigned kBufSize = 64;
 volatile int g_buf[kBufSize];
 volatile unsigned g_head = 0, g_tail = 0;
 
-bool g_shift = false, g_caps = false, g_ctrl = false, g_alt = false, g_extended = false;
+bool g_shift = false, g_caps = false, g_ctrl = false, g_alt = false, g_extended = false, g_win = false;
+int g_switch = 0;                      // яка комбінація міняє розкладку (SwitchMode)
+int g_delay = 1, g_rate = 1;           // автоповтор: затримка 0..3 (250..1000 мс), швидкість 0 повільно .. 2 швидко
 uint64_t g_ignore_until = 0;
 bool g_combo_used = false;   // у цьому натисканні Alt+Shift уже перемкнули розкладку
 volatile bool g_interrupt = false;
@@ -89,6 +91,8 @@ void reinit() {
     if (flags & 0x200) asm volatile("sti");
 }
 
+void apply_typematic();
+
 void reinit_locked() {
     auto wait_write = [] { for (int i = 0; i < 100000 && (io::inb(STATUS) & 2); ++i) {} };
     auto wait_read = [] { for (int i = 0; i < 100000; ++i) if (io::inb(STATUS) & 1) return true; return false; };
@@ -102,8 +106,16 @@ void reinit_locked() {
     wait_write(); io::outb(DATA, cfg);
     wait_write(); io::outb(DATA, 0xF4);                // клавіатурі: надсилати натискання
     if (wait_read()) io::inb(DATA);                    // 0xFA
-    g_extended = false; g_shift = false; g_ctrl = false; g_alt = false;
+    g_extended = false; g_shift = false; g_ctrl = false; g_alt = false; g_win = false;
+    if (g_delay != 1 || g_rate != 1) apply_typematic();       // свій автоповтор — і після сну
     g_ignore_until = timer::ticks() + timer::kHz / 3;  // залишки від пробудження — не літери
+}
+
+// Комбінація зміни розкладки: спрацьовує, щойно натиснуто обидві клавіші.
+void combo_check(bool released) {
+    if (released) { g_combo_used = false; return; }
+    const bool hit = (g_switch == SwitchAltShift && g_alt && g_shift) || (g_switch == SwitchCtrlShift && g_ctrl && g_shift);
+    if (hit && !g_combo_used) { toggle_layout(); g_combo_used = true; }
 }
 
 void on_irq() {
@@ -120,13 +132,9 @@ void on_irq() {
 
     if (g_extended) {
         g_extended = false;
-        if (code == SC_CTRL) { g_ctrl = !released; return; }   // правий Ctrl
-        if (code == SC_ALT) {                                  // правий Alt
-            g_alt = !released;
-            if (!released && g_shift && !g_combo_used) { toggle_layout(); g_combo_used = true; }
-            if (released) g_combo_used = false;
-            return;
-        }
+        if (code == SC_CTRL) { g_ctrl = !released; combo_check(released); return; }   // правий Ctrl
+        if (code == SC_ALT) { g_alt = !released; combo_check(released); return; }     // правий Alt
+        if (code == 0x5B || code == 0x5C) { g_win = !released; return; }               // клавіша Windows
         if (released) return;
         switch (code) {
             case 0x48: push(KeyUp); break;
@@ -143,21 +151,18 @@ void on_irq() {
         return;
     }
 
-    if (code == SC_LSHIFT || code == SC_RSHIFT) {
-        g_shift = !released;
-        if (!released && g_alt && !g_combo_used) { toggle_layout(); g_combo_used = true; }   // Alt+Shift
-        if (released) g_combo_used = false;
-        return;
-    }
-    if (code == SC_CTRL) { g_ctrl = !released; return; }
-    if (code == SC_ALT) {
-        g_alt = !released;
-        if (!released && g_shift && !g_combo_used) { toggle_layout(); g_combo_used = true; }  // Shift+Alt
-        if (released) g_combo_used = false;
-        return;
-    }
+    if (code == SC_LSHIFT || code == SC_RSHIFT) { g_shift = !released; combo_check(released); return; }
+    if (code == SC_CTRL) { g_ctrl = !released; combo_check(released); return; }
+    if (code == SC_ALT) { g_alt = !released; combo_check(released); return; }
     if (released) return;
-    if (code == SC_CAPS) { g_caps = !g_caps; return; }
+    if (code == SC_CAPS) {
+        if (g_switch == SwitchCaps) { toggle_layout(); return; }   // Caps Lock міняє розкладку
+        g_caps = !g_caps;
+        return;
+    }
+    if (code == 0x39 && g_win && g_switch == SwitchWinSpace) { toggle_layout(); return; }   // Win+Space
+    if (code >= 0x3B && code <= 0x44) { push(KeyF1 + (code - 0x3B)); return; }           // F1..F10
+    if (code == 0x57 || code == 0x58) { push(KeyF1 + 10 + (code - 0x57)); return; }      // F11, F12
 
     if (g_ctrl && is_letter(kNormal[code])) {                 // Ctrl+літера — за латинською клавішею
         const char cc = static_cast<char>(kNormal[code] - 'a' + 1);
@@ -199,7 +204,27 @@ bool take_interrupt() {
     return v;
 }
 
+// Автоповтор клавіш (команда 0xF3 клавіатури PS/2): біти 5-6 — затримка, 0-4 — швидкість (0 — найшвидше).
+void apply_typematic() {
+    auto wait_write = [] { for (int i = 0; i < 100000 && (io::inb(STATUS) & 2); ++i) {} };
+    auto wait_read = [] { for (int i = 0; i < 100000; ++i) if (io::inb(STATUS) & 1) return true; return false; };
+    static const uint8_t rates[3] = {0x14, 0x0B, 0x04};          // ~10, ~16, ~21 повторів за секунду
+    const uint8_t v = uint8_t((g_delay & 3) << 5 | rates[g_rate < 0 ? 0 : g_rate > 2 ? 2 : g_rate]);
+    uint64_t flags;
+    asm volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+    wait_write(); io::outb(DATA, 0xF3);
+    if (wait_read()) io::inb(DATA);
+    wait_write(); io::outb(DATA, v);
+    if (wait_read()) io::inb(DATA);
+    if (flags & 0x200) asm volatile("sti");
+}
+
 int layout() { return g_layout; }
+int switch_mode() { return g_switch; }
+void set_switch_mode(int m) { g_switch = m >= 0 && m < SwitchCount ? m : 0; }
+int repeat_delay() { return g_delay; }
+int repeat_rate() { return g_rate; }
+void set_repeat(int delay, int rate) { g_delay = delay & 3; g_rate = rate < 0 ? 0 : rate > 2 ? 2 : rate; apply_typematic(); }
 void set_layout(int l) { g_layout = l ? 1 : 0; }
 void toggle_layout() { g_layout ^= 1; }
 

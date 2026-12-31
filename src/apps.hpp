@@ -30,11 +30,22 @@ void set_lid_sleep(bool on);
 void run_autostart();     // після старту: відкрити вибране в Settings -> Start at boot
 
 // Системний монітор: час, час роботи, пам'ять. Оновлюється щосекунди.
+// Системний монітор: зведення (час, пам'ять, процесор, батарея) і список програм або потоків,
+// які можна закрити чи зупинити.
 class SysMonWindow : public gui::Window {
 public:
+    static constexpr int64_t kW = 560, kH = 470;
     SysMonWindow(int64_t x, int64_t y);
     void on_second() override;
     bool take_dirty(gui::Rect& r) override;
+    void on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_t buttons) override;
+    void on_wheel(int steps, int64_t x, int64_t y) override;
+private:
+    void redraw();
+    int tab_ = 0;                 // 0 — програми, 1 — усі потоки
+    uint32_t selected_ = 0;       // id потоку
+    int top_ = 0;
+    char message_[64] = {};
 };
 
 void start_desktop(Framebuffer* screen);  // створити робочий стіл і вікна

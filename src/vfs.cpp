@@ -157,6 +157,30 @@ int64_t write(const char* path, uint64_t offset, const void* buf, uint64_t len) 
     return on_fs(path, int64_t(-1), [&](FileSystem* fs, const char* r) { return fs->write(r, offset, buf, len); });
 }
 
+bool rename(const char* from, const char* to) {
+    const char *ra, *rb;
+    FileSystem* fa = split(from, ra);
+    FileSystem* fb = split(to, rb);
+    if (!fa || fa != fb || !fa->writable() || !*ra || !*rb) return false;
+    const bool ok = fa->rename(ra, rb);
+    fa->sync();                                // одразу на диск, як і решта записів
+    return ok;
+}
+
+uint32_t dos_time(uint16_t date, uint16_t time) {
+    if (!date) return 0;
+    int64_t y = 1980 + (date >> 9);
+    const unsigned m = (date >> 5) & 15, d = date & 31;
+    if (m < 1 || m > 12 || d < 1) return 0;
+    y -= m <= 2;                                       // дні від 1970-01-01 (алгоритм Говарда Хіннанта)
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = unsigned(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const int64_t days = era * 146097 + int64_t(doe) - 719468;
+    return uint32_t(days * 86400 + (time >> 11) * 3600 + ((time >> 5) & 63) * 60 + (time & 31) * 2);
+}
+
 FileSystem* mounted(const char* name) {
     for (int m = 0; m < g_mount_count; ++m) if (same(g_mounts[m].name, name)) return g_mounts[m].fs;
     return nullptr;
@@ -185,5 +209,13 @@ bool SubdirFs::mkdir(const char* p) { return base_->mkdir(full(p)); }
 int64_t SubdirFs::write(const char* p, uint64_t off, const void* b, uint64_t len) { return base_->write(full(p), off, b, len); }
 bool SubdirFs::truncate(const char* p) { return base_->truncate(full(p)); }
 bool SubdirFs::remove(const char* p) { return base_->remove(full(p)); }
+bool SubdirFs::rename(const char* from, const char* to) {
+    char a[kMaxPath];
+    const char* f = full(from);
+    int i = 0;
+    for (; f[i] && i < kMaxPath - 1; ++i) a[i] = f[i];
+    a[i] = 0;
+    return base_->rename(a, full(to));
+}
 
 } // namespace vfs

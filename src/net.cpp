@@ -200,6 +200,8 @@ bool send_udp(uint32_t dst, uint16_t sport, uint16_t dport, const uint8_t* data,
 }
 
 // ---- DHCP ----------------------------------------------------------------------------
+Manual g_manual{};                         // ручні налаштування (статична адреса / свій DNS)
+volatile bool g_manual_changed = false;
 enum class Dhcp { Idle, Discover, Request, Bound };
 Dhcp g_dhcp = Dhcp::Idle;
 uint32_t g_dhcp_xid = 0, g_dhcp_offer = 0, g_dhcp_server = 0;
@@ -251,7 +253,7 @@ void handle_dhcp(const uint8_t* m, uint16_t len) {
         g_ip = ip_at(m + 16);
         g_mask = mask ? mask : 0x00FFFFFFu;             // 255.255.255.0
         g_gw = router;
-        g_dns = dns ? dns : router;
+        g_dns = g_manual.dns ? g_manual.dns : dns ? dns : router;   // свій DNS — поверх DHCP
         g_dhcp = Dhcp::Bound;
         g_configured = true;
     } else if (type == 6) {                            // NAK — починаємо спочатку
@@ -260,8 +262,23 @@ void handle_dhcp(const uint8_t* m, uint16_t len) {
 }
 
 void dhcp_tick() {
+    if (g_manual_changed) {                    // нові ручні налаштування — налаштуватися наново
+        g_manual_changed = false;
+        g_configured = false;
+        g_dhcp = Dhcp::Idle;
+        g_dhcp_next = 0;
+    }
     if (g_dhcp == Dhcp::Bound || now_ms() < g_dhcp_next) return;
     if (!g_dev->link_up()) { g_dhcp_next = now_ms() + 1000; return; }
+    if (g_manual.static_ip && g_manual.ip) {   // статична адреса: без DHCP
+        g_ip = g_manual.ip;
+        g_mask = g_manual.mask ? g_manual.mask : 0x00FFFFFFu;
+        g_gw = g_manual.gateway;
+        g_dns = g_manual.dns ? g_manual.dns : g_manual.gateway;
+        g_dhcp = Dhcp::Bound;
+        g_configured = true;
+        return;
+    }
     g_dhcp_xid = random32();
     g_dhcp = Dhcp::Discover;
     dhcp_send(1);
@@ -567,6 +584,12 @@ void net_thread(void*) {
 // ---- публічне --------------------------------------------------------------------------
 void start() { sched::spawn("net", net_thread, nullptr, true); }
 void attach(Device* d) { g_pending = d; }
+void set_manual(const Manual& m) {
+    IrqGuard g;
+    g_manual = m;
+    g_manual_changed = true;
+}
+Manual manual() { return g_manual; }
 void detach(Device* d) { if (g_dev == d || g_pending == d) { g_pending = nullptr; g_drop = true; } }
 
 Config config() {

@@ -29,6 +29,7 @@
 namespace wifi {
 
 namespace {
+volatile uint32_t g_gen = 0;      // покоління потоку: після сну адаптер з'являється заново, старий потік — геть
 
 // ---- Стан -----------------------------------------------------------------------------
 usb::Device* g_dev = nullptr;
@@ -661,7 +662,10 @@ void do_scan() {
     g_status = "ready";
 }
 
-void wifi_thread(void*) {
+
+void wifi_thread(void* arg) {
+    usb::Device* const dev = g_dev;
+    const uint32_t gen = uint32_t(reinterpret_cast<uintptr_t>(arg));
     g_status = "starting";
     if (!init_device()) {
         g_status = "init failed (see wifi)";
@@ -673,7 +677,7 @@ void wifi_thread(void*) {
     unsigned idle = 0;
     uint64_t last_tick = 0;
     for (;;) {
-        if (usb::gone(g_dev)) break;
+        if (usb::gone(dev) || gen != g_gen) break;     // адаптер зник або вже працює новий потік
         if (timer::ticks() != last_tick) { last_tick = timer::ticks(); wlan_tick(); }
         if (g_scan_requested && !g_scan_paused) {
             g_scan_requested = false;
@@ -686,6 +690,7 @@ void wifi_thread(void*) {
         if (got) idle = 0; else ++idle;
         if (idle < 300) sched::yield(); else sched::sleep_ms(1);
     }
+    if (gen != g_gen) return;                          // новий потік уже керує адаптером — нічого не чіпати
     g_ready = false;
     wlan_adapter_gone();
 }
@@ -770,7 +775,8 @@ bool probe(usb::Device* d) {
     logf("OUT endpoints", g_nr_out);
     if (!g_ep_in || !g_nr_out) { logf("missing endpoints"); usb::set_note(d, "Wi-Fi: bad endpoints"); return true; }
     usb::set_note(d, "Wi-Fi RTL8188EU");
-    sched::spawn("wifi", wifi_thread, nullptr);
+    g_gen = g_gen + 1;                                 // старий потік (якщо є) побачить і завершиться
+    sched::spawn("wifi", wifi_thread, reinterpret_cast<void*>(uintptr_t(g_gen)));
     return true;
 }
 

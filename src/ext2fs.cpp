@@ -470,6 +470,7 @@ bool Ext2Fs::stat(const char* path, vfs::Entry& out) {
     for (int i = 0; name[i] && i < vfs::kMaxName - 1; ++i) out.name[i] = name[i];
     out.is_dir = in.mode & S_IFDIR;
     out.size = in.size;
+    out.mtime = in.mtime;
     return true;
 }
 
@@ -484,7 +485,7 @@ bool Ext2Fs::list(const char* path, vfs::ListFn fn, void* ctx) {
         memcpy(v.name, e->name, size_t(n));
         const uint32_t child = e->inode;
         Inode ci;
-        if (read_inode(child, ci)) { v.is_dir = ci.mode & S_IFDIR; v.size = ci.size; }
+        if (read_inode(child, ci)) { v.is_dir = ci.mode & S_IFDIR; v.size = ci.size; v.mtime = ci.mtime; }
         fn(v, ctx);
         return true;
     });
@@ -625,6 +626,35 @@ bool Ext2Fs::remove(const char* path) {
     if (dir) {
         Inode p;
         if (read_inode(parent, p)) { --p.links; write_inode(parent, p); }
+    }
+    return true;
+}
+
+// Перейменувати або перенести в іншу теку того самого диска: новий запис + прибрати старий.
+// Дані не копіюються — inode той самий.
+bool Ext2Fs::rename(const char* from, const char* to) {
+    const uint32_t ino = lookup(from);
+    if (!ino || ino < FIRST_INO || lookup(to)) return false;          // ціль уже існує — не затираємо
+    const int fl = str_len(from);
+    if (str_len(to) > fl && memcmp(to, from, size_t(fl)) == 0 && to[fl] == '/') return false;   // теку — у саму себе
+    uint32_t op, np;
+    const char *ol, *nl;
+    if (!split_parent(from, op, ol) || !split_parent(to, np, nl)) return false;
+    Inode in;
+    if (!read_inode(ino, in)) return false;
+    const bool dir = in.mode & S_IFDIR;
+    if (!add_entry(np, nl, ino, dir ? FT_DIR : FT_REG)) return false;
+    if (!remove_entry(op, ol)) { remove_entry(np, nl); return false; }
+    in.ctime = rtc::unix_time();
+    write_inode(ino, in);
+    if (dir && op != np) {                                             // ".." тепер показує на нову теку
+        for_each_dirent(ino, [&](uint32_t bn, uint32_t, DirEntry* e) {
+            if (e->name_len == 2 && e->name[0] == '.' && e->name[1] == '.') { e->inode = np; dirty(bn); return false; }
+            return true;
+        });
+        Inode p;
+        if (read_inode(op, p)) { --p.links; write_inode(op, p); }
+        if (read_inode(np, p)) { ++p.links; write_inode(np, p); }
     }
     return true;
 }
