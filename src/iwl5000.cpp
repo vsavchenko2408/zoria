@@ -1259,10 +1259,11 @@ void start() {
 }
 
 void resume() {               // після сну адаптер знову без прошивки — усе з початку
+    if (!g_found) return;                    // картки немає — нічого не змінилось
     g_ready = false;
     g_status = "starting";
     g_after_sleep = true;
-    if (g_found) start();
+    start();
 }
 
 bool hw_ready() { return g_ready; }
