@@ -62,6 +62,11 @@ uint32_t g_crystal = 0;
 char g_domain[5];
 bool g_chan_ok[200], g_chan_active[200];
 bool g_has_5ghz = false;
+// Що прошивка вже знає після останнього RXON (щоб не додавати той самий вузол удруге:
+// повторне ADD_NODE для наявного вузла валить прошивку — SYSASSERT, перевірено на SL500).
+bool g_prev_valid = false, g_prev_assoc = false;
+int g_prev_chan = 0;
+uint8_t g_prev_bssid[6];
 
 // Журнал для команди wifi.
 char g_log[28][64];
@@ -720,6 +725,7 @@ bool hw_init() {
     wr(IWN_UCODE_GP1_CLR, IWN_UCODE_GP1_RFKILL);
     wr(IWN_UCODE_GP1_CLR, IWN_UCODE_GP1_RFKILL);
 
+    g_prev_valid = false;                                      // нова прошивка — таблиця вузлів порожня
     const FwPart& fw = g_calib_done ? g_fw_main : g_fw_init;
     if (!load_section(IWN_FW_TEXT_BASE, fw.text, fw.textsz)) return false;
     if (!load_section(IWN_FW_DATA_BASE, fw.data, fw.datasz)) return false;
@@ -802,8 +808,15 @@ uint16_t g_aid = 0;
 uint64_t g_bcn_tsf = 0;
 uint16_t g_bcn_int = 100;
 
+
 bool rxon_commit() {
     const bool g24 = g_channel <= 14;
+    // Повний RXON зі зміною каналу/точки або з виходом із мережі стирає таблицю вузлів;
+    // RXON, що лише додає "асоційовано", її зберігає (так поводяться iwn і Linux iwlwifi).
+    const bool same_place = g_prev_valid && g_prev_chan == g_channel &&
+                            !__builtin_memcmp(g_prev_bssid, g_joined ? g_bssid : (const uint8_t*)"\0\0\0\0\0\0", 6);
+    const bool cleared = !same_place || (g_prev_assoc && !g_assoc);
+    const bool add_bss = g_assoc && (cleared || !g_prev_assoc);
     memset(&g_rxon, 0, sizeof(g_rxon));
     memcpy(g_rxon.myaddr, g_mac, 6);
     memcpy(g_rxon.wlap, g_mac, 6);
@@ -831,12 +844,15 @@ bool rxon_commit() {
         t.binitval = uint32_t(val - g_bcn_tsf % val);
         cmd(IWN_CMD_TIMING, &t, sizeof(t));
     }
-    if (!cmd(IWN_CMD_RXON, &g_rxon, IWN5000_RXONSZ)) { logf("RXON failed"); return false; }
-    // Після RXON прошивка забуває таблицю вузлів і потужність — відновлюємо.
-    set_txpower();
+    if (!cmd(IWN_CMD_RXON, &g_rxon, IWN5000_RXONSZ)) { logf("RXON failed"); g_prev_valid = false; return false; }
+    g_prev_valid = true;
+    g_prev_assoc = g_assoc;
+    g_prev_chan = g_channel;
+    memcpy(g_prev_bssid, g_rxon.bssid, 6);
+    set_txpower();                                   // RXON скидає потужність
     static const uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
-    if (!add_node(bcast, IWN5000_ID_BROADCAST, g24)) return false;
-    if (g_assoc && !add_node(g_bssid, IWN_ID_BSS, g24)) return false;
+    if (cleared && !add_node(bcast, IWN5000_ID_BROADCAST, g24)) return false;
+    if (add_bss && !add_node(g_bssid, IWN_ID_BSS, g24)) return false;
     set_power_cam();
     return true;
 }
