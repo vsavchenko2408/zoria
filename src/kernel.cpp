@@ -34,6 +34,7 @@
 #include "hda.hpp"
 #include "sdhci.hpp"
 #include "wifi.hpp"
+#include "capture.hpp"
 #include "smp.hpp"
 #include "version.hpp"
 #include "acpi.hpp"
@@ -216,10 +217,13 @@ extern "C" [[noreturn]] void kmain() {
         mouse::Event e;
         while (mouse::get_event(e)) gui::desktop.on_mouse(e.dx, e.dy, e.buttons, e.wheel);
 
+        if (const int hk = keyboard::take_hotkey()) capture::hotkey(hk);   // PrtSc, Win+Shift+3/4/5
+
         const uint64_t second = timer::ticks() / timer::kHz;
         if (second != last_second) {
             last_second = second;
             gui::desktop.on_second();
+            capture::tick();
             sched::reap_dead();
             shell::reap_orphans();
         }

@@ -11,7 +11,7 @@
 
 namespace perms {
 
-enum Cap : uint32_t { Net = 1, Wifi = 2, Spawn = 4, Mic = 8 };
+enum Cap : uint32_t { Net = 1, Wifi = 2, Spawn = 4, Mic = 8, Screen = 16 };
 
 constexpr int kMaxRules = 16;
 struct Rule { char prefix[72]; uint8_t write; uint8_t deny; };

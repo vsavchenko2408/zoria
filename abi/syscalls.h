@@ -50,13 +50,17 @@
 #define SYS_AUDIO_WRITE 31   /* (const void* pcm, long len) -> байтів: 48 кГц, 16 біт, стерео (L, R, L, R...);
                                 чекає, поки звільниться місце; E_BUSY — грає інша програма; E_FAIL — звуку немає */
 #define SYS_AUDIO_VOLUME 32  /* (int volume 0..100 або -1) -> поточна гучність */
-#define SYS_AUDIO_READ  33   /* (void* pcm, long len) -> байтів з мікрофона (48 кГц, 16 біт, стерео);
-                                pcm = 0 — вимкнути мікрофон; 0 — за секунду нічого не записалось */
+#define SYS_AUDIO_READ  33   /* (void* pcm, long len, int nowait) -> байтів з мікрофона (48 кГц, 16 біт, стерео);
+                                pcm = 0 — вимкнути мікрофон; 0 — за секунду нічого не записалось;
+                                nowait = 1 — не чекати: лише те, що вже записано (можливо 0) */
 #define SYS_STAT2       34   /* (path, unsigned long out[4]) -> 0; out: розмір, тека?, змінено, створено (unix, 0 — невідомо) */
 #define SYS_RENAME      35   /* (from, to) -> 0; лише в межах одного диска (інакше E_FAIL — копіювати) */
 #define SYS_TZ          36   /* () -> зсув місцевого часу від UTC у хвилинах (з літнім часом) */
 #define SYS_WIFI_SAVED  37   /* (int index, char ssid[33]) -> 0: назва відомої мережі */
 #define SYS_WIFI_SAVE   38   /* (const char* ssid, const char* password) -> 0: запам'ятати / змінити пароль */
+#define SYS_SCREEN_GRAB 39   /* (uint32_t* px, x, y, w, h | 1<<20 курсор) -> 0 кадр, 1 — зупинитись; лише під час запису,
+                                який почав користувач (панель знімків) */
+#define SYS_REC_DONE    40   /* (int ok, const char* message) -> 0: запис закінчено */
 #define E_BUSY -7
 
 struct zwifi_net {

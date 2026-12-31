@@ -61,6 +61,7 @@ int g_delay = 1, g_rate = 1;           // автоповтор: затримка
 uint64_t g_ignore_until = 0;
 bool g_combo_used = false;   // у цьому натисканні Alt+Shift уже перемкнули розкладку
 volatile bool g_interrupt = false;
+volatile int g_hotkey = 0;      // клавіша знімка екрана (take_hotkey)
 
 void push(int c) {
     const unsigned next = (g_head + 1) % kBufSize;
@@ -136,6 +137,7 @@ void on_irq() {
         if (code == SC_ALT) { g_alt = !released; combo_check(released); return; }     // правий Alt
         if (code == 0x5B || code == 0x5C) { g_win = !released; return; }               // клавіша Windows
         if (released) return;
+        if (code == 0x37) { g_hotkey = g_shift ? 2 : 1; return; }     // Print Screen (Shift — область)
         switch (code) {
             case 0x48: push(KeyUp); break;
             case 0x50: push(KeyDown); break;
@@ -161,6 +163,7 @@ void on_irq() {
         return;
     }
     if (code == 0x39 && g_win && g_switch == SwitchWinSpace) { toggle_layout(); return; }   // Win+Space
+    if (g_win && g_shift && code >= 0x04 && code <= 0x06) { g_hotkey = code - 0x03; return; }   // Win+Shift+3/4/5 (як у macOS)
     if (code >= 0x3B && code <= 0x44) { push(KeyF1 + (code - 0x3B)); return; }           // F1..F10
     if (code == 0x57 || code == 0x58) { push(KeyF1 + 10 + (code - 0x57)); return; }      // F11, F12
 
@@ -196,6 +199,12 @@ void on_irq() {
     if (g_ctrl && is_letter(kNormal[code])) c = static_cast<char>(kNormal[code] - 'a' + 1); // Ctrl+A = 1 ...
     if (c == 3) g_interrupt = true;   // Ctrl+C — сигнал "зупинити програму" (і символ — для вікон)
     push(c);
+}
+
+int take_hotkey() {
+    const int v = g_hotkey;
+    g_hotkey = 0;
+    return v;
 }
 
 bool take_interrupt() {

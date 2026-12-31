@@ -60,6 +60,7 @@ void apply(Set& s, const char* tok) {
     else if (seq(tok, "wifi")) s.caps |= Wifi;
     else if (seq(tok, "spawn")) s.caps |= Spawn;
     else if (seq(tok, "mic")) s.caps |= Mic;
+    else if (seq(tok, "screen")) s.caps |= Screen;
     else if (sstarts(tok, "read:/")) add_rule(s, tok + 5, false, false);
     else if (sstarts(tok, "rw:/")) add_rule(s, tok + 3, true, false);
 }
@@ -216,11 +217,11 @@ bool need_cap(Set& s, uint32_t cap) {
     if (s.caps & cap) return true;
     if (s.denied & cap) return false;
     const char* what = cap == Net ? "use the internet" : cap == Wifi ? "manage Wi-Fi connections"
-                     : cap == Mic ? "record from the microphone" : "start other programs";
+                     : cap == Mic ? "record from the microphone" : cap == Screen ? "record the screen" : "start other programs";
     const int a = ask(s, what);
     if (a == 3) { s.denied |= cap; return false; }
     s.caps |= cap;
-    if (a == 2) save_line(s, cap == Net ? "net" : cap == Wifi ? "wifi" : cap == Mic ? "mic" : "spawn");
+    if (a == 2) save_line(s, cap == Net ? "net" : cap == Wifi ? "wifi" : cap == Mic ? "mic" : cap == Screen ? "screen" : "spawn");
     return true;
 }
 
@@ -288,6 +289,7 @@ void describe(const Set& s, char* out, int cap) {
     if (s.caps & Wifi) sappend(out, "wifi ", cap);
     if (s.caps & Spawn) sappend(out, "spawn ", cap);
     if (s.caps & Mic) sappend(out, "mic ", cap);
+    if (s.caps & Screen) sappend(out, "screen ", cap);
     for (int i = 0; i < s.nrules; ++i) {
         if (s.rules[i].deny) sappend(out, "no:", cap);
         else sappend(out, s.rules[i].write ? "rw:" : "read:", cap);

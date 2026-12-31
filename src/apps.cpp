@@ -4,6 +4,7 @@
 #include "keyboard.hpp"
 #include "smp.hpp"
 #include "perms.hpp"
+#include "capture.hpp"
 #include "cpufreq.hpp"
 #include "power.hpp"
 #include "console.hpp"
@@ -1693,6 +1694,9 @@ void desktop_save() {
     Text k;
     k << "kbd=" << uint64_t(keyboard::switch_mode()) << "," << uint64_t(keyboard::repeat_delay()) << "," << uint64_t(keyboard::repeat_rate()) << "\n";
     k << "wifi=" << uint64_t(wifi::adapter_mode()) << "\n";
+    char cap_line[24];
+    capture::settings_text(cap_line, sizeof(cap_line));
+    k << cap_line;
     for (const char* p = k.c_str(); *p && n < 2040; ++p) text[n++] = *p;
     char path[64];
     desktop_path(path);
@@ -1725,6 +1729,9 @@ void desktop_load() {
     for (int64_t i = 0; i + 5 < n; ++i)                  // wifi=адаптер (0 сам, 1 вбудований, 2 USB)
         if ((i == 0 || text[i - 1] == '\n') && text[i] == 'w' && text[i + 1] == 'i' && text[i + 2] == 'f' && text[i + 3] == 'i' && text[i + 4] == '=')
             if (text[i + 5] >= '0' && text[i + 5] <= '2') wifi::set_adapter_mode(text[i + 5] - '0');
+    for (int64_t i = 0; i + 4 < n; ++i)                  // cap=налаштування знімків
+        if ((i == 0 || text[i - 1] == '\n') && text[i] == 'c' && text[i + 1] == 'a' && text[i + 2] == 'p' && text[i + 3] == '=')
+            capture::load_settings(text + i + 4);
 }
 
 // ---- Свої програми в автозапуску: файл <config>/startup, команда на рядок -----------------
@@ -1889,6 +1896,8 @@ void start_desktop(Framebuffer* screen) {
     gui::desktop.add_app("calc", "Calculator", "Add, subtract, multiply", D::CatAccessories, I::Calc, menu_calc);
     gui::desktop.add_app("notes", "Notes", "Write and keep text notes", D::CatAccessories, I::Notes, menu_notes);
     gui::desktop.add_app("paint", "Paint", "Draw pictures, save as BMP", D::CatAccessories, I::Paint, menu_paint);
+    gui::desktop.add_app("screenshot", "Screenshot", "Capture or record the screen (Win+Shift+5)", D::CatAccessories, I::Display, capture::open_bar);
+    capture::set_save_hook(desktop_save);
     gui::desktop.add_app("code", "Code editor", "Write C programs, build with zcc", D::CatDevelopment, I::Code, menu_code);
     gui::desktop.add_app("terminal", "Terminal", "Commands and object tables", D::CatDevelopment, I::Terminal, menu_terminal);
     gui::desktop.add_app("web", "Web", "Browse websites", D::CatInternet, I::Web, menu_web);

@@ -631,7 +631,7 @@ int64_t write(const void* data, uint64_t len, uint32_t owner) {
     return int64_t(done);
 }
 
-int64_t read(void* data, uint64_t len, uint32_t owner) {
+int64_t read(void* data, uint64_t len, uint32_t owner, bool wait) {
     if (!g_ready || !g_in_ready) return -1;
     {
         IrqGuard guard;
@@ -642,10 +642,11 @@ int64_t read(void* data, uint64_t len, uint32_t owner) {
     if (!g_rec) rec_start();
     len &= ~3ull;
     if (len > kRecQueue / 2) len = kRecQueue / 2;
+    const bool blocking = wait;
     for (int wait = 0; wait < 100; ++wait) {          // до секунди чекати, поки щось запишеться
         {
             IrqGuard guard;
-            if (g_rq_len >= len || (g_rq_len && wait > 5)) {
+            if (g_rq_len >= len || (g_rq_len && (wait > 5 || !blocking))) {
                 uint32_t k = g_rq_len < len ? g_rq_len : uint32_t(len);
                 k &= ~3u;
                 auto* d = static_cast<uint8_t*>(data);
@@ -656,6 +657,7 @@ int64_t read(void* data, uint64_t len, uint32_t owner) {
                 return k;
             }
         }
+        if (!blocking) return 0;                       // без очікування: нічого нового
         sched::sleep_ms(10);
     }
     return 0;

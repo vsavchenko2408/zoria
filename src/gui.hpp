@@ -148,6 +148,20 @@ public:
     // Клік по ньому виконує click(arg), якщо click задано.
     void notify(const char* title, const char* text, ActionArg click = nullptr, int arg = 0);
 
+    // ---- Знімки й запис екрана ----
+    // Скопіювати частину екрана (логічні пікселі) у out (w*h). pointer — малювати курсор.
+    // Сповіщення в знімок не потрапляють. Межі обрізаються; повертає false, якщо нічого.
+    bool capture(Rect r, bool pointer, uint32_t* out);
+    // Те саме в пікселях екрана (при масштабі 125% / 75% — як на моніторі). phys — куди лягає r.
+    Rect physical(Rect r) const;
+    bool capture_physical(Rect r, bool pointer, uint32_t* out);
+    // Вибір області (mode 1: протягнути рамку) або вікна (mode 2: клік по вікну). Esc — скасувати.
+    using SelectDone = void (*)(Rect r, bool ok);
+    void begin_select(int mode, SelectDone done);
+    bool selecting() const { return sel_mode_ != 0; }
+    // Індикатор запису на верхній панелі: час і клік — зупинити.
+    void set_recording(bool on, Action stop);
+
     // Панелі з трею: клік по батареї або годиннику відкриває панель, яку малює модуль apps.
     // draw малює вміст; click отримує координати всередині панелі й повертає true,
     // якщо треба перемалювати. Обидва викликаються в потоці робочого столу.
@@ -309,6 +323,21 @@ private:
     // Виділення рамкою на столі.
     bool icon_picked_[24] = {};
     bool band_active_ = false;
+    // Знімки екрана: що не малювати (курсор, сповіщення), вибір області, індикатор запису.
+    bool hide_cursor_ = false, no_present_ = false;
+    int sel_mode_ = 0;                  // 0 — ні, 1 — область, 2 — вікно
+    bool sel_drag_ = false;
+    int64_t sel_x0_ = 0, sel_y0_ = 0;
+    Rect sel_rect_{0, 0, 0, 0};
+    SelectDone sel_done_ = nullptr;
+    void select_mouse(bool pressed, bool released, bool right);
+    void select_finish(bool ok);
+    void select_set(const Rect& r);
+    bool rec_on_ = false;
+    uint64_t rec_start_ = 0;
+    Action rec_stop_ = nullptr;
+    int64_t rec_x_ = 0;
+    static constexpr int64_t kRecW = 92;
     int64_t band_x0_ = 0, band_y0_ = 0;
     Rect band_{0, 0, 0, 0};
     int picked_count() const { int n = 0; for (int i = 0; i < icon_count_; ++i) n += icon_picked_[i]; return n; }

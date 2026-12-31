@@ -2,6 +2,7 @@
 #include "lock.hpp"
 #include "hda.hpp"
 #include "wifi.hpp"
+#include "capture.hpp"
 #include "syscall.hpp"
 #include "smp.hpp"
 #include "process.hpp"
@@ -393,6 +394,23 @@ void dispatch_body(InterruptFrame* f) {
             r = 0;
             break;
         }
+        case SYS_SCREEN_GRAB: {
+            const int64_t x = int64_t(b), y = int64_t(c), w = int64_t(f->r10), h = int64_t(f->r8 & 0xFFFFF);
+            if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || !user_range(a, uint64_t(w * h * 4))) { r = E_BADPTR; break; }
+            if (!perms::need_cap(p->perms, perms::Screen)) { r = E_DENIED; break; }
+            const int64_t g = capture::grab(reinterpret_cast<uint32_t*>(a), x, y, w, h, (f->r8 >> 20) & 1);
+            r = g < 0 ? uint64_t(E_DENIED) : uint64_t(g);
+            break;
+        }
+        case SYS_REC_DONE: {
+            if (!perms::need_cap(p->perms, perms::Screen)) { r = E_DENIED; break; }
+            char msg[64]; int n = 0;
+            if (b && user_range(b, 1)) { const char* s = reinterpret_cast<const char*>(b); for (; n < 63 && user_range(b + uint64_t(n), 1) && s[n]; ++n) msg[n] = s[n]; }
+            msg[n] = 0;
+            capture::rec_finished(a != 0, msg);
+            r = 0;
+            break;
+        }
         case SYS_WIFI_SAVED: {
             if (!user_range(b, 33)) { r = E_BADPTR; break; }
             if (!perms::need_cap(p->perms, perms::Wifi)) { r = E_DENIED; break; }
@@ -450,7 +468,7 @@ void dispatch_body(InterruptFrame* f) {
             if (!user_range(a, b)) { r = E_BADPTR; break; }
             if (!hda::can_record()) { r = E_FAIL; break; }
             if (!perms::need_cap(p->perms, perms::Mic)) { r = E_DENIED; break; }
-            r = hda::read(reinterpret_cast<void*>(a), b, p->thread->id);
+            r = hda::read(reinterpret_cast<void*>(a), b, p->thread->id, c != 1);   // c == 1 — не чекати
             if (r == -1) r = E_FAIL;
             break;
         case SYS_AUDIO_VOLUME:

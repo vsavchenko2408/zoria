@@ -1,5 +1,6 @@
 #include "lock.hpp"
 #include "gui.hpp"
+#include "heap.hpp"
 #include "timer.hpp"
 #include "rtc.hpp"
 #include "acpi.hpp"
@@ -1253,8 +1254,20 @@ uint32_t Desktop::taskbar_signature() const {
 
 void Desktop::draw_taskbar() {
     task_sig_ = taskbar_signature();
-    const int64_t left = kTaskStart, right = snd_left() - 8;
-    wallpaper_.gradient_rect(left, 0, right - left, kTopBarH, {255, 160, 60}, {200, 70, 40});
+    const int64_t left = kTaskStart, full_right = snd_left() - 8;
+    const int64_t right = rec_on_ ? full_right - kRecW - 6 : full_right;
+    wallpaper_.gradient_rect(left, 0, full_right - left, kTopBarH, {255, 160, 60}, {200, 70, 40});
+    if (rec_on_) {                                    // червона кнопка "стоп" з часом запису
+        rec_x_ = right + 4;
+        wallpaper_.fill_rect(rec_x_, 4, kRecW, kTopBarH - 8, {170, 20, 30});
+        wallpaper_.fill_rect(rec_x_ + 8, 11, 10, 10, {255, 255, 255});
+        const uint64_t s = (timer::ticks() - rec_start_) / timer::kHz;
+        char t[12]; int n = 0;
+        if (s / 60 >= 10) t[n++] = char('0' + s / 600 % 10);
+        t[n++] = char('0' + s / 60 % 10); t[n++] = ':'; t[n++] = char('0' + s % 60 / 10); t[n++] = char('0' + s % 10); t[n] = 0;
+        wallpaper_.draw_text(uint64_t(rec_x_ + 26), 12, t, {255, 255, 255}, 1);
+        wallpaper_.draw_text(uint64_t(rec_x_ + 27), 12, t, {255, 255, 255}, 1);
+    }
     // Кнопки в порядку відкриття (нижні вікна — першими), лише відкриті або згорнуті.
     task_count_ = 0;
     for (int i = 0; i < count_; ++i) {
@@ -1284,7 +1297,7 @@ void Desktop::draw_taskbar() {
             wallpaper_.draw_text(t.x + 6, 12, label, t.w->minimized ? Color{255, 235, 215} : Color{255, 255, 255}, 1);
         }
     }
-    invalidate({left, 0, right - left, kTopBarH});
+    invalidate({left, 0, full_right - left, kTopBarH});
 }
 
 void Desktop::add(Window* w) {
@@ -1485,6 +1498,7 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
     const bool left_now = buttons & 1, left_before = buttons_ & 1;
     const bool right_pressed = (buttons & 2) && !(buttons_ & 2);
     buttons_ = buttons;
+    if (sel_mode_) { select_mouse(left_now && !left_before, !left_now && left_before, right_pressed); return; }
 
     // Колесо над значком звуку — гучність.
     if (wheel && my_ < kTopBarH && mx_ >= snd_left() && mx_ < snd_left() + kSndW && snd_wheel_) {
@@ -1538,6 +1552,10 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
             setmenu_.hover = -1;
             draw_menu_button();
             render_popup(setmenu_);
+            return;
+        }
+        if (rec_on_ && mx_ >= rec_x_ && mx_ < rec_x_ + kRecW) {          // індикатор запису — зупинити
+            if (rec_stop_ && deferred_count_ < kMaxDeferred) deferred_[deferred_count_++] = {rec_stop_, nullptr, 0};
             return;
         }
         const int64_t clock_x = lw() - 8 * 2 * 8 - 16;
@@ -1823,6 +1841,7 @@ bool Desktop::right_click() {
 void Desktop::on_second() {
     IrqGuard guard; // захист від втручання інших потоків
     draw_clock();
+    if (rec_on_) draw_taskbar();                      // час запису
     if (toast_.shown && timer::ticks() > toast_.until) hide_toast();
     if (panel_open_) render_panel();
     if (net_state_ && net_state_() != net_state_drawn_) draw_tray_network();
@@ -1832,7 +1851,15 @@ void Desktop::on_second() {
 }
 
 void Desktop::update() {
-    if (appmenu_open_) {                         // пошук у меню програм
+    if (sel_mode_) {                             // вибір області: Esc — скасувати, Enter — готово
+        int k;
+        while ((k = keyboard::get_char()) >= 0) {
+            IrqGuard g;
+            if (k == 27) select_finish(false);
+            else if (k == '\n' && sel_rect_.w) select_finish(true);
+            if (!sel_mode_) break;
+        }
+    } else if (appmenu_open_) {                         // пошук у меню програм
         int k;
         while ((k = keyboard::get_char()) >= 0) { IrqGuard g; appmenu_key(k); }
     } else if (focused_ && focused_->visible && focused_->desktop_keys()) {   // вікно ядра (форми)
@@ -2008,8 +2035,41 @@ void Desktop::compose(const Rect& area) {
                 copy_pixels(back_.row(y) + part.x, panel_buf_.row(y - m.y) + (part.x - m.x), part.w);
     }
 
+    // Вибір області для знімка: усе приглушено, вибране — як є, з рамкою; підказка вгорі.
+    if (sel_mode_) {
+        const Rect sr = sel_rect_;
+        for (int64_t y = r.y; y < r.y + r.h; ++y) {
+            uint32_t* row = back_.row(y);
+            for (int64_t x = r.x; x < r.x + r.w; ++x) {
+                const bool in = sr.w && x >= sr.x && x < sr.x + sr.w && y >= sr.y && y < sr.y + sr.h;
+                if (!in) { const uint32_t p = row[x]; row[x] = ((p >> 1) & 0x7F7F7F) + 0x101018; continue; }
+                if (x == sr.x || x == sr.x + sr.w - 1 || y == sr.y || y == sr.y + sr.h - 1) row[x] = 0xFF9A3C;
+            }
+        }
+        const char* hint = sel_mode_ == 1 ? "Drag to select an area.  Esc - cancel" : "Click a window.  Esc - cancel";
+        int64_t hl = 0; while (hint[hl]) ++hl;
+        const Rect hb{(lw() - hl * 16 - 32) / 2, kTopBarH + 12, hl * 16 + 32, 36};
+        const Rect hp = hb.intersect(r);
+        if (!hp.empty()) {
+            back_.fill_rect(uint64_t(hp.x), uint64_t(hp.y), uint64_t(hp.w), uint64_t(hp.h), {40, 36, 60});
+            if (hp.y <= hb.y + 10 && hp.y + hp.h >= hb.y + 26) back_.draw_text(uint64_t(hb.x + 16), uint64_t(hb.y + 10), hint, {255, 255, 255}, 2);
+        }
+        if (sr.w && sel_mode_ == 1) {                         // розмір під рамкою
+            char t[24]; int n = 0;
+            auto num = [&](int64_t v) { char d[12]; int k = 0; do { d[k++] = char('0' + v % 10); v /= 10; } while (v); while (k) t[n++] = d[--k]; };
+            num(sr.w); t[n++] = ' '; t[n++] = 'x'; t[n++] = ' '; num(sr.h); t[n] = 0;
+            const int64_t ty = sr.y + sr.h + 4 < lh() - 12 ? sr.y + sr.h + 4 : sr.y - 14;
+            const Rect tb{sr.x, ty, n * 8 + 8, 12};
+            const Rect tp = tb.intersect(r);
+            if (!tp.empty()) {
+                back_.fill_rect(uint64_t(tp.x), uint64_t(tp.y), uint64_t(tp.w), uint64_t(tp.h), {40, 36, 60});
+                if (tp.y <= tb.y + 2 && tp.y + tp.h >= tb.y + 10) back_.draw_text(uint64_t(tb.x + 4), uint64_t(tb.y + 2), t, {255, 220, 180}, 1);
+            }
+        }
+    }
+
     // 4. Сповіщення.
-    if (toast_.shown) {
+    if (toast_.shown && !hide_cursor_) {
         const Rect t = toast_rect();
         const Rect part = t.intersect(r);
         if (!part.empty())
@@ -2018,7 +2078,7 @@ void Desktop::compose(const Rect& area) {
     }
 
     // 5. Курсор поверх усього.
-    for (int cy = 0; cy < kCursorH; ++cy) {
+    for (int cy = 0; cy < kCursorH && !hide_cursor_; ++cy) {
         const int64_t y = my_ + cy;
         if (y < r.y || y >= r.y + r.h) continue;
         for (int cx = 0; cx < kCursorW; ++cx) {
@@ -2031,7 +2091,121 @@ void Desktop::compose(const Rect& area) {
     }
 
     // 5. Готовий прямокутник — на екран.
-    present(r);
+    if (!no_present_) present(r);
+}
+
+// ---- Знімки екрана -----------------------------------------------------------------------
+bool Desktop::capture(Rect r, bool pointer, uint32_t* out) {
+    IrqGuard guard;
+    const Rect c = r.intersect({0, 0, lw(), lh()});
+    if (c.empty() || c.w != r.w || c.h != r.h) return false;
+    // Зібрати кадр наново без курсора й сповіщень (на екран не виводимо), скопіювати, повернути як було.
+    no_present_ = true;
+    hide_cursor_ = !pointer;
+    const int saved_sel = sel_mode_;
+    sel_mode_ = 0;
+    compose(c);
+    for (int64_t y = 0; y < c.h; ++y) copy_pixels(out + y * c.w, back_.row(c.y + y) + c.x, uint64_t(c.w));
+    hide_cursor_ = false;
+    sel_mode_ = saved_sel;
+    compose(c);
+    no_present_ = false;
+    return true;
+}
+
+Rect Desktop::physical(Rect r) const {
+    if (scale_ == 100) return r;
+    const int64_t sw = int64_t(screen_->width()), sh = int64_t(screen_->height());
+    int64_t x0 = r.x * scale_ / 100, y0 = r.y * scale_ / 100;
+    int64_t x1 = (r.x + r.w) * scale_ / 100, y1 = (r.y + r.h) * scale_ / 100;
+    if (x1 > sw) x1 = sw;
+    if (y1 > sh) y1 = sh;
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+bool Desktop::capture_physical(Rect r, bool pointer, uint32_t* out) {
+    if (scale_ == 100) return capture(r, pointer, out);
+    const uint64_t sw = screen_->width(), sh = screen_->height();
+    auto* full = static_cast<uint32_t*>(heap::alloc(sw * sh * 4));
+    if (!full) return false;
+    IrqGuard guard;
+    const Rect c = r.intersect({0, 0, lw(), lh()});
+    if (c.empty()) { heap::free(full); return false; }
+    no_present_ = true;
+    hide_cursor_ = !pointer;
+    const int saved_sel = sel_mode_;
+    sel_mode_ = 0;
+    compose(c);
+    Framebuffer* real = screen_;
+    Framebuffer tmp(full, sw, sh, sw * 4);
+    screen_ = &tmp;
+    present(c);                                       // масштабуємо так само, як на екран
+    screen_ = real;
+    const Rect p = physical(c);
+    for (int64_t y = 0; y < p.h; ++y) copy_pixels(out + y * p.w, full + (p.y + y) * int64_t(sw) + p.x, uint64_t(p.w));
+    hide_cursor_ = false;
+    sel_mode_ = saved_sel;
+    compose(c);
+    no_present_ = false;
+    heap::free(full);
+    return true;
+}
+
+void Desktop::select_set(const Rect& r) {
+    IrqGuard guard;
+    if (sel_rect_.w) invalidate(sel_rect_.intersect({0, 0, lw(), lh()}));
+    // і підпис з розміром під рамкою
+    if (sel_rect_.w) invalidate({sel_rect_.x, sel_rect_.y - 16, 200, sel_rect_.h + 34});
+    sel_rect_ = r;
+    if (r.w) { invalidate(r.intersect({0, 0, lw(), lh()})); invalidate({r.x, r.y - 16, 200, r.h + 34}); }
+}
+
+void Desktop::begin_select(int mode, SelectDone done) {
+    IrqGuard guard;
+    sel_mode_ = mode;
+    sel_done_ = done;
+    sel_drag_ = false;
+    sel_rect_ = {0, 0, 0, 0};
+    close_popup(menu_); close_popup(netpop_); close_popup(setmenu_); close_popup(ctx_);
+    if (appmenu_open_) close_appmenu();
+    while (keyboard::get_char() >= 0) {}
+    invalidate({0, 0, lw(), lh()});
+}
+
+void Desktop::select_finish(bool ok) {
+    const Rect r = sel_rect_;
+    const SelectDone done = sel_done_;
+    sel_mode_ = 0;
+    sel_done_ = nullptr;
+    sel_rect_ = {0, 0, 0, 0};
+    invalidate({0, 0, lw(), lh()});
+    if (done) { compose({0, 0, lw(), lh()}); done(r, ok && r.w > 0 && r.h > 0); }
+}
+
+void Desktop::select_mouse(bool pressed, bool released, bool right) {
+    if (right) { select_finish(false); return; }
+    if (sel_mode_ == 2) {                                   // вікно під курсором
+        Window* w = my_ >= kTopBarH ? window_at(mx_, my_) : nullptr;
+        const Rect f = w ? w->frame().intersect({0, 0, lw(), lh()}) : Rect{0, 0, 0, 0};
+        if (f.x != sel_rect_.x || f.y != sel_rect_.y || f.w != sel_rect_.w || f.h != sel_rect_.h) select_set(f);
+        if (pressed && w) { raise(w); select_finish(true); }
+        return;
+    }
+    if (pressed) { sel_drag_ = true; sel_x0_ = mx_; sel_y0_ = my_; select_set({mx_, my_, 1, 1}); return; }
+    if (sel_drag_) {
+        const int64_t x0 = min64(sel_x0_, mx_), y0 = min64(sel_y0_, my_);
+        const Rect nr{x0, y0, max64(sel_x0_, mx_) - x0 + 1, max64(sel_y0_, my_) - y0 + 1};
+        if (nr.x != sel_rect_.x || nr.y != sel_rect_.y || nr.w != sel_rect_.w || nr.h != sel_rect_.h) select_set(nr);
+        if (released) { sel_drag_ = false; if (sel_rect_.w < 8 || sel_rect_.h < 8) sel_rect_ = {0, 0, 0, 0}; select_finish(sel_rect_.w > 0); }
+    }
+}
+
+void Desktop::set_recording(bool on, Action stop) {
+    IrqGuard guard;
+    rec_on_ = on;
+    rec_stop_ = stop;
+    rec_start_ = timer::ticks();
+    draw_taskbar();
 }
 
 } // namespace gui

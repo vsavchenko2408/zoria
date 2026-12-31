@@ -20,7 +20,7 @@ void beep(int hz, int ms);            // тон (синус) — для пере
 
 // Мікрофон: записане (48 кГц, 16 біт, стерео). Перший виклик вмикає запис; чекає до секунди.
 // Якщо 2 с ніхто не читає — мікрофон вимикається сам.
-int64_t read(void* data, uint64_t len, uint32_t owner);
+int64_t read(void* data, uint64_t len, uint32_t owner, bool wait = true);   // wait=false — лише що вже є
 void stop_recording(uint32_t owner);
 bool can_record();
 bool muted();

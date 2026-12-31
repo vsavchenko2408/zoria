@@ -7,6 +7,7 @@
 #   rw:/тека     — читати й змінювати файли в теці
 #   /usb*, /sd*, /hd* — "*" у кінці: усі теки, що так починаються (флешки, SD-картки, диски)
 #   mic          — запис з мікрофона
+#   screen       — кадри екрана (лише під час запису, який ви почали з панелі знімків)
 # Чого тут немає — програма попросить, і Zoria запитає вас у вікні.
 # Тека налаштувань /hdXpY/zoria (там і ключ Wi-Fi) недоступна жодній програмі.
 
@@ -22,3 +23,4 @@ zcc       read:/initrd  rw:/home  rw:/usb*  rw:/sd*  rw:/hd*
 edit      spawn  rw:/home  rw:/usb*  rw:/sd*  rw:/hd*  read:/initrd
 play      read:/home  read:/usb*  read:/sd*  read:/hd*  read:/initrd
 rec       mic  rw:/home  rw:/usb*  rw:/hd*  rw:/sd*
+screenrec screen  mic  rw:/home/Videos
