@@ -189,6 +189,12 @@ public:
     void flush_all();          // перемалювати весь екран негайно
     void redraw_all();         // перемалювати все на наступному кадрі (можна з інших потоків)
     void resize_screen(uint64_t w, uint64_t h);   // інша роздільність екрана (той самий кадр у пам'яті)
+    // Розширений робочий стіл: вбудований екран pw x ph ліворуч, монітор ew x eh праворуч (ew = 0 — лише екран).
+    void set_layout(int64_t pw, int64_t ph, int64_t ew, int64_t eh);
+    bool extended() const { return lay_ew_ > 0; }
+    int64_t bar_w() const { return lay_pw_ ? lay_pw_ * 100 / scale_ : lw(); }   // логічна ширина вбудованого екрана (верхня панель, трей)
+    int64_t bar_h() const { return lay_ph_ ? lay_ph_ * 100 / scale_ : lh(); }
+    Rect monitor_work(const Rect& f) const;        // робоча область монітора, на якому вікно (для "розгорнути")
     bool grab_shadow(const Rect& phys, uint32_t* out);   // запис відео: фізичні пікселі екрана з курсором
 
 private:
@@ -266,7 +272,10 @@ private:
     uint32_t* shadow_ = nullptr;       // фізичний кадр у звичайній пам'яті: з нього копіюємо на екран і в запис відео
     void copy_shadow(const Rect& p, uint32_t* out, int64_t pitch, int64_t ow, int64_t oh, int64_t ox, int64_t oy);
     void scale_shadow(Rect p, uint32_t* out, int64_t pitch, int64_t ow, int64_t oh);   // дзеркало на монітор іншого розміру (процесором)
-    int64_t ext_last_w_ = 0, ext_last_h_ = 0;     // буфер знімка у фізичних пікселях (запис відео)   // справжній екран (screen_ буває тимчасовим буфером знімка)
+    int64_t ext_last_w_ = 0, ext_last_h_ = 0;
+    int64_t lay_pw_ = 0, lay_ph_ = 0, lay_ew_ = 0, lay_eh_ = 0;   // фізичні розміри екранів у розширеному режимі
+    void* panel_row0_ = nullptr;         // справжній кадр панелі (відеопам'ять) і його крок
+    uint64_t panel_pitch_ = 0;     // буфер знімка у фізичних пікселях (запис відео)   // справжній екран (screen_ буває тимчасовим буфером знімка)
     Rect prev_{0, 0, 0, 0};            // що змінилось у попередньому кадрі (для подвійного буфера)
     Rect phys_cover(const Rect& r) const;
     void present_to(uint32_t* out, int64_t pitch, int64_t ow, int64_t oh, int64_t ox, int64_t oy, const Rect& r);

@@ -576,6 +576,8 @@ template <int W> void gpu_toggle() {
     if (W == 0) o.vsync = !o.vsync;
     if (W == 1) o.blitter = !o.blitter;
     if (W == 2) o.mirror = !o.mirror;
+    if (W == 3) o.extend = false;
+    if (W == 4) o.extend = true;
     gpu::set_options(o);
     desktop_save();
     settings_changed();
@@ -690,12 +692,18 @@ void SettingsWindow::refresh() {
             c.draw_text(B + 180, y + 12, t.c_str(), dim, 1);
         }
         y += 40;
+        if (e.connected) {                                     // як показувати: дублювати екран чи розширити стіл праворуч
+            button(B, y, 100, 32, "Mirror", !go.extend, gpu_toggle<3>);
+            button(B + 106, y, 100, 32, "Extend", go.extend, gpu_toggle<4>);
+            c.draw_text(B + 218, y + 12, go.extend ? "monitor is to the right of the screen" : "same picture on both", dim, 1);
+            y += 40;
+        }
         g_em_n = e.connected ? gpu::ext_modes(g_em, 8) : 0;
         for (int i = 0; i < g_em_n; ++i) {
             Text t; t << uint64_t(g_em[i].w) << "x" << uint64_t(g_em[i].h);
             button(B + (i % 4) * 106, y + (i / 4) * 38, 100, 32, t.c_str(), e.on && g_em[i].w == e.w && g_em[i].h == e.h, kExtBtn[i]);
         }
-        if (g_em_n) { y += ((g_em_n + 3) / 4) * 38; c.draw_text(B, y, "Picture is scaled to fit the monitor by the 3D engine (when on).", dim, 1); y += 20; }
+        if (g_em_n) { y += ((g_em_n + 3) / 4) * 38; c.draw_text(B, y, go.extend ? "The monitor shows its own part of the desktop." : "Picture is scaled to fit the monitor.", dim, 1); y += 20; }
         y += 8;
         heading(y + 8, "No tearing");
         button(B, y, 72, 32, go.vsync ? "On" : "Off", go.vsync, gpu_toggle<0>);
@@ -1891,7 +1899,7 @@ void desktop_save() {
     capture::settings_text(cap_line, sizeof(cap_line));
     k << cap_line;
     const gpu::Options go = gpu::options();                    // gpu=vsync,блітер,дзеркало
-    k << "gpu=" << uint64_t(go.vsync) << "," << uint64_t(go.blitter) << "," << uint64_t(go.mirror) << "\n";
+    k << "gpu=" << uint64_t(go.vsync) << "," << uint64_t(go.blitter) << "," << uint64_t(go.mirror) << "," << uint64_t(go.extend) << "\n";
     if (gpu::active()) {                                       // disp=вбудований Ш,В,монітор Ш,В
         const gpu::Mode pm = gpu::panel_target();
         int ew, eh; gpu::ext_wanted(ew, eh);
@@ -1936,6 +1944,7 @@ void desktop_load() {
         if ((i == 0 || text[i - 1] == '\n') && text[i] == 'g' && text[i + 1] == 'p' && text[i + 2] == 'u' && text[i + 3] == '=') {
             gpu::Options o;
             o.vsync = text[i + 4] != '0'; o.blitter = text[i + 6] != '0'; o.mirror = text[i + 8] != '0';
+            o.extend = i + 10 < n && text[i + 9] == ',' && text[i + 10] == '1';
             gpu::set_options(o);
         }
     for (int64_t i = 0; i + 5 < n; ++i)                  // disp=1280,800,1920,1080

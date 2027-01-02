@@ -985,6 +985,7 @@ bool ext_on_locked(const Timing& t, const Port& port) {
 
 void mirror_full() {   // увесь поточний кадр — на монітор
     if (!S.ext_on) return;
+    if (S.opt.extend) { gui::desktop.redraw_all(); return; }  // розширений стіл: монітор малює сам робочий стіл
     if (S.r3d && S.opt.blitter && gpu3d_scale_to_ext()) return;   // 3D-рушій: розтягнути на весь монітор
     if (S.ext_w != int(S.w) || S.ext_h != int(S.h)) { gui::desktop.redraw_all(); return; }   // процесор розтягне при малюванні
     const int64_t sx = S.ext_ox < 0 ? -S.ext_ox : 0, sy = S.ext_oy < 0 ? -S.ext_oy : 0;
@@ -1018,6 +1019,12 @@ void notify_mode(const char* title) {
     gui::desktop.notify(title, msg);
 }
 
+// Розкласти робочий стіл: лише екран, дзеркало (теж лише екран) або екран + монітор праворуч.
+void apply_layout() {
+    const bool ext = S.opt.extend && S.ext_on;
+    gui::desktop.set_layout(int64_t(S.w), int64_t(S.h), ext ? S.ext_w : 0, ext ? S.ext_h : 0);
+}
+
 // Привести зовнішній вихід у відповідність: який роз'єм, який режим, чи ввімкнено.
 void apply_external() {
     int port = -1;
@@ -1041,7 +1048,8 @@ void apply_external() {
         if (!want && !S.ext_on) X.port = port;
         S.ext_connected = port >= 0;
     }
-    if (on) notify_mode("External monitor");
+    if (on || off || gui::desktop.extended() != (S.opt.extend && S.ext_on)) apply_layout();
+    if (on) notify_mode(S.opt.extend ? "Monitor: extended desktop" : "Monitor: mirror");
     else if (off && port < 0) gui::desktop.notify("External monitor", "Disconnected.");
     else if (failed) gui::desktop.notify("External monitor", "Found, but this mode could not be set.");
 }
@@ -1133,8 +1141,8 @@ void panel_thread(void*) {
     }
     if (ok) {
         S.w = uint64_t(g_panel_w); S.h = uint64_t(g_panel_h);
-        gui::desktop.resize_screen(uint64_t(g_panel_w), uint64_t(g_panel_h));
-        if (S.ext_on) {                                       // дзеркало — перецентрувати
+        apply_layout();
+        if (S.ext_on && !S.opt.extend) {                                       // дзеркало — перецентрувати
             IrqGuard guard;
             S.ext_ox = (int64_t(S.ext_w) - int64_t(S.w)) / 2;
             S.ext_oy = (int64_t(S.ext_h) - int64_t(S.h)) / 2;
@@ -1267,6 +1275,7 @@ void r3_build_batch(int which, uint32_t surf_dst, uint32_t surf_src, uint32_t ds
         8u << VE1_DESTINATION_ELEMENT_OFFSET_SHIFT);
     out(GEN4_3DSTATE_PIPELINED_POINTERS | (7 - 2));
     out(R_VS); out(GEN4_GS_DISABLE); out(GEN4_CLIP_DISABLE); out(R_SF); out(R_WM); out(R_CC);
+    while (n & 3) out(MI_NOOP);                               // URB_FENCE не може перетинати межу 64 байтів (IGT вирівнює на 16)
     {   // URB: 32 записи VS по 1, 64 записи SF по 2 (g4x: усього 384)
         const uint32_t vs_end = 32 * 1, gs_end = vs_end, cl_end = gs_end, sf_end = cl_end + 64 * 2, cs_end = sf_end;
         out(GEN4_URB_FENCE | UF0_CS_REALLOC | UF0_SF_REALLOC | UF0_CLIP_REALLOC | UF0_GS_REALLOC | UF0_VS_REALLOC | (3 - 2));
@@ -1318,7 +1327,7 @@ void r3_states() {
     wm.wm3.dispatch_grf_start_reg = 3;
     wm.wm4.sampler_state_pointer = R_SAMPLER >> 5;
     wm.wm4.sampler_count = 1;
-    wm.wm5.max_threads = 50;                                  // g4x
+    wm.wm5.max_threads = 50 - 1;                              // g4x: 50 потоків (поле — кількість мінус один, як у SNA)
     wm.wm5.thread_dispatch_enable = 1;
     wm.wm5.enable_16_pix = 1;
     wm.wm5.early_depth_test = 1;
@@ -1618,7 +1627,7 @@ void start_hotplug_thread() { if (S.ready) sched::spawn("monitor", hotplug_threa
 
 Options options() { return S.opt; }
 void set_options(const Options& o) {
-    bool redraw = false, detect = false;
+    bool redraw = false, detect = false, layout = false;
     {
         IrqGuard guard;
         if (o.vsync != S.opt.vsync && !o.vsync && S.ready) {  // повернутися на кадр 0
@@ -1627,8 +1636,14 @@ void set_options(const Options& o) {
             redraw = true;
         }
         if (o.vsync && !S.opt.vsync) redraw = true;
-        if (o.mirror != S.opt.mirror) { detect = true; if (!o.mirror) ext_off_locked(); }
+        if (o.mirror != S.opt.mirror) { detect = true; if (!o.mirror) { ext_off_locked(); layout = true; } }
+        if (o.extend != S.opt.extend) layout = true;
         S.opt = o;
+    }
+    if (layout) {
+        if (S.ext_on && S.blt) blt_fill_rect(S.ext_surf, S.ext_pitch, 0, 0, S.ext_w, S.ext_h, 0);
+        apply_layout();
+        if (!S.opt.extend) mirror_full();
     }
     if (redraw) gui::desktop.redraw_all();
     if (detect) detect_now();
@@ -1685,8 +1700,8 @@ void report() {
     console.print("  external ");
     console.print(port_name(X.port)).print(": ");
     if (S.ext_on) console.print(S.ext_name[0] ? S.ext_name : "monitor").print(" ").dec(uint64_t(S.ext_w)).print('x').dec(uint64_t(S.ext_h))
-                      .print(" @ ").dec(uint64_t(S.ext_hz)).print(" Hz, mirror")
-                      .print(S.ext_w == int(S.w) && S.ext_h == int(S.h) ? "\n" : S.r3d ? ", scaled by 3D\n" : ", scaled by CPU\n");
+                      .print(" @ ").dec(uint64_t(S.ext_hz)).print(" Hz, ")
+                      .print(S.opt.extend ? "extended desktop\n" : S.ext_w == int(S.w) && S.ext_h == int(S.h) ? "mirror\n" : S.r3d ? "mirror, scaled by 3D\n" : "mirror, scaled by CPU\n");
     else console.print(S.ext_connected ? "connected, off\n" : "not connected\n");
 }
 

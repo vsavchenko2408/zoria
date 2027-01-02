@@ -128,6 +128,8 @@ void Window::mark_dirty(Rect r) {
 void Desktop::init(Framebuffer* screen, const char* title) {
     screen_ = screen;
     primary_ = screen;
+    panel_row0_ = screen->row(0);
+    panel_pitch_ = screen->pitch_pixels();
     shadow_ = static_cast<uint32_t*>(heap::alloc(screen->width() * screen->height() * 4));   // тіньовий кадр (ОЗП)
     back_ = make_buffer(screen->width(), screen->height());
     wallpaper_ = make_buffer(screen->width(), screen->height());
@@ -400,7 +402,7 @@ void Desktop::place_icon(const char* id) {
     IrqGuard guard;
     const int app = app_index(id);
     if (app < 0 || icon_of_app(app) >= 0 || icon_count_ >= 24) return;
-    const int rows = int((lh() - kTopBarH - 24) / kIconCellH);
+    const int rows = int((bar_h() - kTopBarH - 24) / kIconCellH);
     for (int c = 0; c < 12; ++c)
         for (int r = 0; r < (rows > 0 ? rows : 1); ++r)
             if (icon_cell_free(c, r, -1)) {
@@ -661,8 +663,8 @@ void Desktop::add_settings_item(const char* label, Icon icon, Action action) {
 
 Rect Desktop::appmenu_rect() const {
     int64_t h = appmenu_h_, w = appmenu_w_;
-    if (h > lh() - kTopBarH - 4) h = lh() - kTopBarH - 4;
-    if (w > lw() - 8) w = lw() - 8;
+    if (h > bar_h() - kTopBarH - 4) h = bar_h() - kTopBarH - 4;
+    if (w > bar_w() - 8) w = bar_w() - 8;
     return {4, kTopBarH, w, h};
 }
 
@@ -781,8 +783,8 @@ bool Desktop::appmenu_mouse(bool pressed, bool released, bool left_down) {
         int64_t w = mx_ - before.x + 6, h = my_ - before.y + 6;
         if (w < 480) w = 480;
         if (h < 320) h = 320;
-        if (w > lw() - 8) w = lw() - 8;
-        if (h > lh() - kTopBarH - 4) h = lh() - kTopBarH - 4;
+        if (w > bar_w() - 8) w = bar_w() - 8;
+        if (h > bar_h() - kTopBarH - 4) h = bar_h() - kTopBarH - 4;
         if (w != appmenu_w_ || h != appmenu_h_) {
             appmenu_w_ = w; appmenu_h_ = h;
             invalidate(before);
@@ -868,7 +870,7 @@ void Desktop::appmenu_key(int k) {
 }
 
 void Desktop::draw_background() {
-    const int64_t w = wallpaper_.width(), h = wallpaper_.height();
+    const int64_t w = bar_w(), h = bar_h();
     // Значки, що не влазять на (зменшений) стіл, — у вільні клітинки, які видно.
     const int rows = int((h - kTopBarH - 24) / kIconCellH) > 0 ? int((h - kTopBarH - 24) / kIconCellH) : 1;
     const int cols = int((w - 16) / kIconCellW) > 0 ? int((w - 16) / kIconCellW) : 1;
@@ -903,7 +905,7 @@ void Desktop::draw_clock() {
     two_digits(text, t.hour);
     two_digits(text + 3, t.minute);
     two_digits(text + 6, t.second);
-    const int64_t x = int64_t(wallpaper_.width()) - 8 * 2 * 8 - 16;
+    const int64_t x = bar_w() - 8 * 2 * 8 - 16;
     wallpaper_.gradient_rect(x - 4, 0, 8 * 2 * 8 + 8, kTopBarH, {255, 160, 60}, {200, 70, 40});
     wallpaper_.draw_text(x, 8, text, {255, 255, 255}, 2);
     invalidate({x - 4, 0, 8 * 2 * 8 + 8, kTopBarH});
@@ -1088,12 +1090,12 @@ void Desktop::open_network_popup() {
 // ---- Панелі трею (батарея, годинник) -------------------------------------------------------
 Rect Desktop::panel_rect() const {
     const TrayPanel& p = panels_[panel_open_];
-    int64_t x = lw() - p.w - 6;
+    int64_t x = bar_w() - p.w - 6;
     if (panel_open_ == 3) x = snd_left() + kSndW - p.w;   // під значком звуку
     if (panel_open_ == 1) {                       // під значком батареї
-        const int64_t bx = lw() - 8 * 2 * 8 - 16 - 150;
+        const int64_t bx = bar_w() - 8 * 2 * 8 - 16 - 150;
         x = bx + 140 - p.w;
-        if (x + p.w > lw() - 6) x = lw() - 6 - p.w;
+        if (x + p.w > bar_w() - 6) x = bar_w() - 6 - p.w;
     }
     if (x < 0) x = 0;
     return {x, kTopBarH, p.w, p.h};
@@ -1164,7 +1166,7 @@ void Desktop::notify(const char* title, const char* text, ActionArg click, int a
 
 Rect Desktop::toast_rect() const {
     const int64_t w = 380, h = 66;
-    return {lw() - w - 12, lh() - h - 12, w, h};
+    return {bar_w() - w - 12, bar_h() - h - 12, w, h};
 }
 
 void Desktop::render_toast() {
@@ -1191,7 +1193,7 @@ void Desktop::hide_toast() {
 
 // ---- Панель програм і трей --------------------------------------------------------------
 int64_t Desktop::tray_left() const {
-    const int64_t clock_x = int64_t(wallpaper_.width()) - 8 * 2 * 8 - 16;
+    const int64_t clock_x = bar_w() - 8 * 2 * 8 - 16;
     return clock_x - 4 - bat_w_ - kNetIconW - 2;
 }
 
@@ -1376,7 +1378,35 @@ void Desktop::remove(Window* w) {
     invalidate(w->frame());
 }
 
-Rect Desktop::screen_rect() const { return {0, kTopBarH, lw(), lh() - kTopBarH}; }
+Rect Desktop::screen_rect() const { return {0, kTopBarH, bar_w(), bar_h() - kTopBarH}; }
+
+Rect Desktop::monitor_work(const Rect& f) const {
+    if (extended() && f.x + f.w / 2 >= bar_w())               // центр вікна на моніторі праворуч
+        return {bar_w(), kTopBarH, lw() - bar_w(), lay_eh_ * 100 / scale_ - kTopBarH};
+    return screen_rect();
+}
+
+void Desktop::set_layout(int64_t pw, int64_t ph, int64_t ew, int64_t eh) {
+    {
+        IrqGuard guard;
+        lay_pw_ = ew > 0 ? pw : 0; lay_ph_ = ew > 0 ? ph : 0;
+        lay_ew_ = ew > 0 ? ew : 0; lay_eh_ = ew > 0 ? eh : 0;
+        ext_last_w_ = ext_last_h_ = 0;
+    }
+    const int64_t W = pw + (ew > 0 ? ew : 0), H = ew > 0 && eh > ph ? eh : ph;
+    resize_screen(uint64_t(W), uint64_t(H));
+    // Вікна, що лишились за межами (монітор відключили), — назад на екран.
+    IrqGuard guard;
+    for (int i = 0; i < count_; ++i) {
+        Window* w = windows_[i];
+        const Rect f = w->frame();
+        int64_t x = f.x, y = f.y;
+        if (x + 40 > lw()) x = lw() - f.w > 0 ? lw() - f.w : 0;
+        if (y + 20 > lh()) y = lh() - f.h > kTopBarH ? lh() - f.h : kTopBarH;
+        if (x != f.x || y != f.y) w->move_to(x, y);
+    }
+    redraw_all();
+}
 
 // ---- Масштаб інтерфейсу -------------------------------------------------------------------
 // Кожен піксель екрана накриває шматок логічного зображення завдовжки L/P пікселів;
@@ -1419,10 +1449,11 @@ void Desktop::build_scale_taps() {
 void Desktop::resize_screen(uint64_t w, uint64_t h) {
     {
         IrqGuard guard;
-        const uint64_t pitch_bytes = primary_->pitch_pixels() * 4;
-        *primary_ = Framebuffer(primary_->row(0), w, h, pitch_bytes);
         heap::free(shadow_);
         shadow_ = static_cast<uint32_t*>(heap::alloc(w * h * 4));
+        // Кадр ширший за рядок панелі (розширений стіл) — "екраном" стає тіньовий кадр; на залізо копіює present.
+        if (w <= panel_pitch_) *primary_ = Framebuffer(panel_row0_, w, h, panel_pitch_ * 4);
+        else *primary_ = Framebuffer(shadow_, w, h, w * 4);
         if (cap_full_) { heap::free(cap_full_); cap_full_ = nullptr; }
         prev_ = {0, 0, 0, 0};
         if (pmx_ >= int64_t(w)) pmx_ = int64_t(w) - 1;
@@ -1600,7 +1631,9 @@ void Desktop::present(const Rect& r) {
     // 1. Масштабуємо в тіньовий кадр у звичайній пам'яті (його ж бере запис відео).
     present_to(shadow_, sw, sw, sh, 0, 0, r);
     const Rect p = phys_cover(r);
-    if (!gpu::active()) { copy_shadow(p, screen_->row(0), pitch, sw, sh, 0, 0); return; }
+    const int64_t ppitch = int64_t(panel_pitch_);             // крок рядка справжнього кадру панелі
+    const int64_t pw = lay_ew_ ? lay_pw_ : sw, ph = lay_ew_ ? lay_ph_ : sh;   // частина кадру, що на вбудованому екрані
+    if (!gpu::active()) { copy_shadow(p, static_cast<uint32_t*>(panel_row0_), ppitch, pw, ph, 0, 0); return; }
     if (gpu::busy()) return;                                  // перемикання режиму: лише тіньовий кадр, потім перемалюємо все
     // 2. Відеокарта: у невидимий кадр (або видимий, якщо без подвійного буфера) — лише копіювання.
     gpu::wait_flip(false);                                    // попередній кадр ще не показано — дочекатися
@@ -1608,13 +1641,16 @@ void Desktop::present(const Rect& r) {
     const bool dbl = gpu::double_buffered();
     if (dbl && prev_.w > 0) {
         // У невидимому кадрі бракує змін попереднього кадру: блітером із видимого, інакше — з тіньового.
-        const Rect pp = phys_cover(prev_);
-        if (!gpu::blt_copy_front_to_back({pp.x, pp.y, pp.w, pp.h})) copy_shadow(pp, target, pitch, sw, sh, 0, 0);
+        const Rect pp = phys_cover(prev_).intersect({0, 0, pw, ph});
+        if (pp.w > 0 && pp.h > 0 && !gpu::blt_copy_front_to_back({pp.x, pp.y, pp.w, pp.h})) copy_shadow(pp, target, ppitch, pw, ph, 0, 0);
     }
-    copy_shadow(p, target, pitch, sw, sh, 0, 0);
+    copy_shadow(p, target, ppitch, pw, ph, 0, 0);
     // 3. Дзеркало на зовнішній монітор.
     void* ep; int64_t ew, eh, epitch, ox, oy;
-    if (gpu::ext_fb(ep, ew, eh, epitch, ox, oy)) {
+    if (lay_ew_) {                                            // розширений стіл: права частина кадру — на монітор, 1:1
+        if (gpu::ext_fb(ep, ew, eh, epitch, ox, oy) && ew == lay_ew_ && eh == lay_eh_)
+            copy_shadow(p, static_cast<uint32_t*>(ep), epitch / 4, ew, eh, -lay_pw_, 0);
+    } else if (gpu::ext_fb(ep, ew, eh, epitch, ox, oy)) {
         if (ew != sw || eh != sh) {                           // інший розмір — розтягнути (3D-рушієм або процесором)
             if (!gpu::blt_mirror({p.x, p.y, p.w, p.h}, true)) scale_shadow(p, static_cast<uint32_t*>(ep), epitch / 4, ew, eh);
             else ext_last_w_ = ew, ext_last_h_ = eh;
@@ -1666,6 +1702,10 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
     const Rect old_cursor{mx_, my_, kCursorW, kCursorH};
     pmx_ = max64(0, min64(int64_t(screen_->width()) - 1, pmx_ + dx));
     pmy_ = max64(0, min64(int64_t(screen_->height()) - 1, pmy_ + dy));
+    if (lay_ew_) {                                            // не заходити в невидиму частину (екрани різної висоти)
+        if (pmx_ < lay_pw_ && pmy_ >= lay_ph_) pmy_ = lay_ph_ - 1;
+        if (pmx_ >= lay_pw_ && pmy_ >= lay_eh_) pmy_ = lay_eh_ - 1;
+    }
     mx_ = pmx_ * 100 / scale_;
     my_ = pmy_ * 100 / scale_;
     invalidate(old_cursor);
@@ -1706,7 +1746,7 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
                 deferred_[deferred_count_++] = {nullptr, panel_click_trampoline, int((mx_ - pr.x) | ((my_ - pr.y) << 16))};
             return;
         }
-        const int64_t cx = lw() - 8 * 2 * 8 - 16;
+        const int64_t cx = bar_w() - 8 * 2 * 8 - 16;
         const bool on_icon = my_ < kTopBarH && (mx_ >= cx - 4 - bat_w_ || (mx_ >= snd_left() && mx_ < snd_left() + kSndW));   // клік по тому ж значку обробимо нижче
         if (!on_icon) { close_panel(); if (my_ >= kTopBarH) return; }
     }
@@ -1734,7 +1774,7 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
             if (rec_stop_ && deferred_count_ < kMaxDeferred) deferred_[deferred_count_++] = {rec_stop_, nullptr, 0};
             return;
         }
-        const int64_t clock_x = lw() - 8 * 2 * 8 - 16;
+        const int64_t clock_x = bar_w() - 8 * 2 * 8 - 16;
         if (mx_ >= clock_x - 4) { open_panel(2); return; }              // годинник
         if (bat_w_ && mx_ >= clock_x - 4 - bat_w_ && mx_ < clock_x - 4) { open_panel(1); return; }   // батарея
         const int64_t ll = lang_left();
@@ -1808,7 +1848,7 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
         if (icon_press_ >= 0) {                          // відпустили значок
             if (icon_dragging_) {
                 const int col = int((mx_ - 16) / kIconCellW), row = int((my_ - kTopBarH - 16) / kIconCellH);
-                const int rows = int((lh() - kTopBarH - 24) / kIconCellH);
+                const int rows = int((bar_h() - kTopBarH - 24) / kIconCellH);
                 const Rect old = icon_cell(icon_press_);
                 invalidate(old);
                 if (icon_picked_[icon_press_] && picked_count() > 1) {   // уся виділена група — на той самий зсув
@@ -2071,7 +2111,7 @@ void Desktop::update() {
                 w->maximized = false;
             } else {
                 w->restore_frame = before;
-                const Rect a = screen_rect();
+                const Rect a = monitor_work(before);
                 w->move_to(a.x, a.y);
                 w->resize(a.w - 2 * Window::kBorder, a.h - Window::kTitleH - Window::kBorder);
                 w->maximized = true;
@@ -2225,7 +2265,7 @@ void Desktop::compose(const Rect& area) {
         }
         const char* hint = sel_mode_ == 1 ? "Drag to select an area.  Esc - cancel" : "Click a window.  Esc - cancel";
         int64_t hl = 0; while (hint[hl]) ++hl;
-        const Rect hb{(lw() - hl * 16 - 32) / 2, kTopBarH + 12, hl * 16 + 32, 36};
+        const Rect hb{(bar_w() - hl * 16 - 32) / 2, kTopBarH + 12, hl * 16 + 32, 36};
         const Rect hp = hb.intersect(r);
         if (!hp.empty()) {
             back_.fill_rect(uint64_t(hp.x), uint64_t(hp.y), uint64_t(hp.w), uint64_t(hp.h), {40, 36, 60});

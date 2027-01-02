@@ -89,7 +89,7 @@ bool busy();                           // іде перемикання режи
 void start_hotplug_thread();
 
 // Налаштування (Settings -> Display), зберігаються в конфігурації робочого столу.
-struct Options { bool vsync = true, blitter = true, mirror = true; };
+struct Options { bool vsync = true, blitter = true, mirror = true, extend = false; };   // mirror — монітор увімкнено; extend — розширити стіл, а не дублювати
 Options options();
 void set_options(const Options& o);
 const char* status_line(int which);    // 0 — WC, 1 — vsync, 2 — блітер
