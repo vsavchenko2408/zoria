@@ -877,6 +877,7 @@ struct Ext {
     char names[3][14];
     int port = -1;                 // на якому роз'ємі зараз показуємо
     int want_w = 0, want_h = 0;    // режим, який вибрав користувач (0 — найкращий)
+    int want_port = -1;            // роз'єм, який вибрав користувач (-1 — сам: HDMI, потім VGA)
 } X;
 
 void ext_off_locked() {
@@ -1028,7 +1029,9 @@ void apply_layout() {
 // Привести зовнішній вихід у відповідність: який роз'єм, який режим, чи ввімкнено.
 void apply_external() {
     int port = -1;
-    if (X.port >= 0 && X.connected[X.port]) port = X.port;    // поточний лишається, поки підключений
+    // Конвеєрів два: один — вбудований екран, другий — на один зовнішній роз'єм. Підключено обидва — той, що вибрали.
+    if (X.want_port >= 0 && X.connected[X.want_port] && X.nmodes[X.want_port]) port = X.want_port;
+    else if (X.port >= 0 && X.connected[X.port]) port = X.port;    // поточний лишається, поки підключений
     else { static const int order[3] = {1, 2, 0}; for (int p : order) if (X.connected[p] && X.nmodes[p]) { port = p; break; } }   // HDMI першим
     const int mi = port >= 0 ? choose_mode(port) : -1;
     const bool want = port >= 0 && mi >= 0 && S.opt.mirror;
@@ -1241,6 +1244,10 @@ uint32_t r3_surface(int slot, uint32_t gtt, uint32_t w, uint32_t h, uint32_t pit
 }
 
 // Пакет для копії src -> dst (таблиця прив'язок: [0] — ціль, [1] — текстура).
+constexpr uint32_t R_WM_NOPS = 0x11C0;        // той самий WM, але без піксельних потоків (для покрокової перевірки)
+uint32_t g_r3_wm = R_WM;                       // який стан WM ставити в пакет
+bool g_r3_prim = true;                         // чи малювати (false — лише стан)
+char g_r3_test[80];                            // покрокова перевірка 3D для команди gpu
 void r3_build_batch(int which, uint32_t surf_dst, uint32_t surf_src, uint32_t dst_w, uint32_t dst_h) {
     const uint32_t bind = R_BIND + uint32_t(which) * 32;
     R.p[bind / 4] = surf_dst;
@@ -1274,7 +1281,7 @@ void r3_build_batch(int which, uint32_t surf_dst, uint32_t surf_src, uint32_t ds
         uint32_t(GEN4_VFCOMPONENT_STORE_0) << VE1_VFCOMPONENT_2_SHIFT | uint32_t(GEN4_VFCOMPONENT_STORE_0) << VE1_VFCOMPONENT_3_SHIFT |
         8u << VE1_DESTINATION_ELEMENT_OFFSET_SHIFT);
     out(GEN4_3DSTATE_PIPELINED_POINTERS | (7 - 2));
-    out(R_VS); out(GEN4_GS_DISABLE); out(GEN4_CLIP_DISABLE); out(R_SF); out(R_WM); out(R_CC);
+    out(R_VS); out(GEN4_GS_DISABLE); out(GEN4_CLIP_DISABLE); out(R_SF); out(g_r3_wm); out(R_CC);
     while (n & 3) out(MI_NOOP);                               // URB_FENCE не може перетинати межу 64 байтів (IGT вирівнює на 16)
     {   // URB: 32 записи VS по 1, 64 записи SF по 2 (g4x: усього 384)
         const uint32_t vs_end = 32 * 1, gs_end = vs_end, cl_end = gs_end, sf_end = cl_end + 64 * 2, cs_end = sf_end;
@@ -1288,8 +1295,10 @@ void r3_build_batch(int which, uint32_t surf_dst, uint32_t surf_src, uint32_t ds
     out(base + R_VB);
     out(2);                                                   // остання вершина (макс. індекс)
     out(0);
-    out(GEN4_3DPRIMITIVE | GEN4_3DPRIMITIVE_VERTEX_SEQUENTIAL | _3DPRIM_RECTLIST << GEN4_3DPRIMITIVE_TOPOLOGY_SHIFT | (6 - 2));
-    out(3); out(0); out(1); out(0); out(0);
+    if (g_r3_prim) {
+        out(GEN4_3DPRIMITIVE | GEN4_3DPRIMITIVE_VERTEX_SEQUENTIAL | _3DPRIM_RECTLIST << GEN4_3DPRIMITIVE_TOPOLOGY_SHIFT | (6 - 2));
+        out(3); out(0); out(1); out(0); out(0);
+    }
     out(MI_FLUSH);
     out(0x0Au << 23);                                         // MI_BATCH_BUFFER_END
     if (n & 1) out(MI_NOOP);
@@ -1332,6 +1341,8 @@ void r3_states() {
     wm.wm5.enable_16_pix = 1;
     wm.wm5.early_depth_test = 1;
     r3_put(R_WM, &wm, 32);                                    // gen4: перші 8 dword (ilk-поля не потрібні)
+    wm.wm5.thread_dispatch_enable = 0;
+    r3_put(R_WM_NOPS, &wm, 32);
 
     const uint32_t vp[2] = {__builtin_bit_cast(uint32_t, -1.e35f), __builtin_bit_cast(uint32_t, 1.e35f)};
     r3_put(R_CCVP, vp, 8);
@@ -1396,8 +1407,21 @@ bool r3_selftest() {
     asm volatile("sfence" : : : "memory");
     const uint32_t s_src = r3_surface(8, R.off + R_TEST, 8, 8, 32);
     const uint32_t s_dst = r3_surface(9, R.off + R_TEST + 0x1000, 16, 16, 64);
-    r3_build_batch(3, s_dst, s_src, 16, 16);
-    if (!r3_draw(3, 0, 0, 16, 16, 0, 0, 65535, 65535)) return false;   // recover_2d уже записав причину
+    // Покроково, щоб знати, яка частина конвеєра зависає: 1) лише стан, 2) малювання без піксельних програм, 3) повністю.
+    int k = 0;
+    auto note = [&](const char* t) { while (*t && k < 78) g_r3_test[k++] = *t++; g_r3_test[k] = 0; };
+    static const char* const names[3] = {"state", "no-PS draw", "full draw"};
+    for (int stage = 0; stage < 3; ++stage) {
+        g_r3_prim = stage > 0;
+        g_r3_wm = stage == 1 ? R_WM_NOPS : R_WM;
+        r3_build_batch(3, s_dst, s_src, 16, 16);
+        if (k) note(", ");
+        note(names[stage]);
+        const bool ok = r3_draw(3, 0, 0, 16, 16, 0, 0, 65535, 65535);
+        note(ok ? " ok" : " HUNG");
+        if (!ok) { g_r3_prim = true; g_r3_wm = R_WM; return false; }   // recover_2d уже записав причину
+    }
+    g_r3_prim = true; g_r3_wm = R_WM;
     const uint32_t l = d[8 * 16 + 2] & 0x00FFFFFFu, r = d[8 * 16 + 13] & 0x00FFFFFFu;
     if (l != 0x00FF0000u || r != 0x000000FFu) { S.r3d_why = d[0] == 0x12345678u ? "test: nothing was drawn" : "test: wrong colours"; return false; }
     return true;
@@ -1582,6 +1606,9 @@ int ext_modes(Mode* out, int max) {
     return n;
 }
 void set_ext_mode(int w, int h) { X.want_w = w; X.want_h = h; detect_now(); }
+void set_ext_port(int p) { X.want_port = p >= 0 && p < 3 ? p : -1; detect_now(); }
+int ext_port_wanted() { return X.want_port; }
+bool port_connected(int p) { return p >= 0 && p < 3 && X.connected[p] && X.nmodes[p] > 0; }
 void ext_wanted(int& w, int& h) { w = X.want_w; h = X.want_h; }
 
 int panel_modes(Mode* out, int max) {
@@ -1693,6 +1720,7 @@ void report() {
     console.print("  double buffer + vsync: ").print(status_line(1)).print('\n');
     console.print("  2D blitter: ").print(status_line(2)).print('\n');
     console.print("  3D engine: ").print(status_line(3)).print('\n');
+    if (g_r3_test[0]) console.print("  3D test: ").print(g_r3_test).print('\n');
     if (g_hang[0]) console.print("  last hang: ").print(g_hang).print('\n');
     console.print("  video memory used: ").dec(S.next / 1024 / 1024).print(" MB");
     if (S.sys_pages) console.print(" (").dec(uint64_t(S.sys_pages) * 4 / 1024).print(" MB of it from RAM)");

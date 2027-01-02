@@ -881,8 +881,10 @@ void Desktop::draw_background() {
             for (int r = 0; r < rows && !placed; ++r)
                 if (icon_cell_free(c, r, i)) { icons_[i].col = c; icons_[i].row = r; placed = true; }
     }
-    paint_backdrop(0, kTopBarH, w, h - kTopBarH);
-    wallpaper_.gradient_rect(0, 0, w, kTopBarH, {255, 160, 60}, {200, 70, 40});
+    // Небо і верхня смуга — на весь стіл (разом із монітором праворуч у розширеному режимі).
+    const int64_t fw = int64_t(wallpaper_.width()), fh = int64_t(wallpaper_.height());
+    paint_backdrop(0, kTopBarH, fw, fh - kTopBarH);
+    wallpaper_.gradient_rect(0, 0, fw, kTopBarH, {255, 160, 60}, {200, 70, 40});
     for (int i = 0; i < icon_count_; ++i) draw_icon(i);
 }
 

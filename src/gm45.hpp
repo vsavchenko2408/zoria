@@ -81,6 +81,9 @@ struct Mode { int w, h, hz; };
 int ext_modes(Mode* out, int max);     // режими підключеного монітора (з EDID)
 void set_ext_mode(int w, int h);       // 0, 0 — найкращий
 void ext_wanted(int& w, int& h);
+void set_ext_port(int p);              // 0 — VGA, 1 — HDMI, 2 — HDMI 2, -1 — сам
+int ext_port_wanted();
+bool port_connected(int p);            // на роз'ємі є монітор (з режимами)
 int panel_modes(Mode* out, int max);   // роздільності вбудованого екрана
 Mode panel_mode();
 Mode panel_target();                   // те, що зараз вмикається (або поточне)

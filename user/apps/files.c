@@ -1072,12 +1072,16 @@ int main(int argc, char** argv) {
     if (argc > 1 && argv[1][0] == '/' && strlen(argv[1]) < sizeof cwd) strcpy(cwd, argv[1]);
     if (gfx_open(&cv, "Files", 680, 480) != 0) { printf("files: cannot open a window\n"); return 1; }
     win_resizable(420, 240);
+    load_dir();
+    redraw();                                                  /* одразу показати теку: носії (розмір великої картки) — слідом */
     build_places();
     load_dir();
     redraw();
     struct zevent ev;
+    int first_idle = 1;
     for (;;) {
         if (!win_event(&ev, 1500)) {                          /* тиша — перевірити, чи не вставили/вийняли носій */
+            if (first_idle) { first_idle = 0; redraw(); }     /* страховка: вікно могло змінити розмір саме під час старту */
             char before[sizeof clip];
             strcpy(before, clip);
             load_clip();
@@ -1095,7 +1099,8 @@ int main(int argc, char** argv) {
         }
         if (ev.type == EV_CLOSE) break;
         if (ev.type == EV_RESIZE) {
-            if (gfx_resize(&cv, ev.x, ev.y) == 0) { ensure_visible(); redraw(); }
+            if (gfx_resize(&cv, ev.x, ev.y) == 0) ensure_visible();
+            redraw();
             continue;
         }
         if (ev.type == EV_WHEEL) {                 /* колесо: >0 — вгору */

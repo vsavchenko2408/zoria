@@ -582,6 +582,8 @@ template <int W> void gpu_toggle() {
     desktop_save();
     settings_changed();
 }
+template <int P> void port_btn() { gpu::set_ext_port(P); desktop_save(); settings_changed(); }
+constexpr gui::Desktop::Action kPortBtn[3] = {port_btn<0>, port_btn<1>, port_btn<2>};
 gpu::Mode g_pm[8]; int g_pm_n = 0;
 gpu::Mode g_em[8]; int g_em_n = 0;
 template <int I> void panel_btn() { if (I < g_pm_n) { gpu::set_panel_mode(g_pm[I].w, g_pm[I].h); desktop_save(); } }
@@ -692,6 +694,21 @@ void SettingsWindow::refresh() {
             c.draw_text(B + 180, y + 12, t.c_str(), dim, 1);
         }
         y += 40;
+        {                                                      // підключено кілька роз'ємів — вибрати, який показувати
+            static const int order[3] = {1, 2, 0};
+            int nconn = 0;
+            for (int p : order) if (gpu::port_connected(p)) ++nconn;
+            if (nconn > 1) {
+                int bx = B;
+                for (int p : order) {
+                    if (!gpu::port_connected(p)) continue;
+                    button(bx, y, 100, 32, gpu::port_name(p), e.port == p, kPortBtn[p]);
+                    bx += 106;
+                }
+                c.draw_text(bx + 6, y + 12, "one outside screen at a time", dim, 1);
+                y += 40;
+            }
+        }
         if (e.connected) {                                     // як показувати: дублювати екран чи розширити стіл праворуч
             button(B, y, 100, 32, "Mirror", !go.extend, gpu_toggle<3>);
             button(B + 106, y, 100, 32, "Extend", go.extend, gpu_toggle<4>);
@@ -1903,7 +1920,7 @@ void desktop_save() {
     if (gpu::active()) {                                       // disp=вбудований Ш,В,монітор Ш,В
         const gpu::Mode pm = gpu::panel_target();
         int ew, eh; gpu::ext_wanted(ew, eh);
-        k << "disp=" << uint64_t(pm.w) << "," << uint64_t(pm.h) << "," << uint64_t(ew) << "," << uint64_t(eh) << "\n";
+        k << "disp=" << uint64_t(pm.w) << "," << uint64_t(pm.h) << "," << uint64_t(ew) << "," << uint64_t(eh) << "," << uint64_t(gpu::ext_port_wanted() + 1) << "\n";
     }
     for (const char* p = k.c_str(); *p && n < 2040; ++p) text[n++] = *p;
     char path[64];
@@ -1949,12 +1966,13 @@ void desktop_load() {
         }
     for (int64_t i = 0; i + 5 < n; ++i)                  // disp=1280,800,1920,1080
         if ((i == 0 || text[i - 1] == '\n') && text[i] == 'd' && text[i + 1] == 'i' && text[i + 2] == 's' && text[i + 3] == 'p' && text[i + 4] == '=') {
-            int v[4] = {0, 0, 0, 0}, k = 0;
-            for (int64_t j = i + 5; j < n && text[j] != '\n' && k < 4; ++j) {
+            int v[5] = {0, 0, 0, 0, 0}, k = 0;
+            for (int64_t j = i + 5; j < n && text[j] != '\n' && k < 5; ++j) {
                 if (text[j] == ',') { ++k; continue; }
                 if (text[j] >= '0' && text[j] <= '9') v[k] = v[k] * 10 + (text[j] - '0');
             }
             gpu::set_ext_mode(v[2], v[3]);
+            gpu::set_ext_port(v[4] - 1);
             if (v[0] && v[1]) gpu::set_panel_mode(v[0], v[1]);
         }
 }

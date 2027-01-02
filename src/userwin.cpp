@@ -22,7 +22,7 @@ class UserWindow : public gui::Window {
 public:
     UserWindow(char* title, int64_t x, int64_t y, int64_t w, int64_t h)
         : gui::Window(title, x, y, w, h, true), app_w(w), app_h(h), title_copy_(title) {
-        content().fill({255, 255, 255});
+        content().fill({30, 28, 44});   // поки програма не намалювала — темний фон, а не білий
         mark_dirty({0, 0, w, h});
     }
     ~UserWindow() override { delete[] title_copy_; }
@@ -55,7 +55,7 @@ public:
     bool wants_keys() const override { return true; }
     bool on_close() override { push({EV_CLOSE, 0, 0, 0, 0}); return true; }
     void on_resized() override {
-        content().fill({255, 255, 255});
+        content().fill({30, 28, 44});   // поки програма не намалювала — темний фон, а не білий
         mark_dirty({0, 0, int64_t(content().width()), int64_t(content().height())});
         // Попередню ще не забрану подію розміру замінюємо новою.
         IrqGuard g;
