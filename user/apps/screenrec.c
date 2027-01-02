@@ -6,7 +6,7 @@
  * Формат відкривається в QuickTime (macOS), VLC, у браузерах і в Linux.
  *
  * JPEG: базовий (ISO/IEC 10918-1), YCbCr 4:2:0, таблиці квантування й Хаффмана з додатка K
- * стандарту; DCT — множенням на цілочисельну матрицю косинусів.
+ * стандарту; колір, DCT і квантування — SSE2 (є в кожному x86-64), по 8 чисел за раз.
  * MOV: QuickTime File Format (ftyp, mdat, moov з таблицями кадрів наприкінці). */
 #ifdef HOST_TEST
 #include <stdio.h>
@@ -19,6 +19,7 @@
 #include <string.h>
 #include <zoria.h>
 #endif
+#include <emmintrin.h>
 
 /* ---------------------------------------------------------------- JPEG ---- */
 static const unsigned char kZigzag[64] = {
@@ -52,21 +53,13 @@ static const unsigned char kAcChromaVals[162] = {
     0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,
     0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa};
 
-/* Матриця DCT: C[u][x] = c(u) * cos((2x+1)u*pi/16) * 4096 (ортонормована, як у стандарті). */
-static const int kDct[8][8] = {
-    {1448, 1448, 1448, 1448, 1448, 1448, 1448, 1448},
-    {2009, 1703, 1138, 400, -400, -1138, -1703, -2009},
-    {1892, 784, -784, -1892, -1892, -784, 784, 1892},
-    {1703, -400, -2009, -1138, 1138, 2009, 400, -1703},
-    {1448, -1448, -1448, 1448, 1448, -1448, -1448, 1448},
-    {1138, -2009, 400, 1703, -1703, -400, 2009, -1138},
-    {784, -1892, 1892, -784, -784, 1892, -1892, 784},
-    {400, -1138, 1703, -2009, 2009, -1703, 1138, -400}};
-
 typedef struct { unsigned short code[256]; unsigned char len[256]; } Huff;
 static Huff hdl, hdc, hal, hac;
 static unsigned char qtab[2][64];          /* у природному порядку */
-static long long qrecip[2][64];
+static short qmul[2][64] __attribute__((aligned(16)));    /* 4096 / Q, порядок u*8+v (так виходить з DCT) */
+static short qbias[2][64] __attribute__((aligned(16)));   /* 8 * Q — половина кроку, для округлення */
+static unsigned char zzpos[64];                           /* місце u*8+v -> номер у зигзагу */
+static unsigned char zzsrc[64];                           /* номер у зигзагу -> місце u*8+v */
 
 static void build_huff(Huff* h, const unsigned char* bits, const unsigned char* vals) {
     int code = 0, k = 0;
@@ -86,67 +79,142 @@ static void jpeg_init(int quality) {
         int a = (kQLuma[i] * scale + 50) / 100, b = (kQChroma[i] * scale + 50) / 100;
         qtab[0][i] = (unsigned char)(a < 1 ? 1 : a > 255 ? 255 : a);
         qtab[1][i] = (unsigned char)(b < 1 ? 1 : b > 255 ? 255 : b);
-        /* коефіцієнт після DCT масштабовано на 2^16: q = round(v / (Q * 2^16)) = (v * R) >> 32 */
-        qrecip[0][i] = (long long)((4294967296.0 / 65536.0) / qtab[0][i] + 0.5);
-        qrecip[1][i] = (long long)((4294967296.0 / 65536.0) / qtab[1][i] + 0.5);
+        const int at = (i & 7) * 8 + (i >> 3);                     /* i = v*8+u */
+        for (int t = 0; t < 2; ++t) {                              /* коефіцієнт після DCT — у 16 разів більший */
+            qmul[t][at] = (short)((4096 + qtab[t][i] / 2) / qtab[t][i]);
+            qbias[t][at] = (short)(8 * qtab[t][i]);
+        }
+    }
+    for (int k = 0; k < 64; ++k) {
+        const int at = (kZigzag[k] & 7) * 8 + (kZigzag[k] >> 3);
+        zzsrc[k] = (unsigned char)at;
+        zzpos[at] = (unsigned char)k;
     }
 }
 
 /* Вихідний буфер одного кадру. */
 static unsigned char* jbuf;
 static long jlen, jcap;
-static unsigned int bitbuf;
+static unsigned long long bitbuf;
 static int bitcnt;
 
 static void jbyte(int b) { if (jlen < jcap) jbuf[jlen] = (unsigned char)b; ++jlen; }
 static void jword(int w) { jbyte(w >> 8); jbyte(w & 255); }
-static void putbits(unsigned int code, int len) {
+/* Біти збираємо в 64-бітному числі й віддаємо по 4 байти; після байта 0xFF стандарт вимагає 0. */
+static inline void putbits(unsigned int code, int len) {
     bitbuf = (bitbuf << len) | (code & ((1u << len) - 1));
     bitcnt += len;
-    while (bitcnt >= 8) {
-        const int b = (int)((bitbuf >> (bitcnt - 8)) & 255);
-        jbyte(b);
-        if (b == 0xFF) jbyte(0);                                   /* заповнення байта 0xFF */
-        bitcnt -= 8;
+    if (bitcnt < 32) return;
+    bitcnt -= 32;
+    const unsigned int w = (unsigned int)(bitbuf >> bitcnt), inv = ~w;
+    if (!((inv - 0x01010101u) & w & 0x80808080u) && jlen + 4 <= jcap) {
+        const unsigned int be = __builtin_bswap32(w);
+        __builtin_memcpy(jbuf + jlen, &be, 4);
+        jlen += 4;
+        return;
     }
+    for (int k = 24; k >= 0; k -= 8) { const int b = (int)((w >> k) & 255); jbyte(b); if (b == 0xFF) jbyte(0); }
+}
+static void endbits(void) {                                        /* добити одиницями до байта */
+    if (bitcnt & 7) putbits(0x7F, 8 - (bitcnt & 7));
+    while (bitcnt >= 8) { bitcnt -= 8; const int b = (int)((bitbuf >> bitcnt) & 255); jbyte(b); if (b == 0xFF) jbyte(0); }
 }
 
-static void encode_block(const short* px, int t, int* dc_prev, const Huff* dc, const Huff* ac) {
-    int tmp[64], coef[64];
-    for (int y = 0; y < 8; ++y)                                    /* рядки */
-        for (int u = 0; u < 8; ++u) {
-            int s = 0;
-            for (int x = 0; x < 8; ++x) s += px[y * 8 + x] * kDct[u][x];
-            tmp[y * 8 + u] = s >> 8;
-        }
-    for (int v = 0; v < 8; ++v)                                    /* стовпці */
-        for (int u = 0; u < 8; ++u) {
-            int s = 0;
-            for (int y = 0; y < 8; ++y) s += kDct[v][y] * tmp[y * 8 + u];
-            const int i = v * 8 + u;
-            const long long r = qrecip[t][i];
-            coef[i] = s >= 0 ? (int)(((long long)s * r + 2147483648LL) >> 32) : -(int)(((long long)(-s) * r + 2147483648LL) >> 32);
-        }
+/* Одновимірне DCT над 8 стовпцями відразу. Множники: cos(k*pi/16) / 2 * 4096 (ортонормоване перетворення). */
+#define C1 2009
+#define C2 1892
+#define C3 1703
+#define C4 1448
+#define C5 1138
+#define C6 784
+#define C7 400
+static inline __m128i mul2(__m128i a, __m128i b, int ca, int cb, int shift) {        /* (a*ca + b*cb) >> shift */
+    const __m128i c = _mm_set1_epi32((int)(((unsigned)cb << 16) | ((unsigned)ca & 0xFFFF)));
+    const __m128i r = _mm_set1_epi32(1 << (shift - 1));
+    const __m128i lo = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(a, b), c), r), shift);
+    const __m128i hi = _mm_srai_epi32(_mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(a, b), c), r), shift);
+    return _mm_packs_epi32(lo, hi);
+}
+static inline __m128i mul4(__m128i a, __m128i b, __m128i d, __m128i e, int ca, int cb, int cd, int ce, int shift) {
+    const __m128i c0 = _mm_set1_epi32((int)(((unsigned)cb << 16) | ((unsigned)ca & 0xFFFF)));
+    const __m128i c1 = _mm_set1_epi32((int)(((unsigned)ce << 16) | ((unsigned)cd & 0xFFFF)));
+    const __m128i r = _mm_set1_epi32(1 << (shift - 1));
+    const __m128i lo = _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(a, b), c0), _mm_madd_epi16(_mm_unpacklo_epi16(d, e), c1));
+    const __m128i hi = _mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(a, b), c0), _mm_madd_epi16(_mm_unpackhi_epi16(d, e), c1));
+    return _mm_packs_epi32(_mm_srai_epi32(_mm_add_epi32(lo, r), shift), _mm_srai_epi32(_mm_add_epi32(hi, r), shift));
+}
+static inline void dct8(__m128i* x, int shift) {
+    const __m128i a0 = _mm_add_epi16(x[0], x[7]), b0 = _mm_sub_epi16(x[0], x[7]);
+    const __m128i a1 = _mm_add_epi16(x[1], x[6]), b1 = _mm_sub_epi16(x[1], x[6]);
+    const __m128i a2 = _mm_add_epi16(x[2], x[5]), b2 = _mm_sub_epi16(x[2], x[5]);
+    const __m128i a3 = _mm_add_epi16(x[3], x[4]), b3 = _mm_sub_epi16(x[3], x[4]);
+    x[0] = mul4(a0, a1, a2, a3, C4, C4, C4, C4, shift);
+    x[4] = mul4(a0, a1, a2, a3, C4, -C4, -C4, C4, shift);
+    const __m128i e2 = _mm_sub_epi16(a0, a3), e3 = _mm_sub_epi16(a1, a2);
+    x[2] = mul2(e2, e3, C2, C6, shift);
+    x[6] = mul2(e2, e3, C6, -C2, shift);
+    x[1] = mul4(b0, b1, b2, b3, C1, C3, C5, C7, shift);
+    x[3] = mul4(b0, b1, b2, b3, C3, -C7, -C1, -C5, shift);
+    x[5] = mul4(b0, b1, b2, b3, C5, -C1, C7, C3, shift);
+    x[7] = mul4(b0, b1, b2, b3, C7, -C5, C3, -C1, shift);
+}
+static inline void transpose8(__m128i* x) {
+    const __m128i a0 = _mm_unpacklo_epi16(x[0], x[1]), a1 = _mm_unpackhi_epi16(x[0], x[1]);
+    const __m128i a2 = _mm_unpacklo_epi16(x[2], x[3]), a3 = _mm_unpackhi_epi16(x[2], x[3]);
+    const __m128i a4 = _mm_unpacklo_epi16(x[4], x[5]), a5 = _mm_unpackhi_epi16(x[4], x[5]);
+    const __m128i a6 = _mm_unpacklo_epi16(x[6], x[7]), a7 = _mm_unpackhi_epi16(x[6], x[7]);
+    const __m128i b0 = _mm_unpacklo_epi32(a0, a2), b1 = _mm_unpackhi_epi32(a0, a2);
+    const __m128i b2 = _mm_unpacklo_epi32(a1, a3), b3 = _mm_unpackhi_epi32(a1, a3);
+    const __m128i b4 = _mm_unpacklo_epi32(a4, a6), b5 = _mm_unpackhi_epi32(a4, a6);
+    const __m128i b6 = _mm_unpacklo_epi32(a5, a7), b7 = _mm_unpackhi_epi32(a5, a7);
+    x[0] = _mm_unpacklo_epi64(b0, b4); x[1] = _mm_unpackhi_epi64(b0, b4);
+    x[2] = _mm_unpacklo_epi64(b1, b5); x[3] = _mm_unpackhi_epi64(b1, b5);
+    x[4] = _mm_unpacklo_epi64(b2, b6); x[5] = _mm_unpackhi_epi64(b2, b6);
+    x[6] = _mm_unpacklo_epi64(b3, b7); x[7] = _mm_unpackhi_epi64(b3, b7);
+}
+
+static void encode_block(const short* px, int stride, int t, int* dc_prev, const Huff* dc, const Huff* ac) {
+    __m128i x[8];
+    short coef[64] __attribute__((aligned(16)));                   /* порядок u*8+v */
+    for (int i = 0; i < 8; ++i) x[i] = _mm_loadu_si128((const __m128i*)(px + i * stride));
+    dct8(x, 8);                                                    /* стовпці; результат у 16 разів більший */
+    transpose8(x);
+    dct8(x, 12);                                                   /* рядки; множник 16 лишається */
+    const __m128i zero = _mm_setzero_si128();
+    unsigned long long nz = 0;                                     /* де ненульові коефіцієнти */
+    for (int i = 0; i < 8; ++i) {
+        const __m128i sign = _mm_srai_epi16(x[i], 15);
+        __m128i v = _mm_sub_epi16(_mm_xor_si128(x[i], sign), sign);
+        v = _mm_mulhi_epu16(_mm_add_epi16(v, _mm_load_si128((const __m128i*)qbias[t] + i)), _mm_load_si128((const __m128i*)qmul[t] + i));
+        v = _mm_sub_epi16(_mm_xor_si128(v, sign), sign);
+        _mm_store_si128((__m128i*)coef + i, v);
+        const unsigned m = (unsigned)_mm_movemask_epi8(_mm_packs_epi16(_mm_cmpeq_epi16(v, zero), zero)) & 255;
+        nz |= (unsigned long long)(m ^ 255) << (i * 8);
+    }
     /* DC: різниця з попереднім блоком тієї ж компоненти. */
-    int diff = coef[0] - *dc_prev;
+    const int diff = coef[0] - *dc_prev;
     *dc_prev = coef[0];
-    int a = diff < 0 ? -diff : diff, nb = 0;
-    while (a) { ++nb; a >>= 1; }
+    const int nb = diff ? 32 - __builtin_clz((unsigned)(diff < 0 ? -diff : diff)) : 0;
     putbits(dc->code[nb], dc->len[nb]);
     if (nb) putbits((unsigned)(diff < 0 ? diff - 1 : diff), nb);
-    int run = 0;
-    for (int k = 1; k < 64; ++k) {
-        const int c = coef[kZigzag[k]];
-        if (!c) { ++run; continue; }
+    /* AC: лише ненульові, у порядку зигзагу. */
+    nz &= ~1ull;
+    unsigned long long zz = 0;
+    while (nz) { zz |= 1ull << zzpos[__builtin_ctzll(nz)]; nz &= nz - 1; }
+    int last = 0;
+    while (zz) {
+        const int k = __builtin_ctzll(zz);
+        zz &= zz - 1;
+        int run = k - last - 1;
+        last = k;
         while (run > 15) { putbits(ac->code[0xF0], ac->len[0xF0]); run -= 16; }
-        int m = c < 0 ? -c : c, n = 0;
-        while (m) { ++n; m >>= 1; }
+        const int c = coef[zzsrc[k]];
+        const int n = 32 - __builtin_clz((unsigned)(c < 0 ? -c : c));
         const int sym = (run << 4) | n;
         putbits(ac->code[sym], ac->len[sym]);
         putbits((unsigned)(c < 0 ? c - 1 : c), n);
-        run = 0;
     }
-    if (run) putbits(ac->code[0], ac->len[0]);                     /* кінець блоку */
+    if (last != 63) putbits(ac->code[0], ac->len[0]);              /* кінець блоку */
 }
 
 static void write_dht(int cls_id, const unsigned char* bits, const unsigned char* vals, int nvals) {
@@ -164,7 +232,6 @@ static long pool_cap, pool_len;
 static int pool_cur;
 static long* mcu_off[2];
 static int* mcu_len[2];
-static uint32_t* prev_rgb;                  /* минулий кадр — для порівняння */
 static int have_prev;
 
 static int cache_init(int w, int h) {
@@ -176,40 +243,65 @@ static int cache_init(int w, int h) {
         mcu_len[i] = (int*)malloc((size_t)n * sizeof(int));
         if (!pool[i] || !mcu_off[i] || !mcu_len[i]) return 0;
     }
-    prev_rgb = (uint32_t*)malloc((size_t)w * h * 4);
-    return prev_rgb != 0;
-}
-
-static void encode_mcu(const uint32_t* rgb, int w, int mx, int my) {
-    short Y[4][64], cb[64], cr[64];
-    int sb[64] = {0}, sr[64] = {0};
-    for (int y = 0; y < 16; ++y) {
-        const uint32_t* row = rgb + (long)(my + y) * w + mx;
-        for (int x = 0; x < 16; ++x) {
-            const uint32_t p = row[x];
-            const int r = (int)((p >> 16) & 255), g = (int)((p >> 8) & 255), b = (int)(p & 255);
-            Y[(y >> 3) * 2 + (x >> 3)][(y & 7) * 8 + (x & 7)] = (short)(((77 * r + 150 * g + 29 * b) >> 8) - 128);
-            const int ci = (y >> 1) * 8 + (x >> 1);
-            sb[ci] += -43 * r - 85 * g + 128 * b;
-            sr[ci] += 128 * r - 107 * g - 21 * b;
-        }
-    }
-    for (int i = 0; i < 64; ++i) { cb[i] = (short)(sb[i] >> 10); cr[i] = (short)(sr[i] >> 10); }   /* /4 /256 */
-    int dy = 0, dcb = 0, dcr = 0;                                  /* після RST передбачення DC з нуля */
-    bitbuf = 0; bitcnt = 0;
-    for (int k = 0; k < 4; ++k) encode_block(Y[k], 0, &dy, &hdl, &hal);
-    encode_block(cb, 1, &dcb, &hdc, &hac);
-    encode_block(cr, 1, &dcr, &hdc, &hac);
-    if (bitcnt) putbits(0x7F, 8 - bitcnt);                         /* добити одиницями до байта */
-}
-
-static int block_same(const uint32_t* a, const uint32_t* b, int w, int mx, int my) {
-    for (int y = 0; y < 16; ++y)
-        if (memcmp(a + (long)(my + y) * w + mx, b + (long)(my + y) * w + mx, 64)) return 0;
     return 1;
 }
 
-static long jpeg_encode(const uint32_t* rgb, int w, int h, void (*pump)(void)) {
+/* 4 + 4 числа, у яких сусідні пари треба скласти: [a0+a1, a2+a3, b0+b1, b2+b3]. */
+static inline __m128i pair_sum(__m128i a, __m128i b) {
+    const __m128 fa = _mm_castsi128_ps(a), fb = _mm_castsi128_ps(b);
+    return _mm_add_epi32(_mm_castps_si128(_mm_shuffle_ps(fa, fb, 0x88)), _mm_castps_si128(_mm_shuffle_ps(fa, fb, 0xDD)));
+}
+
+static void encode_mcu(const uint32_t* rgb, int w, int mx, int my) {
+    short Y[256] __attribute__((aligned(16))), cb[64] __attribute__((aligned(16))), cr[64] __attribute__((aligned(16)));
+    const __m128i zero = _mm_setzero_si128(), k128 = _mm_set1_epi16(128);
+    const __m128i cy = _mm_setr_epi16(29, 150, 77, 0, 29, 150, 77, 0);           /* байти пікселя: B, G, R, 0 */
+    const __m128i ccb = _mm_setr_epi16(128, -85, -43, 0, 128, -85, -43, 0);
+    const __m128i ccr = _mm_setr_epi16(-21, -107, 128, 0, -21, -107, 128, 0);
+    for (int y = 0; y < 16; y += 2) {
+        __m128i sum[4];                                            /* суми пікселів 2x2 для кольору */
+        for (int r = 0; r < 2; ++r) {
+            const uint32_t* row = rgb + (long)(my + y + r) * w + mx;
+            __m128i luma[4];
+            for (int k = 0; k < 4; ++k) {
+                const __m128i p = _mm_loadu_si128((const __m128i*)(row + k * 4));
+                const __m128i lo = _mm_unpacklo_epi8(p, zero), hi = _mm_unpackhi_epi8(p, zero);
+                luma[k] = _mm_srli_epi32(pair_sum(_mm_madd_epi16(lo, cy), _mm_madd_epi16(hi, cy)), 8);
+                const __m128i s = _mm_add_epi16(_mm_unpacklo_epi64(lo, hi), _mm_unpackhi_epi64(lo, hi));
+                sum[k] = r ? _mm_add_epi16(sum[k], s) : s;
+            }
+            short* o = Y + (y + r) * 16;
+            _mm_store_si128((__m128i*)o, _mm_sub_epi16(_mm_packs_epi32(luma[0], luma[1]), k128));
+            _mm_store_si128((__m128i*)(o + 8), _mm_sub_epi16(_mm_packs_epi32(luma[2], luma[3]), k128));
+        }
+        const __m128i b0 = pair_sum(_mm_madd_epi16(sum[0], ccb), _mm_madd_epi16(sum[1], ccb));
+        const __m128i b1 = pair_sum(_mm_madd_epi16(sum[2], ccb), _mm_madd_epi16(sum[3], ccb));
+        const __m128i r0 = pair_sum(_mm_madd_epi16(sum[0], ccr), _mm_madd_epi16(sum[1], ccr));
+        const __m128i r1 = pair_sum(_mm_madd_epi16(sum[2], ccr), _mm_madd_epi16(sum[3], ccr));
+        _mm_store_si128((__m128i*)(cb + y * 4), _mm_packs_epi32(_mm_srai_epi32(b0, 10), _mm_srai_epi32(b1, 10)));   /* /4 /256 */
+        _mm_store_si128((__m128i*)(cr + y * 4), _mm_packs_epi32(_mm_srai_epi32(r0, 10), _mm_srai_epi32(r1, 10)));
+    }
+    int dy = 0, dcb = 0, dcr = 0;                                  /* після RST передбачення DC з нуля */
+    bitbuf = 0; bitcnt = 0;
+    for (int k = 0; k < 4; ++k) encode_block(Y + (k >> 1) * 128 + (k & 1) * 8, 16, 0, &dy, &hdl, &hal);
+    encode_block(cb, 8, 1, &dcb, &hdc, &hac);
+    encode_block(cr, 8, 1, &dcr, &hdc, &hac);
+    endbits();
+}
+
+static int block_same(const uint32_t* a, const uint32_t* b, int w, int mx, int my) {
+    for (int y = 0; y < 16; ++y) {
+        const __m128i* p = (const __m128i*)(a + (long)(my + y) * w + mx);
+        const __m128i* q = (const __m128i*)(b + (long)(my + y) * w + mx);
+        __m128i d = _mm_xor_si128(_mm_loadu_si128(p), _mm_loadu_si128(q));
+        for (int k = 1; k < 4; ++k) d = _mm_or_si128(d, _mm_xor_si128(_mm_loadu_si128(p + k), _mm_loadu_si128(q + k)));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(d, _mm_setzero_si128())) != 0xFFFF) return 0;
+    }
+    return 1;
+}
+
+/* prev — минулий закодований кадр того самого розміру (лежить у того, хто викликає). */
+static long jpeg_encode(const uint32_t* rgb, const uint32_t* prev, int w, int h, void (*pump)(void)) {
     const int cur = pool_cur, old = 1 - cur;
     unsigned char* const out = jbuf;
     const long out_cap = jcap;
@@ -218,7 +310,7 @@ static long jpeg_encode(const uint32_t* rgb, int w, int h, void (*pump)(void)) {
     int idx = 0;
     for (int my = 0; my < h; my += 16) {
         for (int mx = 0; mx < w; mx += 16, ++idx) {
-            if (have_prev && block_same(rgb, prev_rgb, w, mx, my) && pool_len + mcu_len[old][idx] <= pool_cap) {
+            if (have_prev && block_same(rgb, prev, w, mx, my) && pool_len + mcu_len[old][idx] <= pool_cap) {
                 memcpy(pool[cur] + pool_len, pool[old] + mcu_off[old][idx], (size_t)mcu_len[old][idx]);
                 mcu_off[cur][idx] = pool_len;
                 mcu_len[cur][idx] = mcu_len[old][idx];
@@ -232,9 +324,8 @@ static long jpeg_encode(const uint32_t* rgb, int w, int h, void (*pump)(void)) {
             mcu_len[cur][idx] = (int)jlen;
             pool_len += jlen;
         }
-        if (pump && (my & 63) == 0) pump();                         /* не загубити звук з мікрофона */
+        if (pump && (my & 255) == 240) pump();                     /* не загубити звук з мікрофона */
     }
-    memcpy(prev_rgb, rgb, (size_t)w * h * 4);
     have_prev = 1;
     pool_cur = old;
     /* 2. Заголовки + макроблоки з маркерами RST. */
@@ -272,7 +363,21 @@ static FILE* out;
 static long long fpos;                         /* скільки байтів уже у файлі */
 static int write_ok = 1;
 
-static void fput(const void* p, long n) { if (n > 0 && fwrite(p, 1, (size_t)n, out) != (size_t)n) write_ok = 0; fpos += n; }
+/* Ядро після кожного запису скидає кеш диска (щоб файли пережили раптове вимкнення). Для відео це
+ * дорого: кадр — кілька сотень КБ, а скидання коштує мілісекунди й більше. Тож збираємо кадри
+ * у пам'яті й віддаємо великими шматками. */
+#define WBUF (2L << 20)
+static unsigned char* wbuf; static long wlen;
+static void fflush_big(void) { if (wlen > 0 && fwrite(wbuf, 1, (size_t)wlen, out) != (size_t)wlen) write_ok = 0; wlen = 0; }
+static void fput(const void* p, long n) {
+    if (n <= 0) return;
+    fpos += n;
+    if (!wbuf) wbuf = (unsigned char*)malloc((size_t)WBUF);
+    if (wlen + n > WBUF) fflush_big();
+    if (!wbuf || n > WBUF) { if (fwrite(p, 1, (size_t)n, out) != (size_t)n) write_ok = 0; return; }
+    memcpy(wbuf + wlen, p, (size_t)n);
+    wlen += n;
+}
 static void be32(unsigned char* p, unsigned v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
 
 /* Атоми moov будуємо в пам'яті. */
@@ -391,6 +496,10 @@ static int mic_on;
 static void pump_audio(void) {
 #ifndef HOST_TEST
     if (!mic_on) return;
+    static long last_ms = -1000;                          /* виклик ядра недешевий: не частіше, ніж раз на 40 мс */
+    const long t = uptime_ms();
+    if (t - last_ms < 40) return;
+    last_ms = t;
     for (int guard = 0; guard < 64; ++guard) {
         if (apcm_len + 19200 > apcm_cap) {
             apcm_cap = apcm_cap ? apcm_cap * 2 : 1 << 20;
@@ -466,6 +575,7 @@ static int end_file(int w, int h) {
     write_moov(w, h, acount > 0);
     unsigned char sz[8];
     be32(sz, (unsigned)(mdat_size >> 32)); be32(sz + 4, (unsigned)mdat_size);
+    fflush_big();
     fflush(out);
     fseek(out, 28, SEEK_SET);
     if (fwrite(sz, 1, 8, out) != 8) write_ok = 0;
@@ -481,11 +591,13 @@ int main(void) {
     jcap = w * h * 4 + 4096; jbuf = (unsigned char*)malloc((size_t)jcap);
     cache_init(w, h);
     uint32_t* fr = (uint32_t*)malloc((size_t)w * h * 4);
+    uint32_t* pv = (uint32_t*)malloc((size_t)w * h * 4);
     begin_file("test.mov");
     for (int f = 0; f < 30; ++f) {
         for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x)
             fr[y * w + x] = ((uint32_t)((x + f * 4) & 255) << 16) | ((uint32_t)(y & 255) << 8) | (uint32_t)(((x / 16 + y / 16) & 1) ? 230 : 40);
-        const long n = jpeg_encode(fr, w, h, 0);
+        const long n = jpeg_encode(fr, pv, w, h, 0);
+        memcpy(pv, fr, (size_t)w * h * 4);
         if (f == 0) { FILE* j = fopen("test.jpg", "wb"); fwrite(jbuf, 1, (size_t)n, j); fclose(j); }
         add_video(n, 100);
         fput(jbuf, n);
@@ -514,47 +626,46 @@ int main(int argc, char** argv) {
     uint32_t* frame = (uint32_t*)malloc((size_t)w * h * 4);
     uint32_t* last = (uint32_t*)malloc((size_t)w * h * 4);      /* минулий знятий кадр: однаковий — не кодуємо */
     uint32_t* small = size ? (uint32_t*)malloc((size_t)ow * oh * 4) : 0;
+    uint32_t* small_last = size ? (uint32_t*)malloc((size_t)ow * oh * 4) : 0;
     jcap = (long)ow * oh * 3 + 65536;
     jbuf = (unsigned char*)malloc((size_t)jcap);
-    if (!frame || !last || !jbuf || (size && !small) || !cache_init(ow, oh)) { rec_done(0, "Recording: not enough memory."); return 1; }
+    if (!frame || !last || !jbuf || (size && (!small || !small_last)) || !cache_init(ow, oh)) { rec_done(0, "Recording: not enough memory."); return 1; }
     int have_last = 0;
     jpeg_init(70);
     if (!begin_file(path)) { rec_done(0, "Recording: cannot create the file in Videos."); return 1; }
     if (mic_on) { pump_audio(); apcm_len = 0; }     /* перший виклик вмикає мікрофон; старе — геть */
     const long interval = 1000 / fps;
     long t_prev = -1, next = uptime_ms();
-    long pending_size = -1;                    /* кадр уже записано, тривалість відома лише з наступним */
+    long work_ms = 0, work_n = 0;              /* скільки часу йде на кадр — для підсумку */
     for (;;) {
         pump_audio();
-        const int g = screen_grab(frame, x, y, w, h, pointer);
         const long now = uptime_ms();
+        const int g = screen_grab(frame, x, y, w, h, pointer);
         if (g != 0) break;                     /* 1 — користувач зупинив; <0 — запис скасовано */
         /* Нічого не змінилось — кадр не пишемо: попередній просто триває довше. */
-        if (have_last && !memcmp(frame, last, (size_t)w * h * 4)) {
-            next += interval;
-            const long wait = next - uptime_ms();
-            if (wait > 0) { for (long left = wait; left > 0; left -= 20) { pump_audio(); sleep_ms((unsigned)(left < 20 ? left : 20)); } }
-            else next = uptime_ms();
-            continue;
+        if (!have_last || memcmp(frame, last, (size_t)w * h * 4)) {
+            if (t_prev >= 0) vdur[vcount - 1] = (unsigned)(now - t_prev > 0 ? now - t_prev : 1);
+            t_prev = now;
+            if (size == 2) halve(frame, w, small, ow, oh);
+            else if (size == 1) three_quarters(frame, w, h, small, ow, oh);
+            const long n = jpeg_encode(size ? small : frame, size ? small_last : last, ow, oh, pump_audio);
+            if (n > jcap) { write_ok = 0; break; }
+            flush_audio();
+            if (!add_video(n, (unsigned)interval)) { write_ok = 0; break; }
+            fput(jbuf, n);
+            if (!write_ok) break;
+            uint32_t* t = frame; frame = last; last = t;            /* цей кадр стає минулим — без копіювання */
+            t = small; small = small_last; small_last = t;
+            have_last = 1;
+            work_ms += uptime_ms() - now; ++work_n;
         }
-        memcpy(last, frame, (size_t)w * h * 4);
-        have_last = 1;
-        if (pending_size >= 0) { vdur[vcount - 1] = (unsigned)(now - t_prev); }
-        t_prev = now;
-        if (size == 2) halve(frame, w, small, ow, oh);
-        else if (size == 1) three_quarters(frame, w, h, small, ow, oh);
-        const long n = jpeg_encode(size ? small : frame, ow, oh, pump_audio);
-        if (n > jcap) { rec_done(0, "Recording: frame too big."); break; }
-        flush_audio();
-        if (!add_video(n, (unsigned)interval)) { write_ok = 0; break; }
-        fput(jbuf, n);
-        pending_size = n;
-        if (!write_ok) break;
         next += interval;
-        const long wait = next - uptime_ms();
-        if (wait > 0) {
-            for (long left = wait; left > 0; left -= 20) { pump_audio(); sleep_ms((unsigned)(left < 20 ? left : 20)); }
-        } else next = uptime_ms();             /* не встигаємо — частота сама знизиться */
+        const long ahead = next - uptime_ms();
+        if (ahead < -3 * interval) next = uptime_ms();              /* сильно відстали — не наздоганяти */
+        else if (ahead > 0) {
+            if (!mic_on) sleep_ms((unsigned)ahead);
+            else for (long left = ahead; left > 0; left -= 40) { pump_audio(); sleep_ms((unsigned)(left < 40 ? left : 40)); }
+        }
     }
     if (vcount && t_prev >= 0) {               /* останній кадр — до моменту зупинки */
         const long d = uptime_ms() - t_prev;
@@ -564,7 +675,11 @@ int main(int argc, char** argv) {
     flush_audio();
     if (mic_on) audio_read(0, 0);
     const int ok = vcount > 0 && end_file(ow, oh);
-    if (ok) rec_done(1, path);
+    if (ok) {
+        char note[32];                         /* у сповіщення: скільки часу йшло на кадр */
+        snprintf(note, sizeof note, "%ld ms/frame", work_n ? (work_ms + work_n / 2) / work_n : 0);
+        rec_done(1, note);
+    }
     else rec_done(0, write_ok ? "Recording: nothing was recorded." : "Recording: could not write the file (disk full?).");
     return ok ? 0 : 1;
 }

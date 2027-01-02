@@ -487,15 +487,59 @@ bool save_autostart() {
 // ---- Налаштування --------------------------------------------------------------------
 namespace {
 
+// Полотно сторінки: малює зі зсувом (прокрутка) і запам'ятовує, скільки місця насправді треба вмісту.
+class Canvas {
+public:
+    Canvas(Framebuffer& fb, int64_t dy) : fb_(fb), dy_(dy) {}
+    void fill_rect(int64_t x, int64_t y, int64_t w, int64_t h, Color c) {
+        y += dy_;
+        if (x < 0) { w += x; x = 0; }
+        if (y < 0) { h += y; y = 0; }
+        if (w > 0 && h > 0) fb_.fill_rect(uint64_t(x), uint64_t(y), uint64_t(w), uint64_t(h), c);
+    }
+    void draw_text(int64_t x, int64_t y, const char* s, Color c, unsigned scale) {
+        int64_t n = 0;
+        while (s[n]) ++n;
+        need(x + n * 8 * int64_t(scale), y + 8 * int64_t(scale));
+        if (y + dy_ > -8 * int64_t(scale)) fb_.draw_text(uint64_t(x), uint64_t(y + dy_), s, c, scale);   // від'ємні рядки відсікає fill_rect
+    }
+    // Текст, що переноситься по словах на ширині maxw. Повертає висоту.
+    int64_t draw_wrapped(int64_t x, int64_t y, int64_t maxw, const char* s, Color c) {
+        const int64_t cols = maxw >= 64 ? maxw / 8 : 8;
+        int64_t h = 0;
+        while (*s) {
+            int64_t n = 0, cut = 0;
+            while (s[n] && n < cols) { if (s[n] == ' ') cut = n; ++n; }
+            if (s[n] && s[n] != ' ' && cut) n = cut;
+            char line[128];
+            int64_t k = 0;
+            for (; k < n && k < 127; ++k) line[k] = s[k];
+            line[k] = 0;
+            draw_text(x, y + h, line, c, 1);
+            h += 12;
+            s += n;
+            while (*s == ' ') ++s;
+        }
+        return h;
+    }
+    void need(int64_t x, int64_t y) { if (x > max_x) max_x = x; if (y > max_y) max_y = y; }
+    int64_t max_x = 0, max_y = 0;
+    int64_t dy() const { return dy_; }
+private:
+    Framebuffer& fb_;
+    int64_t dy_;
+};
+
 class SettingsWindow : public gui::Window {
 public:
     static constexpr int64_t kW = 660, kH = 480, kSideW = 192;
     enum Page { PDisplay, PScreens, PPower, PSound, PNetwork, PKeyboard, PStartup, PAbout, kPages };
-    SettingsWindow(int64_t x, int64_t y) : Window("Settings", x, y, kW, kH, true) { set_resizable(560, 380); refresh(); }
-    void on_resized() override { refresh(); }
+    SettingsWindow(int64_t x, int64_t y) : Window("Settings", x, y, kW, kH, true) { set_resizable(420, 260); refresh(); }
+    void on_resized() override { if (!fitting) user_sized_ = true; refresh(); }
+    void on_wheel(int steps, int64_t, int64_t) override { scroll_ -= steps * 40; refresh(); }
 
     void refresh();
-    void open_page(int p) { page_ = p; refresh(); }
+    void open_page(int p) { page_ = p; scroll_ = 0; user_sized_ = false; refresh(); }
     void on_second() override { if (visible) refresh(); }
     bool take_dirty(gui::Rect& r) override {
         if (!dirty_) return false;
@@ -510,7 +554,13 @@ private:
     // Кнопка: малює й запам'ятовує, куди клікати (список будується щоразу при малюванні).
     void button(int64_t x, int64_t y, int64_t w, int64_t h, const char* label, bool active, gui::Desktop::Action a);
     void heading(int64_t y, const char* text);
-    static constexpr int kMaxButtons = 80;
+    void fit();                            // вміст не влазить — попросити більше вікно
+    Canvas* canvas_ = nullptr;             // лише під час refresh()
+    int64_t scroll_ = 0;                   // прокрутка колесом, якщо сторінка вища за екран
+    int64_t need_w_ = 0, need_h_ = 0;      // скільки місця треба поточній сторінці
+    int64_t page_h_ = 0;                   // справжня висота сторінки (для прокрутки)
+    bool user_sized_ = false;              // розмір вибрав користувач — самі не збільшуємо (до зміни сторінки)
+    static constexpr int kMaxButtons = 96;
     Button buttons_[kMaxButtons];
     int nbuttons_ = 0;
     int page_ = PDisplay;
@@ -582,15 +632,17 @@ template <int W> void gpu_toggle() {
     desktop_save();
     settings_changed();
 }
-template <int P> void port_btn() { gpu::set_ext_port(P); desktop_save(); settings_changed(); }
+template <int P> void port_btn() {
+    gpu::force_vga(P == 0 && (gpu::port_state(0) == gpu::PortNone || gpu::port_state(0) == gpu::PortForced));
+    gpu::set_ext_port(P); desktop_save(); settings_changed(); }
 constexpr gui::Desktop::Action kPortBtn[3] = {port_btn<0>, port_btn<1>, port_btn<2>};
 gpu::Mode g_pm[8]; int g_pm_n = 0;
-gpu::Mode g_em[8]; int g_em_n = 0;
+gpu::Mode g_em[12]; int g_em_n = 0;
 template <int I> void panel_btn() { if (I < g_pm_n) { gpu::set_panel_mode(g_pm[I].w, g_pm[I].h); desktop_save(); } }
 template <int I> void ext_btn() { if (I < g_em_n) { gpu::set_ext_mode(g_em[I].w, g_em[I].h); desktop_save(); settings_changed(); } }
 constexpr gui::Desktop::Action kPanelBtn[8] = {panel_btn<0>, panel_btn<1>, panel_btn<2>, panel_btn<3>, panel_btn<4>, panel_btn<5>, panel_btn<6>, panel_btn<7>};
-constexpr gui::Desktop::Action kExtBtn[8] = {ext_btn<0>, ext_btn<1>, ext_btn<2>, ext_btn<3>, ext_btn<4>, ext_btn<5>, ext_btn<6>, ext_btn<7>};
-void gpu_detect() { gpu::detect_now(); gui::desktop.notify("External monitor", "Checking the VGA port..."); }
+constexpr gui::Desktop::Action kExtBtn[12] = {ext_btn<0>, ext_btn<1>, ext_btn<2>, ext_btn<3>, ext_btn<4>, ext_btn<5>, ext_btn<6>, ext_btn<7>, ext_btn<8>, ext_btn<9>, ext_btn<10>, ext_btn<11>};
+void gpu_detect() { gpu::detect_now(); gui::desktop.notify("External monitor", "Checking HDMI and VGA..."); }
 template <int S> void set_scale() {
     g_scale = S;
     gui::desktop.set_scale(S);
@@ -613,36 +665,53 @@ constexpr PageAction kPageOpen[SettingsWindow::kPages] = {
     settings_page<0>, settings_page<1>, settings_page<2>, settings_page<3>, settings_page<4>, settings_page<5>, settings_page<6>, settings_page<7>};
 
 void SettingsWindow::button(int64_t x, int64_t y, int64_t w, int64_t h, const char* label, bool active, gui::Desktop::Action a) {
-    Framebuffer& c = content();
+    Canvas& c = *canvas_;
     c.fill_rect(x, y, w, h, active ? Color{255, 140, 60} : Color{70, 64, 96});
+    c.need(x + w, y + h);
     uint64_t n = 0;
     while (label[n]) ++n;
     const unsigned sc = w >= 64 && int64_t(n) <= 4 && int64_t(n) * 16 + 8 <= w ? 2 : 1;   // короткі "On/Off/-/+" — великим
     c.draw_text(x + (w - int64_t(n) * 8 * sc) / 2, y + (h - 8 * int64_t(sc)) / 2, label, {255, 255, 255}, sc);
-    if (a && nbuttons_ < kMaxButtons) buttons_[nbuttons_++] = {x, y, w, h, a};
+    if (a && nbuttons_ < kMaxButtons) buttons_[nbuttons_++] = {x, y + c.dy(), w, h, a};
 }
 
 void SettingsWindow::heading(int64_t y, const char* text) {
-    content().draw_text(kSideW + 20, y, text, {200, 205, 225}, 2);
+    canvas_->draw_text(kSideW + 20, y, text, {200, 205, 225}, 2);
+}
+
+void SettingsWindow::fit() {
+    if (maximized) return;
+    const gui::Rect a = gui::desktop.monitor_work(frame()), cur = content_rect();
+    const int64_t max_w = a.w - 2 * kBorder, max_h = a.h - kTitleH - kBorder;
+    int64_t w = cur.w, h = cur.h;
+    if (!user_sized_) { w = need_w_ > w ? need_w_ : w; h = need_h_ > h ? need_h_ : h; }
+    if (w > max_w) w = max_w;                       // екран став меншим (інша роздільність) — стиснути
+    if (h > max_h) h = max_h;
+    if (w != cur.w || h != cur.h) gui::desktop.fit_window(this, w, h);
 }
 
 void SettingsWindow::refresh() {
-    Framebuffer& c = content();
-    const int64_t kW = int64_t(c.width()), kH = int64_t(c.height());
+    Framebuffer& fb = content();
+    const int64_t kW = int64_t(fb.width()), kH = int64_t(fb.height());
     const Color dim{150, 146, 180}, text{220, 218, 240};
     nbuttons_ = 0;
-    c.fill({30, 28, 44});
+    if (scroll_ > page_h_ - kH) scroll_ = page_h_ - kH;
+    if (scroll_ < 0) scroll_ = 0;
+    fb.fill({30, 28, 44});
 
-    // Бічна панель сторінок.
-    c.fill_rect(0, 0, kSideW, kH, {24, 22, 36});
+    // Бічна панель сторінок (не прокручується; на низькому екрані — щільніше).
+    fb.fill_rect(0, 0, kSideW, uint64_t(kH), {24, 22, 36});
+    const int64_t step = kH - 10 >= kPages * 44 ? 44 : (kH - 10) / kPages;
     for (int p = 0; p < kPages; ++p) {
-        const int64_t y = 10 + p * 44;
+        const int64_t y = 10 + p * step, h = step - 4, mid = y + h / 2;
         const bool on = p == page_;
-        if (on) { c.fill_rect(6, y, kSideW - 12, 40, {74, 62, 108}); c.fill_rect(6, y, 3, 40, {255, 140, 60}); }
-        gui::draw_icon_small(c, 16, y + 6, 28, kPageIcons[p], on ? Color{74, 62, 108} : Color{24, 22, 36});
-        c.draw_text(54, y + 12, kPageNames[p], on ? Color{255, 255, 255} : text, 2);
-        if (nbuttons_ < kMaxButtons) buttons_[nbuttons_++] = {6, y, kSideW - 12, 40, kPageOpen[p]};
+        if (on) { fb.fill_rect(6, uint64_t(y), kSideW - 12, uint64_t(h), {74, 62, 108}); fb.fill_rect(6, uint64_t(y), 3, uint64_t(h), {255, 140, 60}); }
+        if (h >= 28) gui::draw_icon_small(fb, 16, mid - 14, 28, kPageIcons[p], on ? Color{74, 62, 108} : Color{24, 22, 36});
+        fb.draw_text(54, uint64_t(mid - 8), kPageNames[p], on ? Color{255, 255, 255} : text, 2);
+        if (nbuttons_ < kMaxButtons) buttons_[nbuttons_++] = {6, y, kSideW - 12, h, kPageOpen[p]};
     }
+    Canvas c(fb, -scroll_);
+    canvas_ = &c;
     const int64_t X = kSideW + 20, B = kSideW + 200;   // підпис / елементи керування
     c.draw_text(X, 14, kPageNames[page_], {255, 180, 110}, 2);
     c.fill_rect(X, 36, kW - X - 20, 1, {70, 64, 96});
@@ -672,16 +741,22 @@ void SettingsWindow::refresh() {
     case PScreens: {
         if (!gpu::active()) { c.draw_text(X, 62, "Needs the Intel GM45 video driver.", dim, 1); break; }
         const gpu::Options go = gpu::options();
+        // Найбільша ширина, яку може мати вікно на цьому моніторі: під неї — колонки кнопок і перенесення рядків.
+        int64_t lim = gui::desktop.monitor_work(frame()).w - 2 * kBorder;
+        if (lim < kW) lim = kW;
+        int cols = int((lim - B - 12) / 106);
+        cols = cols < 2 ? 2 : cols > 4 ? 4 : cols;
+        auto note = [&](int64_t x, int64_t ty, const char* s) { return c.draw_wrapped(x, ty, lim - x - 12, s, dim); };
         // Вбудований екран: роздільність (масштабує сама матриця — PFIT).
         heading(62, "Built-in");
         g_pm_n = gpu::panel_modes(g_pm, 8);
         const gpu::Mode cur = gpu::panel_mode();
         for (int i = 0; i < g_pm_n; ++i) {
             Text t; t << uint64_t(g_pm[i].w) << "x" << uint64_t(g_pm[i].h);
-            button(B + (i % 4) * 106, 54 + (i / 4) * 38, 100, 32, t.c_str(), g_pm[i].w == cur.w && g_pm[i].h == cur.h, kPanelBtn[i]);
+            button(B + (i % cols) * 106, 54 + (i / cols) * 38, 100, 32, t.c_str(), g_pm[i].w == cur.w && g_pm[i].h == cur.h, kPanelBtn[i]);
         }
         // Зовнішній монітор: роз'єм, режими з EDID, дзеркало.
-        int64_t y = 54 + ((g_pm_n + 3) / 4) * 38 + 12;
+        int64_t y = 54 + ((g_pm_n + cols - 1) / cols) * 38 + 12;
         heading(y + 8, "Monitor");
         const gpu::ExtInfo e = gpu::external();
         button(B, y, 72, 32, go.mirror ? "On" : "Off", go.mirror, gpu_toggle<2>);
@@ -691,47 +766,59 @@ void SettingsWindow::refresh() {
             if (e.on) t << (e.name[0] ? e.name : "monitor") << " (" << gpu::port_name(e.port) << ") " << uint64_t(e.w) << "x" << uint64_t(e.h) << " " << uint64_t(e.hz) << " Hz";
             else if (e.connected) t << "connected (" << gpu::port_name(e.port) << ")" << (go.mirror ? ", mode not set" : ", off");
             else t << "nothing on VGA or HDMI";
-            c.draw_text(B + 180, y + 12, t.c_str(), dim, 1);
+            note(B + 180, y + 12, t.c_str());
         }
-        y += 40;
-        {                                                      // підключено кілька роз'ємів — вибрати, який показувати
+        y += 44;
+        // Роз'єм — завжди видно обидва, навіть коли монітор на VGA не озвався (його можна ввімкнути вручну).
+        heading(y + 8, "Output");
+        {
             static const int order[3] = {1, 2, 0};
-            int nconn = 0;
-            for (int p : order) if (gpu::port_connected(p)) ++nconn;
-            if (nconn > 1) {
-                int bx = B;
-                for (int p : order) {
-                    if (!gpu::port_connected(p)) continue;
-                    button(bx, y, 100, 32, gpu::port_name(p), e.port == p, kPortBtn[p]);
-                    bx += 106;
-                }
-                c.draw_text(bx + 6, y + 12, "one outside screen at a time", dim, 1);
-                y += 40;
+            const int want = gpu::ext_port_wanted();
+            int64_t bx = B;
+            button(bx, y, 72, 32, "Auto", want < 0, port_btn<-1>);
+            bx += 78;
+            for (int p : order) {
+                if (!gpu::port_present(p)) continue;
+                button(bx, y, 78, 32, gpu::port_name(p), want == p, kPortBtn[p]);
+                bx += 84;
             }
+            y += 38;
+            for (int p : order) {
+                if (!gpu::port_present(p)) continue;
+                const int st = gpu::port_state(p);
+                Text t; t << gpu::port_name(p) << ": ";
+                if (st == gpu::PortNone) t << "no monitor found";
+                else if (st == gpu::PortForced) t << "no answer, turned on by hand";
+                else t << gpu::port_monitor(p) << (st == gpu::PortSensed ? " (did not name its modes)" : "");
+                if (e.on && e.port == p) t << " - on";
+                y += note(B, y, t.c_str());
+            }
+            if (gpu::port_state(0) == gpu::PortNone) y += note(B, y, "VGA monitor not found? Click VGA: it turns on anyway.");
+            else if (gpu::port_state(0) == gpu::PortForced) y += note(B, y, "No picture? Try 1024x768, or click Auto to go back.");
+            y += 8;
         }
         if (e.connected) {                                     // як показувати: дублювати екран чи розширити стіл праворуч
             button(B, y, 100, 32, "Mirror", !go.extend, gpu_toggle<3>);
             button(B + 106, y, 100, 32, "Extend", go.extend, gpu_toggle<4>);
-            c.draw_text(B + 218, y + 12, go.extend ? "monitor is to the right of the screen" : "same picture on both", dim, 1);
+            note(B + 218, y + 12, go.extend ? "monitor is to the right of the screen" : "same picture on both");
             y += 40;
         }
-        g_em_n = e.connected ? gpu::ext_modes(g_em, 8) : 0;
+        g_em_n = e.connected ? gpu::ext_modes(g_em, 12) : 0;
         for (int i = 0; i < g_em_n; ++i) {
             Text t; t << uint64_t(g_em[i].w) << "x" << uint64_t(g_em[i].h);
-            button(B + (i % 4) * 106, y + (i / 4) * 38, 100, 32, t.c_str(), e.on && g_em[i].w == e.w && g_em[i].h == e.h, kExtBtn[i]);
+            button(B + (i % cols) * 106, y + (i / cols) * 38, 100, 32, t.c_str(), e.on && g_em[i].w == e.w && g_em[i].h == e.h, kExtBtn[i]);
         }
-        if (g_em_n) { y += ((g_em_n + 3) / 4) * 38; c.draw_text(B, y, go.extend ? "The monitor shows its own part of the desktop." : "Picture is scaled to fit the monitor.", dim, 1); y += 20; }
+        if (g_em_n) { y += ((g_em_n + cols - 1) / cols) * 38; y += note(B, y, go.extend ? "The monitor shows its own part of the desktop." : "Picture is scaled to fit the monitor."); y += 8; }
         y += 8;
         heading(y + 8, "No tearing");
         button(B, y, 72, 32, go.vsync ? "On" : "Off", go.vsync, gpu_toggle<0>);
-        c.draw_text(B + 84, y + 12, gpu::status_line(1), dim, 1);
+        note(B + 84, y + 12, gpu::status_line(1));
         y += 40;
         heading(y + 8, "2D / 3D");
         button(B, y, 72, 32, go.blitter ? "On" : "Off", go.blitter, gpu_toggle<1>);
-        { Text t; t << "2D: " << gpu::status_line(2) << ", 3D: " << gpu::status_line(3); c.draw_text(B + 84, y + 12, t.c_str(), dim, 1); }
-        y += 40;
+        { Text t; t << "2D: " << gpu::status_line(2) << ", 3D: " << gpu::status_line(3); const int64_t h = note(B + 84, y + 12, t.c_str()); y += h > 24 ? h + 16 : 40; }
         heading(y + 4, "Memory");
-        c.draw_text(B, y + 4, gpu::status_line(0), dim, 1);
+        note(B, y + 8, gpu::status_line(0));
         break;
     }
     case PPower: {
@@ -807,7 +894,7 @@ void SettingsWindow::refresh() {
         int64_t y = 236;
         if (!nk) c.draw_text(X, y + 6, g_config_dir[0] ? "none yet - connect to a network or add one" : "no disk: networks are not saved", dim, 1);
         const int64_t bw = 4 * 6 + 84 + 44 + 92 + 76;               // ширина кнопок рядка
-        for (int i = 0; i < nk && i < 16 && y + 30 <= kH - 6; ++i, y += 34) {
+        for (int i = 0; i < nk && i < 16; ++i, y += 34) {
             char ssid[33]; bool autoc;
             if (!wifi::saved_info(i, ssid, autoc)) break;
             const char* cur = wifi::connected_ssid();
@@ -906,6 +993,15 @@ void SettingsWindow::refresh() {
         break;
     }
     }
+    canvas_ = nullptr;
+    page_h_ = c.max_y + 14;
+    need_w_ = c.max_x + 16 > SettingsWindow::kW ? c.max_x + 16 : SettingsWindow::kW;
+    need_h_ = c.max_y + 14 > SettingsWindow::kH ? c.max_y + 14 : SettingsWindow::kH;
+    if (c.max_y + 14 > kH) {                                   // не влазить навіть так — смужка прокрутки (колесо миші)
+        const int64_t total = c.max_y + 14, len = kH * kH / total;
+        fb.fill_rect(uint64_t(kW - 5), uint64_t(scroll_ * (kH - len) / (total - kH > 0 ? total - kH : 1)), 4, uint64_t(len), {110, 102, 150});
+    }
+    fit();
     mark_dirty({0, 0, kW, kH});
 }
 

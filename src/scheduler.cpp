@@ -262,6 +262,13 @@ bool kill(uint32_t id) {
     return false;
 }
 
+bool alive(uint32_t id) {
+    IrqGuard guard;
+    if (g_only && g_only->id != id) return false;
+    for (int i = 0; i < g_count; ++i) if (g_threads[i]->id == id) return g_threads[i]->state != State::Dead;
+    return false;
+}
+
 void on_tick() {
     if (!g_running) return;
     const uint64_t now = timer::ticks();

@@ -756,12 +756,90 @@ bool read_edid_block(uint32_t pin, int block, uint8_t out[128]) {
     return sum == 0;
 }
 
-bool read_edid(uint32_t pin, uint8_t out[256]) {
-    if (!read_edid_block(pin, 0, out)) return false;
+// Той самий EDID, але лініями DDC керуємо самі, біт за бітом (регістр GPIO). GMBUS із деякими
+// моніторами на VGA не домовляється — i915 у такому разі робить так само (intel_crt_get_edid).
+// Регістри й біти: intel_gmbus.c / intel_gmbus_regs.h.
+constexpr uint32_t GPIOA = 0x5010;                            // VGA DDC; GPIOB = +4 ...
+constexpr uint32_t GPIO_CLOCK_DIR_MASK = 1u << 0, GPIO_CLOCK_DIR_OUT = 1u << 1, GPIO_CLOCK_VAL_MASK = 1u << 2,
+                   GPIO_CLOCK_VAL_IN = 1u << 4, GPIO_CLOCK_PULLUP_DISABLE = 1u << 5;
+constexpr uint32_t GPIO_DATA_DIR_MASK = 1u << 8, GPIO_DATA_DIR_OUT = 1u << 9, GPIO_DATA_VAL_MASK = 1u << 10,
+                   GPIO_DATA_VAL_IN = 1u << 12, GPIO_DATA_PULLUP_DISABLE = 1u << 13;
+struct BitBus {
+    uint32_t reg;
+    uint32_t keep() const { return rd(reg) & (GPIO_DATA_PULLUP_DISABLE | GPIO_CLOCK_PULLUP_DISABLE); }
+    void put(uint32_t v) { wr(reg, keep() | v); (void)rd(reg); }
+    void data(bool hi) { put(hi ? GPIO_DATA_DIR_MASK : GPIO_DATA_DIR_MASK | GPIO_DATA_DIR_OUT | GPIO_DATA_VAL_MASK); tiny_us(5); }
+    void clock_low() { put(GPIO_CLOCK_DIR_MASK | GPIO_CLOCK_DIR_OUT | GPIO_CLOCK_VAL_MASK); tiny_us(5); }
+    bool clock_high() {                                       // відпустити SCL і дочекатися (монітор може притримати)
+        put(GPIO_CLOCK_DIR_MASK);
+        const bool ok = spin_until([&] { const uint32_t k = keep(); wr(reg, k | GPIO_CLOCK_DIR_MASK); wr(reg, k); return (rd(reg) & GPIO_CLOCK_VAL_IN) != 0; }, 2200);
+        tiny_us(5);
+        return ok;
+    }
+    bool data_in() { const uint32_t k = keep(); wr(reg, k | GPIO_DATA_DIR_MASK); wr(reg, k); return (rd(reg) & GPIO_DATA_VAL_IN) != 0; }
+    bool start() { data(true); if (!clock_high()) return false; data(false); clock_low(); return true; }
+    void stop() { data(false); clock_high(); data(true); }
+    bool write(uint8_t b) {                                   // true — отримали ACK
+        for (int i = 7; i >= 0; --i) { data((b >> i) & 1); if (!clock_high()) return false; clock_low(); }
+        data(true);
+        if (!clock_high()) return false;
+        const bool ack = !data_in();
+        clock_low();
+        return ack;
+    }
+    bool read(uint8_t& b, bool ack) {
+        data(true);
+        b = 0;
+        for (int i = 0; i < 8; ++i) { if (!clock_high()) return false; b = uint8_t(b << 1 | (data_in() ? 1 : 0)); clock_low(); }
+        data(!ack);
+        if (!clock_high()) return false;
+        clock_low();
+        data(true);
+        return true;
+    }
+};
+bool read_edid_block_gpio(uint32_t reg, int block, uint8_t out[128]) {
+    gmbus_reset();                                            // лінії має відпустити GMBUS
+    BitBus b{reg};
+    bool ok = b.start() && b.write(0x50 << 1) && b.write(uint8_t(block * 128)) && b.start() && b.write(0x50 << 1 | 1);
+    for (int i = 0; ok && i < 128; ++i) ok = b.read(out[i], i != 127);
+    b.stop();
+    if (!ok) return false;
+    uint8_t sum = 0;
+    for (int i = 0; i < 128; ++i) sum = uint8_t(sum + out[i]);
+    return sum == 0;
+}
+
+bool read_edid(uint32_t pin, uint8_t out[256], bool gpio = false) {
+    auto block = [&](int n, uint8_t* p) { return gpio ? read_edid_block_gpio(GPIOA, n, p) : read_edid_block(pin, n, p); };
+    if (!block(0, out)) return false;
     static const uint8_t hdr[8] = {0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0};
     for (int i = 0; i < 8; ++i) if (out[i] != hdr[i]) return false;
-    if (out[126] == 0 || !read_edid_block(pin, 1, out + 128)) for (int i = 128; i < 256; ++i) out[i] = 0;
+    if (out[126] == 0 || !block(1, out + 128)) for (int i = 128; i < 256; ++i) out[i] = 0;
     return true;
+}
+
+// Чи є на VGA монітор, навіть якщо EDID не читається: контролер міряє навантаження на лініях
+// кольору (intel_crt_detect_hotplug; подвійна перевірка — як там для 4-ї серії).
+constexpr uint32_t PORT_HOTPLUG_EN = 0x61110, PORT_HOTPLUG_STAT = 0x61114;
+constexpr uint32_t CRT_HOTPLUG_FORCE_DETECT = 1u << 3, CRT_HOTPLUG_ACTIVATION_PERIOD_64 = 1u << 8, CRT_HOTPLUG_VOLTAGE_COMPARE_50 = 1u << 5,
+                   CRT_HOTPLUG_VOLTAGE_COMPARE_MASK = 3u << 5, CRT_HOTPLUG_MONITOR_MASK = 3u << 8, CRT_HOTPLUG_INT_STATUS = 1u << 11;
+bool vga_load_detect() {                                      // лише з потоку: може чекати до секунди
+    const uint32_t en = (rd(PORT_HOTPLUG_EN) & ~(CRT_HOTPLUG_VOLTAGE_COMPARE_MASK | CRT_HOTPLUG_FORCE_DETECT))
+                        | CRT_HOTPLUG_ACTIVATION_PERIOD_64 | CRT_HOTPLUG_VOLTAGE_COMPARE_50;
+    bool done = false;
+    for (int i = 0; i < 2; ++i) {
+        wr(PORT_HOTPLUG_EN, en | CRT_HOTPLUG_FORCE_DETECT);
+        done = false;
+        for (const uint64_t end = now_ms() + 1000; now_ms() < end;) {
+            if (!(rd(PORT_HOTPLUG_EN) & CRT_HOTPLUG_FORCE_DETECT)) { done = true; break; }
+            sched::sleep_ms(10);
+        }
+    }
+    const bool found = done && (rd(PORT_HOTPLUG_STAT) & CRT_HOTPLUG_MONITOR_MASK) != 0;
+    wr(PORT_HOTPLUG_STAT, CRT_HOTPLUG_INT_STATUS);
+    wr(PORT_HOTPLUG_EN, en);
+    return found;
 }
 
 struct Timing {
@@ -878,7 +956,32 @@ struct Ext {
     int port = -1;                 // на якому роз'ємі зараз показуємо
     int want_w = 0, want_h = 0;    // режим, який вибрав користувач (0 — найкращий)
     int want_port = -1;            // роз'єм, який вибрав користувач (-1 — сам: HDMI, потім VGA)
+    int how[3] = {0, 0, 0};        // як знайшли монітор: PortState
+    volatile bool force_vga = false;   // користувач натиснув VGA, хоча монітор не озвався (до перезапуску)
 } X;
+
+// Монітор без EDID: поширені режими 60 Гц. 1024x768 — перший: його показує будь-який VGA-монітор (так само в Linux).
+int standard_modes(const Port& port, ExtMode* out) {
+    int n = 0;
+    for (const Timing& t : kDmt) if (t.clock_khz <= port.max_khz && n < kMaxModes) out[n++] = {t, t.hact == 1024 && t.vact == 768};
+    return n;
+}
+
+// Конвеєр для монітора міг увімкнути BIOS (кабель був під час старту): вимкнути все, що на ньому, інакше
+// свій режим на нього не поставити. Конвеєр вбудованого екрана не чіпаємо ніколи.
+void release_pipe_locked() {
+    const int pipe = 1 - S.pipe, plane = 1 - S.plane;
+    if (!(rd(gm45::PIPECONF(pipe)) & gm45::PIPE_ENABLE)) return;
+    for (const Port& p : g_ports) {
+        const uint32_t v = rd(p.reg);
+        if ((v & (1u << 31)) && int((v >> 30) & 1) == pipe) wr(p.reg, v & ~(1u << 31));
+    }
+    wr(gm45::DSPCNTR(plane), rd(gm45::DSPCNTR(plane)) & ~gm45::PLANE_ENABLE);
+    wr(gm45::DSPSURF(plane), 0);
+    wr(gm45::PIPECONF(pipe), rd(gm45::PIPECONF(pipe)) & ~gm45::PIPE_ENABLE);
+    wait_reg(gm45::PIPECONF(pipe), gm45::PIPE_STATE_ON, false, 100);
+    wr(gm45::DPLL(pipe), rd(gm45::DPLL(pipe)) & ~(1u << 31));
+}
 
 void ext_off_locked() {
     if (!S.ext_on) return;
@@ -898,9 +1001,12 @@ void ext_off_locked() {
 // без увімкнення (HDMI), PLL, конвеєр, площина, увімкнення порту).
 bool ext_on_locked(const Timing& t, const Port& port) {
     const int pipe = 1 - S.pipe, plane = 1 - S.plane;
-    if (rd(gm45::PIPECONF(pipe)) & gm45::PIPE_ENABLE) return false;   // конвеєр уже чимось зайнятий
     Pll pll;
     if (!find_pll(int(t.clock_khz), pll)) return false;
+    // VGA міг світити BIOS — копією вбудованого екрана: від'єднати, поки налаштовуємо свій конвеєр.
+    if (!port.hdmi) wr(ADPA, rd(ADPA) & ~ADPA_DAC_ENABLE);
+    release_pipe_locked();
+    if (rd(gm45::PIPECONF(pipe)) & gm45::PIPE_ENABLE) return false;
     const uint64_t pitch = (uint64_t(t.hact) * 4 + 63) & ~63ull;
     const uint64_t bytes = pitch * uint64_t(t.vact);
     if (bytes > S.ext_bytes) {                                // кадр для монітора (один раз, із запасом)
@@ -1061,7 +1167,8 @@ volatile bool g_detect_request = false;
 
 void hotplug_thread(void*) {
     uint8_t e[256];
-    uint64_t next = 0;
+    uint64_t next = 0, load_next = 0;
+    bool vga_load = false;
     for (;;) {
         if (g_detect_request || now_ms() >= next) {
             const bool force = g_detect_request;
@@ -1072,6 +1179,31 @@ void hotplug_thread(void*) {
                 if (!g_ports[p].present) continue;
                 bool ok = read_edid(g_ports[p].pin, e);
                 if (!ok && X.connected[p]) { timer::sleep_ms(20); ok = read_edid(g_ports[p].pin, e); }   // друга спроба
+                int how = ok ? PortEdid : PortNone;
+                if (p == 0 && !ok) {                          // VGA: EDID по бітах, потім — чи є навантаження на лініях
+                    if (read_edid(0, e, true)) { ok = true; how = PortEdidGpio; }
+                    else {
+                        // Перевірка навантаження довша — рідше (або коли натиснули Detect).
+                        if (force || X.connected[0] || now_ms() >= load_next) { load_next = now_ms() + 9000; vga_load = vga_load_detect(); }
+                        how = vga_load ? PortSensed : X.force_vga ? PortForced : PortNone;
+                    }
+                    if (how >= PortSensed && X.how[0] && X.how[0] < PortSensed && vga_load) continue;   // EDID знаємо з минулого разу
+                    if (how >= PortSensed) {
+                        const bool same = X.connected[0] && X.how[0] >= PortSensed;
+                        X.how[0] = how;
+                        if (same) continue;
+                        changed = true;
+                        for (int i = 0; i < 256; ++i) X.edid[0][i] = 0;
+                        X.nmodes[0] = standard_modes(g_ports[0], X.modes[0]);
+                        const char* nm = "VGA monitor";
+                        int k = 0;
+                        for (; nm[k]; ++k) X.names[0][k] = nm[k];
+                        X.names[0][k] = 0;
+                        X.connected[0] = true;
+                        continue;
+                    }
+                }
+                X.how[p] = how;
                 bool same = ok == X.connected[p];
                 if (same && ok) for (int i = 0; i < 256; ++i) if (e[i] != X.edid[p][i]) { same = false; break; }
                 if (same) continue;
@@ -1607,6 +1739,10 @@ int ext_modes(Mode* out, int max) {
 }
 void set_ext_mode(int w, int h) { X.want_w = w; X.want_h = h; detect_now(); }
 void set_ext_port(int p) { X.want_port = p >= 0 && p < 3 ? p : -1; detect_now(); }
+void force_vga(bool on) { X.force_vga = on; }
+int port_state(int p) { return p >= 0 && p < 3 ? X.how[p] : PortNone; }
+bool port_present(int p) { return p >= 0 && p < 3 && g_ports[p].present; }
+const char* port_monitor(int p) { return port_connected(p) ? X.names[p] : ""; }
 int ext_port_wanted() { return X.want_port; }
 bool port_connected(int p) { return p >= 0 && p < 3 && X.connected[p] && X.nmodes[p] > 0; }
 void ext_wanted(int& w, int& h) { w = X.want_w; h = X.want_h; }
@@ -1725,6 +1861,13 @@ void report() {
     console.print("  video memory used: ").dec(S.next / 1024 / 1024).print(" MB");
     if (S.sys_pages) console.print(" (").dec(uint64_t(S.sys_pages) * 4 / 1024).print(" MB of it from RAM)");
     console.print('\n');
+    static const char* const kHow[5] = {"nothing", "monitor (EDID)", "monitor (EDID by GPIO)", "monitor without EDID", "turned on by hand"};
+    for (int p = 0; p < 3; ++p) {
+        if (!g_ports[p].present) continue;
+        console.print("  port ").print(g_ports[p].name).print(": ").print(kHow[X.how[p]]).print(", reg ").hex(rd(g_ports[p].reg), 8);
+        if (p == 0) console.print(", sense ").hex(rd(PORT_HOTPLUG_STAT), 8);
+        console.print('\n');
+    }
     console.print("  external ");
     console.print(port_name(X.port)).print(": ");
     if (S.ext_on) console.print(S.ext_name[0] ? S.ext_name : "monitor").print(" ").dec(uint64_t(S.ext_w)).print('x').dec(uint64_t(S.ext_h))

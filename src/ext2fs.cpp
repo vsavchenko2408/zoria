@@ -129,11 +129,16 @@ uint8_t* Ext2Fs::block(uint32_t n, bool load) {
     return c.data;
 }
 
+void Ext2Fs::forget(uint32_t first, uint32_t count) {
+    for (auto& c : cache_) if (c.valid && c.block >= first && c.block - first < count) c.valid = c.dirty = false;
+}
+
 void Ext2Fs::dirty(uint32_t n) {
     for (auto& c : cache_) if (c.valid && c.block == n) { c.dirty = true; return; }
 }
 
 void Ext2Fs::sync() {
+    ReLockGuard guard(lock_);
     if (meta_dirty_) {
         // Суперблок (байти 1024..2047 від початку ФС) і таблиця груп.
         put32(super_, SB_WTIME, rtc::unix_time());
@@ -220,7 +225,7 @@ void Ext2Fs::free_inode(uint32_t ino, bool dir) {
 // =====================================================================================
 // Блоки даних
 // =====================================================================================
-uint32_t Ext2Fs::alloc_block(uint32_t near_group) {
+uint32_t Ext2Fs::alloc_block(uint32_t near_group, bool raw) {
     for (uint32_t i = 0; i < group_count_; ++i) {
         const uint32_t g = (near_group + i) % group_count_;
         if (!groups_[g].free_blocks) continue;
@@ -237,6 +242,7 @@ uint32_t Ext2Fs::alloc_block(uint32_t near_group) {
                 put32(super_, SB_FREE_BLOCKS, get32(super_, SB_FREE_BLOCKS) - 1);
                 meta_dirty_ = true;
                 const uint32_t b = first_data_block_ + g * blocks_per_group_ + bit;
+                if (raw) { forget(b, 1); return b; }
                 // Новий блок — нулі. Читати з диска не треба, але якщо він ще в кеші
                 // зі старим вмістом (щойно звільнений), обов'язково обнулити.
                 uint8_t* nb = block(b, false);
@@ -262,21 +268,21 @@ void Ext2Fs::free_block(uint32_t b) {
 }
 
 // Номер блоку диска для index-го блоку файлу (з виділенням, якщо allocate).
-uint32_t Ext2Fs::file_block(Inode& ino, uint32_t index, bool allocate, uint32_t near_group) {
+uint32_t Ext2Fs::file_block(Inode& ino, uint32_t index, bool allocate, uint32_t near_group, bool raw) {
     const uint32_t per = block_size_ / 4;
-    auto get_or_alloc = [&](uint32_t& slot) -> uint32_t {
+    auto get_or_alloc = [&](uint32_t& slot, bool data = false) -> uint32_t {
         if (!slot && allocate) {
-            slot = alloc_block(near_group);
+            slot = alloc_block(near_group, data && raw);
             if (slot) ino.blocks += sectors_per_block_;
         }
         return slot;
     };
-    auto slot_in = [&](uint32_t table, uint32_t i) -> uint32_t {   // запис у блоці-таблиці
+    auto slot_in = [&](uint32_t table, uint32_t i, bool data = false) -> uint32_t {   // запис у блоці-таблиці
         uint8_t* t = block(table);
         if (!t) return 0;
         uint32_t v = get32(t, int(i * 4));
         if (!v && allocate) {
-            v = alloc_block(near_group);
+            v = alloc_block(near_group, data && raw);
             if (!v) return 0;
             ino.blocks += sectors_per_block_;
             t = block(table);                       // кеш міг витіснити — беремо знову
@@ -286,18 +292,18 @@ uint32_t Ext2Fs::file_block(Inode& ino, uint32_t index, bool allocate, uint32_t 
         return v;
     };
 
-    if (index < 12) return get_or_alloc(ino.block[index]);
+    if (index < 12) return get_or_alloc(ino.block[index], true);
     index -= 12;
     if (index < per) {
         const uint32_t ind = get_or_alloc(ino.block[12]);
-        return ind ? slot_in(ind, index) : 0;
+        return ind ? slot_in(ind, index, true) : 0;
     }
     index -= per;
     if (index < per * per) {
         const uint32_t dind = get_or_alloc(ino.block[13]);
         if (!dind) return 0;
         const uint32_t ind = slot_in(dind, index / per);
-        return ind ? slot_in(ind, index % per) : 0;
+        return ind ? slot_in(ind, index % per, true) : 0;
     }
     return 0; // потрійно непрямі блоки не потрібні: файли до ~4 ГБ
 }
@@ -461,6 +467,7 @@ bool Ext2Fs::remove_entry(uint32_t dir, const char* name) {
 // Операції VFS
 // =====================================================================================
 bool Ext2Fs::stat(const char* path, vfs::Entry& out) {
+    ReLockGuard guard(lock_);
     const uint32_t ino = lookup(path);
     Inode in;
     if (!ino || !read_inode(ino, in)) return false;
@@ -475,6 +482,7 @@ bool Ext2Fs::stat(const char* path, vfs::Entry& out) {
 }
 
 bool Ext2Fs::list(const char* path, vfs::ListFn fn, void* ctx) {
+    ReLockGuard guard(lock_);
     const uint32_t dir = lookup(path);
     if (!dir) return false;
     return for_each_dirent(dir, [&](uint32_t, uint32_t, DirEntry* e) {
@@ -492,6 +500,7 @@ bool Ext2Fs::list(const char* path, vfs::ListFn fn, void* ctx) {
 }
 
 int64_t Ext2Fs::read(const char* path, uint64_t offset, void* buf, uint64_t len) {
+    ReLockGuard guard(lock_);
     const uint32_t ino = lookup(path);
     Inode in;
     if (!ino || !read_inode(ino, in) || (in.mode & S_IFDIR)) return -1;
@@ -518,6 +527,7 @@ int64_t Ext2Fs::read(const char* path, uint64_t offset, void* buf, uint64_t len)
 }
 
 bool Ext2Fs::create(const char* path) {
+    ReLockGuard guard(lock_);
     if (lookup(path)) return true;                      // вже існує
     uint32_t parent;
     const char* leaf;
@@ -534,6 +544,7 @@ bool Ext2Fs::create(const char* path) {
 }
 
 bool Ext2Fs::mkdir(const char* path) {
+    ReLockGuard guard(lock_);
     if (lookup(path)) return false;
     uint32_t parent;
     const char* leaf;
@@ -566,6 +577,7 @@ bool Ext2Fs::mkdir(const char* path) {
 }
 
 int64_t Ext2Fs::write(const char* path, uint64_t offset, const void* buf, uint64_t len) {
+    ReLockGuard guard(lock_);
     const uint32_t ino = lookup(path);
     Inode in;
     if (!ino || !read_inode(ino, in) || (in.mode & S_IFDIR)) return -1;
@@ -574,6 +586,20 @@ int64_t Ext2Fs::write(const char* path, uint64_t offset, const void* buf, uint64
     while (done < len) {
         const uint64_t pos = offset + done;
         const uint32_t in_block = uint32_t(pos % block_size_);
+        // Цілі блоки — повз кеш, одним записом на всю неперервну ділянку диска (відео, знімки):
+        // інакше кожні 4 КБ були б окремою командою диску.
+        if (!in_block && len - done >= block_size_) {
+            const uint32_t group = group_of_inode(ino), index = uint32_t(pos / block_size_);
+            const uint64_t want = (len - done) / block_size_;
+            const uint32_t first = file_block(in, index, true, group, true);
+            if (!first) break;                              // диск заповнений
+            uint32_t run = 1;
+            while (run < want && run < 256 && file_block(in, index + run, true, group, true) == first + run) ++run;
+            forget(first, run);
+            if (!dev_->write(uint64_t(first) * sectors_per_block_, run * sectors_per_block_, src + done)) break;
+            done += uint64_t(run) * block_size_;
+            continue;
+        }
         uint64_t n = block_size_ - in_block;
         if (n > len - done) n = len - done;
         const uint32_t bn = file_block(in, uint32_t(pos / block_size_), true, group_of_inode(ino));
@@ -591,6 +617,7 @@ int64_t Ext2Fs::write(const char* path, uint64_t offset, const void* buf, uint64
 }
 
 bool Ext2Fs::truncate(const char* path) {
+    ReLockGuard guard(lock_);
     const uint32_t ino = lookup(path);
     Inode in;
     if (!ino || !read_inode(ino, in) || (in.mode & S_IFDIR)) return false;
@@ -600,6 +627,7 @@ bool Ext2Fs::truncate(const char* path) {
 }
 
 bool Ext2Fs::remove(const char* path) {
+    ReLockGuard guard(lock_);
     uint32_t parent;
     const char* leaf;
     if (!split_parent(path, parent, leaf)) return false;
@@ -633,6 +661,7 @@ bool Ext2Fs::remove(const char* path) {
 // Перейменувати або перенести в іншу теку того самого диска: новий запис + прибрати старий.
 // Дані не копіюються — inode той самий.
 bool Ext2Fs::rename(const char* from, const char* to) {
+    ReLockGuard guard(lock_);
     const uint32_t ino = lookup(from);
     if (!ino || ino < FIRST_INO || lookup(to)) return false;          // ціль уже існує — не затираємо
     const int fl = str_len(from);

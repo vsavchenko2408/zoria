@@ -5,6 +5,7 @@
 // Підтримується: блоки 1-4 КБ, прямі/непрямі/подвійно непрямі блоки (файли до 4 ГБ),
 // властивості filetype і sparse_super. Без журналу (це вже ext3) і без extents (ext4).
 #pragma once
+#include "relock.hpp"
 #include "vfs.hpp"
 #include "block.hpp"
 
@@ -66,9 +67,10 @@ private:
     void free_inode(uint32_t ino, bool dir);
 
     // ---- блоки ----
-    uint32_t alloc_block(uint32_t near_group);
+    uint32_t alloc_block(uint32_t near_group, bool raw = false);   // raw — блок одразу буде переписано, нулі не потрібні
     void free_block(uint32_t b);
-    uint32_t file_block(Inode& ino, uint32_t index, bool allocate, uint32_t near_group);
+    uint32_t file_block(Inode& ino, uint32_t index, bool allocate, uint32_t near_group, bool raw = false);
+    void forget(uint32_t first, uint32_t count);             // прибрати блоки з кешу (пишемо повз нього)
     void free_all_blocks(Inode& ino);
 
     // ---- теки ----
@@ -94,4 +96,5 @@ private:
     struct CacheEntry { uint32_t block; uint64_t stamp; bool valid, dirty; uint8_t* data; };
     CacheEntry cache_[kCache] = {};
     uint64_t clock_ = 0;
+    ReLock lock_;                                             // одна операція за раз (кеш блоків спільний)
 };

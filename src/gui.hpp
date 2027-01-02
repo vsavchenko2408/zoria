@@ -7,6 +7,7 @@
 //  * коли щось змінилось, позначаємо "брудний" прямокутник, і тільки його
 //    перескладаємо: фон -> вікна знизу вгору -> курсор -> копія на екран.
 #pragma once
+#include "lock.hpp"
 #include <stdint.h>
 #include "framebuffer.hpp"
 
@@ -73,6 +74,7 @@ public:
 
     bool visible = true;
     bool minimized = false;   // згорнуте кнопкою на панелі (не закрите)
+    bool fitting = false;     // розмір міняє робочий стіл (fit_window), а не користувач
     bool maximized = false;   // розгорнуте на весь екран (подвійний клік по заголовку)
     Rect restore_frame;       // де було вікно до розгортання
 
@@ -184,6 +186,8 @@ public:
 
     void on_mouse(int dx, int dy, uint8_t buttons, int wheel = 0);
     void toggle_maximize(Window* w);   // виконується в update()
+    // Розмір вмісту cw x ch, але не більше за робочу область монітора; вікно лишається на екрані цілком. Виконується в update().
+    void fit_window(Window* w, int64_t cw, int64_t ch) { IrqGuard g; fit_ = w; fit_w_ = cw; fit_h_ = ch; }
     void on_second();          // годинник і вікна, що оновлюються щосекунди
     void update();             // зібрати зміни вікон і перемалювати брудне
     void flush_all();          // перемалювати весь екран негайно
@@ -388,6 +392,8 @@ private:
     Window* dragging_ = nullptr;
     Window* resizing_ = nullptr;         // тягнуть за кут: показуємо рамку майбутнього розміру
     Rect resize_preview_;
+    Window* fit_ = nullptr;
+    int64_t fit_w_ = 0, fit_h_ = 0;
     Window* resize_apply_ = nullptr;     // відпустили — застосувати в update()
     int64_t resize_cw_ = 0, resize_ch_ = 0;
     Window* maximize_ = nullptr;         // подвійний клік по заголовку — розгорнути/повернути в update()

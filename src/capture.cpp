@@ -296,15 +296,18 @@ void settings_text(char* out, int cap) {
     t[n++] = char('0' + g_set.timer / 5); t[n++] = ',';
     t[n++] = g_set.pointer ? '1' : '0'; t[n++] = ',';
     t[n++] = g_set.fps == 60 ? '3' : g_set.fps == 30 ? '2' : g_set.fps == 15 ? '1' : '0'; t[n++] = ',';
-    t[n++] = char('0' + g_set.size); t[n++] = '\n'; t[n] = 0;
+    t[n++] = char('0' + g_set.size); t[n++] = ','; t[n++] = '2'; t[n++] = '\n'; t[n] = 0;   // 2 — версія запису
     copy_str(out, t, cap);
 }
 
-void load_settings(const char* s) {               // "m,t,p,f,h" після "cap="
-    int v[5] = {0, 0, 1, 0, 0}, k = 0;
-    for (; *s && *s != '\n' && k < 5; ++s) { if (*s == ',') { ++k; continue; } if (*s >= '0' && *s <= '9') v[k] = *s - '0'; }
+void load_settings(const char* s) {               // "m,t,p,f,h,версія" після "cap="
+    int v[6] = {0, 0, 1, 0, 0, 0}, k = 0;
+    for (; *s && *s != '\n' && k < 6; ++s) { if (*s == ',') { ++k; continue; } if (*s >= '0' && *s <= '9') v[k] = *s - '0'; }
     g_set.mic = v[0]; g_set.timer = v[1] == 1 ? 5 : v[1] == 2 ? 10 : 0; g_set.pointer = v[2];
     g_set.fps = v[3] == 3 ? 60 : v[3] == 2 ? 30 : v[3] == 1 ? 15 : 10;
+    // До v0.57 за замовчуванням було 10 кадрів/с, і це число зберігалось саме собою з будь-яким іншим
+    // налаштуванням: старий запис без версії — не вибір користувача.
+    if (v[5] < 2 && g_set.fps < 30) g_set.fps = 30;
     g_set.size = v[4] <= 2 ? v[4] : 0;
 }
 
@@ -333,6 +336,10 @@ void rec_finished(bool ok, const char* path) {
     for (const char* p = g_rec_path; *p; ++p) if (*p == '/') name = p + 1;
     static char shown[64];
     copy_str(shown, name, sizeof(shown));
+    if (path && path[0]) {                                // програма додала, скільки часу йшло на кадр
+        int n = 0; while (shown[n]) ++n;
+        if (n < 50) { shown[n++] = ','; shown[n++] = ' '; copy_str(shown + n, path, int(sizeof(shown)) - n); }
+    }
     gui::desktop.notify("Screen recording saved", shown, open_videos, 0);
 }
 

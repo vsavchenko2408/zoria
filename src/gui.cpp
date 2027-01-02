@@ -1370,6 +1370,7 @@ void Desktop::remove(Window* w) {
     if (capture_ == w) capture_ = nullptr;
     if (resizing_ == w) { invalidate(resize_preview_); resizing_ = nullptr; }
     if (resize_apply_ == w) resize_apply_ = nullptr;
+    if (fit_ == w) fit_ = nullptr;
     if (maximize_ == w) maximize_ = nullptr;
     if (title_click_win_ == w) title_click_win_ = nullptr;
     if (focused_ == w) {
@@ -2134,6 +2135,22 @@ void Desktop::update() {
             w->resize(resize_cw_, resize_ch_);
             invalidate(before);
             invalidate(w->frame());
+        }
+    }
+
+    if (fit_) {                                  // вікно просить розмір під свій вміст
+        IrqGuard g;
+        Window* w = fit_;
+        fit_ = nullptr;
+        bool alive = false;
+        for (int i = 0; i < count_; ++i) if (windows_[i] == w) alive = true;
+        if (alive && !w->maximized && w != resizing_ && w != dragging_) {
+            const Rect before = w->frame(), a = monitor_work(before), c = w->content_rect();
+            const int64_t cw = min64(fit_w_, a.w - 2 * Window::kBorder), ch = min64(fit_h_, a.h - Window::kTitleH - Window::kBorder);
+            if (cw != c.w || ch != c.h) { w->fitting = true; w->resize(cw, ch); w->fitting = false; }
+            const Rect f = w->frame();
+            w->move_to(max64(a.x, min64(f.x, a.x + a.w - f.w)), max64(a.y, min64(f.y, a.y + a.h - f.h)));
+            if (w->visible) { invalidate(before); invalidate(w->frame()); }
         }
     }
 

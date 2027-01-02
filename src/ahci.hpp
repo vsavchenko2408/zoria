@@ -2,6 +2,7 @@
 // Константи звірені з драйвером Linux (drivers/ata/ahci.h, include/linux/ata.h).
 // Читання і запис по 64 КБ за команду (16 сторінок DMA).
 #pragma once
+#include "relock.hpp"
 #include "block.hpp"
 
 namespace ahci {
@@ -37,6 +38,7 @@ private:
     uint8_t* dma_[kDmaPages] = {};
     uint64_t sectors_ = 0;
     char model_[41] = {};
+    ReLock lock_;                       // слот команди і DMA-буфери спільні для всіх потоків
 };
 
 bool init();                // знайти контролер і диски

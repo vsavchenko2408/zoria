@@ -50,6 +50,7 @@ void kicked();                                     // переривання в�
 void sleep_ms(uint64_t ms);
 [[noreturn]] void exit();
 bool kill(uint32_t id);
+bool alive(uint32_t id);                           // потік існує і може працювати (не завершений, не заморожений)
 void reap_dead();                                  // звільнити пам'ять завершених потоків
 
 void on_tick();                                    // з переривання таймера

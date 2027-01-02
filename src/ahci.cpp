@@ -214,6 +214,7 @@ bool Disk::command(uint8_t ata_cmd, uint64_t lba, uint16_t count, uint32_t bytes
 }
 
 bool Disk::read(uint64_t lba, uint32_t count, void* buf) {
+    ReLockGuard guard(lock_);
     auto* out = static_cast<uint8_t*>(buf);
     constexpr uint32_t kMax = kDmaPages * 8;          // 128 секторів за команду
     while (count) {
@@ -232,6 +233,7 @@ bool Disk::read(uint64_t lba, uint32_t count, void* buf) {
 }
 
 bool Disk::write(uint64_t lba, uint32_t count, const void* buf) {
+    ReLockGuard guard(lock_);
     const auto* in = static_cast<const uint8_t*>(buf);
     constexpr uint32_t kMax = kDmaPages * 8;
     while (count) {
@@ -249,7 +251,7 @@ bool Disk::write(uint64_t lba, uint32_t count, const void* buf) {
     return true;
 }
 
-bool Disk::flush() { return command(ATA_CMD_FLUSH_EXT, 0, 0, 0); }
+bool Disk::flush() { ReLockGuard guard(lock_); return command(ATA_CMD_FLUSH_EXT, 0, 0, 0); }
 
 bool init() {
     // Шукаємо PCI-клас 01/06/01: Mass storage / SATA / AHCI.

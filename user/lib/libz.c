@@ -1,4 +1,5 @@
 /* libz — реалізація мініатюрної libc поверх системних викликів Zoria. */
+#include <emmintrin.h>
 #include "../include/zoria.h"
 
 /* ================= системні виклики ================= */
@@ -97,10 +98,30 @@ int strncmp(const char* a, const char* b, size_t n) {
 }
 char* strcpy(char* d, const char* s) { char* r = d; while ((*d++ = *s++)) {} return r; }
 char* strcat(char* d, const char* s) { strcpy(d + strlen(d), s); return d; }
-void* memcpy(void* d, const void* s, size_t n) { unsigned char* a = d; const unsigned char* b = s; while (n--) *a++ = *b++; return d; }
-void* memset(void* d, int c, size_t n) { unsigned char* a = d; while (n--) *a++ = (unsigned char)c; return d; }
+/* Копіювання, заповнення й порівняння — по 16 байтів за раз (SSE2 є в кожному x86-64). */
+void* memcpy(void* d, const void* s, size_t n) {
+    unsigned char* a = d; const unsigned char* b = s;
+    for (; n >= 64; n -= 64, a += 64, b += 64) {
+        const __m128i x0 = _mm_loadu_si128((const __m128i*)b), x1 = _mm_loadu_si128((const __m128i*)(b + 16));
+        const __m128i x2 = _mm_loadu_si128((const __m128i*)(b + 32)), x3 = _mm_loadu_si128((const __m128i*)(b + 48));
+        _mm_storeu_si128((__m128i*)a, x0); _mm_storeu_si128((__m128i*)(a + 16), x1);
+        _mm_storeu_si128((__m128i*)(a + 32), x2); _mm_storeu_si128((__m128i*)(a + 48), x3);
+    }
+    for (; n >= 16; n -= 16, a += 16, b += 16) _mm_storeu_si128((__m128i*)a, _mm_loadu_si128((const __m128i*)b));
+    while (n--) *a++ = *b++;
+    return d;
+}
+void* memset(void* d, int c, size_t n) {
+    unsigned char* a = d;
+    const __m128i v = _mm_set1_epi8((char)c);
+    for (; n >= 16; n -= 16, a += 16) _mm_storeu_si128((__m128i*)a, v);
+    while (n--) *a++ = (unsigned char)c;
+    return d;
+}
 int memcmp(const void* x, const void* y, size_t n) {
     const unsigned char *a = x, *b = y;
+    for (; n >= 16; n -= 16, a += 16, b += 16)
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i*)a), _mm_loadu_si128((const __m128i*)b))) != 0xFFFF) break;
     for (; n; --n, ++a, ++b) if (*a != *b) return *a - *b;
     return 0;
 }

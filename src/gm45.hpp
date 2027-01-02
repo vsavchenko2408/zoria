@@ -84,6 +84,11 @@ void ext_wanted(int& w, int& h);
 void set_ext_port(int p);              // 0 — VGA, 1 — HDMI, 2 — HDMI 2, -1 — сам
 int ext_port_wanted();
 bool port_connected(int p);            // на роз'ємі є монітор (з режимами)
+enum PortState { PortNone, PortEdid, PortEdidGpio, PortSensed, PortForced };   // як знайшли монітор; два останні — без EDID
+int port_state(int p);
+bool port_present(int p);              // роз'єм є на платі
+const char* port_monitor(int p);       // назва монітора на роз'ємі ("" — немає)
+void force_vga(bool on);               // увімкнути VGA, навіть якщо монітор не озивається
 int panel_modes(Mode* out, int max);   // роздільності вбудованого екрана
 Mode panel_mode();
 Mode panel_target();                   // те, що зараз вмикається (або поточне)
