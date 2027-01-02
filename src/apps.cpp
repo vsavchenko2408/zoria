@@ -1268,6 +1268,24 @@ void open_sd(int) {
     args[n] = 0;
     shell::spawn_detached("/initrd/bin/files", args, "/home");
 }
+} // namespace
+bool storage_eject(const char* mount) {
+    bool ok = false;
+    const bool usb = mount[0] == 'u' && mount[1] == 's' && mount[2] == 'b' && mount[3] >= '0' && mount[3] <= '3';
+    const bool sd = mount[0] == 's' && mount[1] == 'd';
+    if (usb) {
+        const int slot = mount[3] - '0';
+        ok = usbmsd::eject(slot);
+        if (ok) g_stick_mount[slot][0] = 0;
+    } else if (sd) {
+        ok = sdhci::eject();
+        if (ok) g_sd_mount[0] = 0;
+    }
+    if (ok) gui::desktop.notify(usb ? "Flash drive ejected" : "SD card ejected", "Everything is saved. You can remove it now.");
+    return ok;
+}
+
+namespace {
 void sd_event(bool added, const char* mount, const char* detail) {
     if (!added) { g_sd_mount[0] = 0; gui::desktop.notify("SD card removed", "You can insert another one."); return; }
     int i = 0;

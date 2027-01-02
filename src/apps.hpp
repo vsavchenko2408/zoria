@@ -54,6 +54,7 @@ private:
 
 void start_desktop(Framebuffer* screen);  // створити робочий стіл і вікна
 SysMonWindow* sysmon();
+bool storage_eject(const char* mount);   // "usb0p1", "usb0", "sd0p1": безпечно вийняти носій
 const char* config_dir();                 // "/hd0p2/zoria" або "" (немає диска, куди писати)
 
 } // namespace apps

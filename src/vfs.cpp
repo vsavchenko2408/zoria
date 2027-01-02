@@ -219,3 +219,14 @@ bool SubdirFs::rename(const char* from, const char* to) {
 }
 
 } // namespace vfs
+
+namespace vfs {
+void sync_prefix(const char* prefix) {
+    for (int i = 0; i < mount_count(); ++i) {
+        const char* m = mount_name(i);
+        int k = 0;
+        while (prefix[k] && m[k] == prefix[k]) ++k;
+        if (!prefix[k]) if (FileSystem* fs = mount_fs(i)) fs->sync();
+    }
+}
+} // namespace vfs

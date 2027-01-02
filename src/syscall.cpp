@@ -9,6 +9,7 @@
 #include "userwin.hpp"
 #include "shell.hpp"
 #include "gui.hpp"
+#include "apps.hpp"
 #include "console.hpp"
 #include "keyboard.hpp"
 #include "scheduler.hpp"
@@ -400,6 +401,14 @@ void dispatch_body(InterruptFrame* f) {
             if (!perms::need_cap(p->perms, perms::Screen)) { r = E_DENIED; break; }
             const int64_t g = capture::grab(reinterpret_cast<uint32_t*>(a), x, y, w, h, (f->r8 >> 20) & 1);
             r = g < 0 ? uint64_t(E_DENIED) : uint64_t(g);
+            break;
+        }
+        case SYS_EJECT: {                               // безпечно вийняти носій
+            char name[24]; int n = 0;
+            if (!a || !user_range(a, 1)) { r = E_BADPTR; break; }
+            { const char* s = reinterpret_cast<const char*>(a); for (; n < 23 && user_range(a + uint64_t(n), 1) && s[n]; ++n) name[n] = s[n]; }
+            name[n] = 0;
+            r = apps::storage_eject(name) ? 0 : E_NOENT;
             break;
         }
         case SYS_DISK_SPACE: {                          // розмір носія для Files ("SD card 128 GB")

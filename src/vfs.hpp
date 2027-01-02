@@ -74,6 +74,7 @@ private:
     char buf_[kMaxPath];
 };
 void unmount_prefix(const char* prefix);
+void sync_prefix(const char* prefix);     // записати кеші всіх ФС, чиї імена починаються з prefix
 int mount_count();
 const char* mount_name(int i);
 FileSystem* mount_fs(int i);   // прибрати всі точки монтування, що починаються з prefix

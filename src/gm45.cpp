@@ -277,6 +277,9 @@ void set_backlight_percent(unsigned percent, bool remember) {
 // Адреса з Linux i915 (PCI_LBPC 0xf4, "legacy/combination backlight modes").
 constexpr uint8_t PCI_LBPC = 0xF4;
 
+uint32_t cfg_read(uint8_t off) { return pci::read32(g.bus, g.dev, g.fn, off); }
+void cfg_write(uint8_t off, uint32_t v) { pci::write32(g.bus, g.dev, g.fn, off, v); }
+
 uint8_t lbpc() {
     if (!init_device()) return 0;
     return uint8_t(pci::read32(g.bus, g.dev, g.fn, PCI_LBPC) & 0xFF);
@@ -488,6 +491,7 @@ struct State {
     Options opt;
     // 3D-рушій
     bool r3d = false;
+    bool r3d_busy = false;                     // зараз виконується 3D-пакет (для звіту про зависання)
     const char* r3d_why = "not started";
 } S;
 
@@ -544,6 +548,59 @@ uint32_t bench_fill(uint32_t* px, uint64_t words) {
     return uint32_t(ms * 1000 / frames);
 }
 
+// ---- Зависання GPU: знімок регістрів і скидання рушія рендерингу ------------------------------
+char g_hang[96];                               // що було в GPU, коли він завис (для команди gpu)
+void note_hang(const char* what) {
+    int k = 0;
+    auto put = [&](const char* t) { while (*t && k < 94) g_hang[k++] = *t++; };
+    auto hex = [&](uint32_t v) { for (int i = 7; i >= 0 && k < 94; --i) g_hang[k++] = "0123456789abcdef"[(v >> (i * 4)) & 15]; };
+    put(what);
+    put(": ACTHD "); hex(rd(0x2074));
+    put(" IPEHR "); hex(rd(0x2068));
+    put(" EIR "); hex(rd(0x20B0));
+    g_hang[k] = 0;
+}
+
+// Налаштування рушія, без яких g4x зависає на 3D (Linux: g4x_init_clock_gating, gen4/g4x workarounds).
+void gt_workarounds() {
+    wr(0x6204, 0);                                            // RENCLK_GATE_D1
+    wr(0x6208, (1u << 9) | (1u << 7) | (1u << 6));            // RENCLK_GATE_D2: не гасити такт VF, GS, CL
+    wr(0x6210, 0);                                            // RAMCLK_GATE_D
+    wr(0x2120, (1u << 16) | ((1u << 8) << 16) | (1u << 8));   // CACHE_MODE_0: без RC_OP_FLUSH, з CM0_PIPELINED_RENDER_FLUSH_DISABLE
+    wr(0x209C, ((1u << 6) << 16) | (1u << 6));                // MI_MODE: VS_TIMER_DISPATCH
+    wr(0x21D0, ((1u << 4) << 16) | (1u << 4));                // ECOSKPD: ECO_CONSTANT_BUFFER_SR_DISABLE
+    (void)rd(0x21D0);
+}
+
+// Скидання рендер-рушія через PCI-регістр GDRST (0xC0) — як g4x_do_reset у Linux. Дисплей не зачіпає.
+bool gpu_reset() {
+    auto cfg = [](uint8_t v) {
+        const uint32_t old = gm45::cfg_read(0xC0);
+        gm45::cfg_write(0xC0, (old & ~0xFFu) | v);
+    };
+    auto done = [] { return (gm45::cfg_read(0xC0) & 1) == 0; };
+    auto wait = [&] { for (int i = 0; i < 50000; ++i) { if (done()) return true; asm volatile("outb %%al, $0x80" : : "a"(0)); } return done(); };
+    wr(0x620C, rd(0x620C) | (1u << 4));                       // VDECCLK_GATE_D: WaVcpClkGateDisableForMediaReset
+    (void)rd(0x620C);
+    cfg((3u << 2) | 1); bool ok = wait();                     // GRDOM_MEDIA
+    if (ok) { cfg((1u << 2) | 1); ok = wait(); }              // GRDOM_RENDER
+    cfg(0);
+    wr(0x620C, rd(0x620C) & ~(1u << 4));
+    (void)rd(0x620C);
+    if (ok) gt_workarounds();
+    return ok;
+}
+
+bool ring_start();
+bool blt_selftest();
+// 3D завис: скинути рушій і повернути 2D (3D лишається вимкненим до перезавантаження).
+void recover_2d() {
+    S.r3d = false;
+    S.r3d_why = "hung at start, turned off (see gpu)";
+    if (!gpu_reset()) { S.blt_why = "GPU reset failed"; return; }
+    if (ring_start() && blt_selftest()) { S.blt = true; S.blt_why = "on"; }
+}
+
 // ---- Блітер -------------------------------------------------------------------------------
 bool ring_idle(uint64_t timeout_ms) {          // без таймера: працює й з вимкненими перериваннями
     for (uint64_t i = 0; i < timeout_ms * 250; ++i) {
@@ -590,6 +647,7 @@ bool ring_submit(const uint32_t* cmd, uint32_t n) {
     wr(RING_TAIL, S.tail == kRingSize ? 0 : S.tail);
     if (S.tail == kRingSize) S.tail = 0;
     if (!ring_idle(100)) {
+        note_hang(S.r3d_busy ? "3D hung" : "2D hung");
         S.blt = false;
         S.r3d = false;
         S.blt_why = "GPU stopped responding, turned off";
@@ -928,6 +986,7 @@ bool ext_on_locked(const Timing& t, const Port& port) {
 void mirror_full() {   // увесь поточний кадр — на монітор
     if (!S.ext_on) return;
     if (S.r3d && S.opt.blitter && gpu3d_scale_to_ext()) return;   // 3D-рушій: розтягнути на весь монітор
+    if (S.ext_w != int(S.w) || S.ext_h != int(S.h)) { gui::desktop.redraw_all(); return; }   // процесор розтягне при малюванні
     const int64_t sx = S.ext_ox < 0 ? -S.ext_ox : 0, sy = S.ext_oy < 0 ? -S.ext_oy : 0;
     const int64_t dx = S.ext_ox > 0 ? S.ext_ox : 0, dy = S.ext_oy > 0 ? S.ext_oy : 0;
     int64_t w = int64_t(S.w) - sx, h = int64_t(S.h) - sy;
@@ -1141,8 +1200,8 @@ constexpr uint32_t R_SURF = 0x1200;           // стани поверхонь: 
 constexpr uint32_t R_BIND = 0x1400;           // таблиці прив'язок: по 32 байти
 constexpr uint32_t R_SFK = 0x2000, R_PSK = 0x2400;   // програми ядер (вирівнювання 64)
 constexpr uint32_t R_VB = 0x3000;             // вершини
-constexpr uint32_t R_TEST = 0x4000;           // тестові поверхні: 8x8 (256 Б) і 16x16 (1 КБ)
-constexpr uint32_t kVertexSize = 8;           // x, y: R16G16_SSCALED; u, v: R16G16_UNORM (ціле замість float)
+constexpr uint32_t R_TEST = 0x4000;           // тестові поверхні: 8x8 (тут) і 16x16 (+0x1000), кожна з межі 4 КБ
+constexpr uint32_t kVertexSize = 12;          // x, y: R16G16_SSCALED; u, v: R32G32_FLOAT (як в IGT)
 
 struct R3 {
     uint32_t off = 0;                          // у апертурі
@@ -1202,7 +1261,7 @@ void r3_build_batch(int which, uint32_t surf_dst, uint32_t surf_src, uint32_t ds
     out(uint32_t(GEN4_VFCOMPONENT_STORE_SRC) << VE1_VFCOMPONENT_0_SHIFT | uint32_t(GEN4_VFCOMPONENT_STORE_SRC) << VE1_VFCOMPONENT_1_SHIFT |
         uint32_t(GEN4_VFCOMPONENT_STORE_1_FLT) << VE1_VFCOMPONENT_2_SHIFT | uint32_t(GEN4_VFCOMPONENT_STORE_1_FLT) << VE1_VFCOMPONENT_3_SHIFT |
         4u << VE1_DESTINATION_ELEMENT_OFFSET_SHIFT);
-    out(0u << GEN4_VE0_VERTEX_BUFFER_INDEX_SHIFT | GEN4_VE0_VALID | SURFACEFORMAT_R16G16_UNORM << VE0_FORMAT_SHIFT | 4 << VE0_OFFSET_SHIFT);
+    out(0u << GEN4_VE0_VERTEX_BUFFER_INDEX_SHIFT | GEN4_VE0_VALID | SURFACEFORMAT_R32G32_FLOAT << VE0_FORMAT_SHIFT | 4 << VE0_OFFSET_SHIFT);
     out(uint32_t(GEN4_VFCOMPONENT_STORE_SRC) << VE1_VFCOMPONENT_0_SHIFT | uint32_t(GEN4_VFCOMPONENT_STORE_SRC) << VE1_VFCOMPONENT_1_SHIFT |
         uint32_t(GEN4_VFCOMPONENT_STORE_0) << VE1_VFCOMPONENT_2_SHIFT | uint32_t(GEN4_VFCOMPONENT_STORE_0) << VE1_VFCOMPONENT_3_SHIFT |
         8u << VE1_DESTINATION_ELEMENT_OFFSET_SHIFT);
@@ -1286,11 +1345,24 @@ void r3_states() {
 }
 
 // Прямокутник (dx, dy, dw x dh) у цілі, текстура — частина джерела [u0..u1] x [v0..v1] у 1/65535.
+// Дріб num/den (0..1) у біти float — без FPU в ядрі.
+uint32_t fbits(uint64_t num, uint64_t den) {
+    if (num == 0 || den == 0) return 0;
+    if (num >= den) return 0x3F800000u;                       // 1.0
+    const uint64_t q = (num << 40) / den;                     // 40 дробових бітів
+    if (q == 0) return 0;
+    int m = 63 - __builtin_clzll(q);                          // старший біт
+    const uint32_t exp = uint32_t(m - 40 + 127);
+    const uint64_t mant = m >= 23 ? (q >> (m - 23)) : (q << (23 - m));
+    return exp << 23 | uint32_t(mant & 0x7FFFFF);
+}
+
 bool r3_draw(int which, int64_t dx, int64_t dy, int64_t dw, int64_t dh, uint32_t u0, uint32_t v0, uint32_t u1, uint32_t v1) {
     if (dw <= 0 || dh <= 0) return true;
     auto vtx = [&](int i, int64_t x, int64_t y, uint32_t u, uint32_t v) {
         R.p[(R_VB + uint32_t(i) * kVertexSize) / 4] = uint32_t(uint16_t(int16_t(x))) | uint32_t(uint16_t(int16_t(y))) << 16;
-        R.p[(R_VB + uint32_t(i) * kVertexSize) / 4 + 1] = (u & 0xFFFF) | (v & 0xFFFF) << 16;
+        R.p[(R_VB + uint32_t(i) * kVertexSize) / 4 + 1] = fbits(u, 65535);
+        R.p[(R_VB + uint32_t(i) * kVertexSize) / 4 + 2] = fbits(v, 65535);
     };
     vtx(0, dx + dw, dy + dh, u1, v1);                         // RECTLIST: правий нижній, лівий нижній, лівий верхній
     vtx(1, dx, dy + dh, u0, v1);
@@ -1299,20 +1371,24 @@ bool r3_draw(int which, int64_t dx, int64_t dy, int64_t dw, int64_t dh, uint32_t
     const uint32_t c[6] = {MI_FLUSH | MI_EXE_FLUSH | MI_INVALIDATE_ISP, MI_FLUSH,
                            (0x31u << 23) | (2u << 6), R.off + R_BATCH + uint32_t(which) * 1024,   // MI_BATCH_BUFFER_START | GTT
                            MI_FLUSH, MI_NOOP};
-    return ring_submit(c, 6);
+    S.r3d_busy = true;
+    const bool ok = ring_submit(c, 6);
+    S.r3d_busy = false;
+    if (!ok) recover_2d();
+    return ok;
 }
 
 // Самоперевірка: 8x8 (ліва половина червона, права синя) -> 16x16; далекі від межі пікселі мають бути точні.
 bool r3_selftest() {
     volatile uint32_t* t = R.p + R_TEST / 4;
     for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) t[y * 8 + x] = x < 4 ? 0xFFFF0000u : 0xFF0000FFu;
-    volatile uint32_t* d = R.p + (R_TEST + 256) / 4;
+    volatile uint32_t* d = R.p + (R_TEST + 0x1000) / 4;
     for (int i = 0; i < 256; ++i) d[i] = 0x12345678u;
     asm volatile("sfence" : : : "memory");
     const uint32_t s_src = r3_surface(8, R.off + R_TEST, 8, 8, 32);
-    const uint32_t s_dst = r3_surface(9, R.off + R_TEST + 256, 16, 16, 64);
+    const uint32_t s_dst = r3_surface(9, R.off + R_TEST + 0x1000, 16, 16, 64);
     r3_build_batch(3, s_dst, s_src, 16, 16);
-    if (!r3_draw(3, 0, 0, 16, 16, 0, 0, 65535, 65535)) { S.r3d_why = "GPU stopped responding"; return false; }
+    if (!r3_draw(3, 0, 0, 16, 16, 0, 0, 65535, 65535)) return false;   // recover_2d уже записав причину
     const uint32_t l = d[8 * 16 + 2] & 0x00FFFFFFu, r = d[8 * 16 + 13] & 0x00FFFFFFu;
     if (l != 0x00FF0000u || r != 0x000000FFu) { S.r3d_why = d[0] == 0x12345678u ? "test: nothing was drawn" : "test: wrong colours"; return false; }
     return true;
@@ -1369,12 +1445,10 @@ void gpu3d_init_impl() {
     if (R.off == 0xFFFFFFFFu) { S.r3d_why = "no video memory"; return; }
     R.p = aperture(R.off);
     for (uint32_t i = 0; i < 64 * 1024 / 4; ++i) R.p[i] = 0;
+    gt_workarounds();
     r3_states();
     asm volatile("sfence" : : : "memory");
-    if (!r3_selftest()) {
-        if (!S.blt) { ring_start(); S.blt = blt_selftest(); if (S.blt) S.blt_why = "on"; }   // кільце зупинилось — підняти знову для 2D
-        return;
-    }
+    if (!r3_selftest()) return;
     S.r3d = true;
     S.r3d_why = "on";
 }
@@ -1471,7 +1545,8 @@ bool blt_copy_front_to_back(Rect r) {
 bool blt_mirror(Rect r, bool from_back) {
     if (!S.ext_on) return true;
     const int srcb = from_back && double_buffered() ? 1 - S.front : S.front;
-    if (S.r3d && S.opt.blitter && gpu3d_scale_rect(srcb, r.x, r.y, r.w, r.h)) return true;   // з масштабом на GPU
+    if (S.ext_w != int64_t(S.w) || S.ext_h != int64_t(S.h))   // інший розмір: масштаб 3D-рушієм, інакше — процесором
+        return S.r3d && S.opt.blitter && gpu3d_scale_rect(srcb, r.x, r.y, r.w, r.h);
     if (!blt_ok()) return false;
     // Обрізати до монітора з урахуванням зсуву.
     int64_t sx = r.x, sy = r.y, w = r.w, h = r.h, dx = r.x + S.ext_ox, dy = r.y + S.ext_oy;
@@ -1484,7 +1559,7 @@ bool blt_mirror(Rect r, bool from_back) {
     return blt_copy(src, S.pitch, sx, sy, S.ext_surf, S.ext_pitch, dx, dy, w, h);
 }
 
-const char* port_name(int port) { return port >= 0 && port < 3 ? g_ports[port].name : "?"; }
+const char* port_name(int port) { return port >= 0 && port < 3 ? g_ports[port].name : "monitor"; }
 bool busy() { return g_panel_busy; }
 
 int ext_modes(Mode* out, int max) {
@@ -1591,7 +1666,9 @@ void before_sleep() {
 
 void after_wake() {
     if (!S.ready) return;
+    gt_workarounds();
     if (S.blt) { S.blt = ring_start(); if (S.blt && !blt_selftest()) S.blt = false; }
+    if (S.r3d && !S.blt) { S.r3d = false; S.r3d_why = "off after sleep"; }
     detect_now();
 }
 
@@ -1600,12 +1677,16 @@ void report() {
     console.print("  write-combining: ").print(status_line(0)).print('\n');
     console.print("  double buffer + vsync: ").print(status_line(1)).print('\n');
     console.print("  2D blitter: ").print(status_line(2)).print('\n');
+    console.print("  3D engine: ").print(status_line(3)).print('\n');
+    if (g_hang[0]) console.print("  last hang: ").print(g_hang).print('\n');
     console.print("  video memory used: ").dec(S.next / 1024 / 1024).print(" MB");
     if (S.sys_pages) console.print(" (").dec(uint64_t(S.sys_pages) * 4 / 1024).print(" MB of it from RAM)");
     console.print('\n');
-    console.print("  external VGA: ");
+    console.print("  external ");
+    console.print(port_name(X.port)).print(": ");
     if (S.ext_on) console.print(S.ext_name[0] ? S.ext_name : "monitor").print(" ").dec(uint64_t(S.ext_w)).print('x').dec(uint64_t(S.ext_h))
-                      .print(" @ ").dec(uint64_t(S.ext_hz)).print(" Hz, mirror\n");
+                      .print(" @ ").dec(uint64_t(S.ext_hz)).print(" Hz, mirror")
+                      .print(S.ext_w == int(S.w) && S.ext_h == int(S.h) ? "\n" : S.r3d ? ", scaled by 3D\n" : ", scaled by CPU\n");
     else console.print(S.ext_connected ? "connected, off\n" : "not connected\n");
 }
 

@@ -31,6 +31,8 @@ void remember_backlight();
 void save_display();
 bool restore_display();
 // Запасний шлях через байт LBPC (PCI 0xF4).
+uint32_t cfg_read(uint8_t off);          // PCI-конфігурація відеоконтролера
+void cfg_write(uint8_t off, uint32_t v);
 uint8_t lbpc();
 void set_lbpc(uint8_t v);
 

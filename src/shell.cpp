@@ -1183,6 +1183,18 @@ void execute(const char* line) {
     else if (equals(line, "battery")) cmd_battery();
     else if ((args = match(line, "cpu"))) cmd_cpu(args);
     else if (equals(line, "usb"))     usb::print_status();
+    else if ((args = match(line, "eject"))) {                    // eject [usb0|sd0]: безпечно вийняти
+        while (*args == ' ' || *args == '/') ++args;
+        static const char* const all[5] = {"usb0", "usb1", "usb2", "usb3", "sd0"};
+        int done = 0;
+        for (const char* m : all) {
+            int k = 0;
+            while (args[k] && m[k] && args[k] == m[k]) ++k;
+            if (args[0] && m[k]) continue;                           // не той носій
+            if (apps::storage_eject(m)) { console.print("/").print(m).print(": saved, you can remove it now.\n"); ++done; }
+        }
+        if (!done) console.print("Nothing to eject. Usage: eject [usb0|sd0]\n");
+    }
     else if (equals(line, "wifi"))    wifi::print_log();
     else if (equals(line, "wifi scan")) { wifi::request_scan(); console.print("Scanning... run 'wifi' in a few seconds.\n"); }
     else if (equals(line, "net"))     cmd_net();
@@ -1235,7 +1247,7 @@ void history_step(bool older) {
 // ---- Автодоповнення (Tab) -------------------------------------------------------
 constexpr const char* kCommands[] = {
     "help", "clear", "info", "sum", "sysmon", "mem", "ls", "cd", "cat", "pwd", "disks", "ps", "kill",
-    "time", "uptime", "fetch", "echo", "exit", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "wifi", "net", "ping", "dns", "http", "sound", "volume", "beep", "suspend", "lid",
+    "time", "uptime", "fetch", "echo", "exit", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "eject", "wifi", "net", "ping", "dns", "http", "sound", "volume", "beep", "suspend", "lid",
     "mkdir", "touch", "rm", "cp", "df", "format", "install", "gpu",
 };
 

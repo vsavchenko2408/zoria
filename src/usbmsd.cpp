@@ -27,6 +27,7 @@ public:
     uint32_t tag = 1;
     uint64_t sectors = 0;
     int slot = -1;
+    bool ejected = false;                // безпечно вийнято: більше не читаємо й не пишемо
     char vendor[9] = {}, product[17] = {};
 
     // Одна команда SCSI. dir_in — дані від пристрою. Повертає true, якщо статус "добре".
@@ -65,6 +66,7 @@ public:
     }
 
     bool read(uint64_t lba, uint32_t count, void* buf) override {
+        if (ejected) return false;
         auto* p = static_cast<uint8_t*>(buf);
         while (count) {
             const uint32_t n = count > 32 ? 32 : count;      // 16 КБ за команду
@@ -77,6 +79,7 @@ public:
     }
 
     bool write(uint64_t lba, uint32_t count, const void* buf) override {
+        if (ejected) return false;
         auto* p = static_cast<const uint8_t*>(buf);
         while (count) {
             const uint32_t n = count > 32 ? 32 : count;
@@ -279,6 +282,21 @@ void detach(usb::Device* d) {
         g_sticks[i] = nullptr;
         if (g_event) g_event(i, false, "", "");
     }
+}
+
+bool eject(int slot) {
+    if (slot < 0 || slot >= kMaxSticks || !g_sticks[slot] || g_sticks[slot]->ejected) return false;
+    Stick* s = g_sticks[slot];
+    char name[8];
+    mount_name(name, slot, 0);
+    vfs::sync_prefix(name);                                   // таблиці FAT/exFAT і все, що в кеші, — на флешку
+    const uint8_t sync_cache[10] = {0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0};   // SYNCHRONIZE CACHE: кеш самої флешки
+    s->command(sync_cache, 10, nullptr, 0, false, 10000);
+    const uint8_t stop[6] = {0x1B, 0, 0, 0, 0x02, 0};         // START STOP UNIT: зупинити, "вийняти" (LoEj)
+    s->command(stop, 6, nullptr, 0, false, 5000);
+    s->ejected = true;
+    vfs::unmount_prefix(name);
+    return true;
 }
 
 void set_event_handler(Event handler) { g_event = handler; }

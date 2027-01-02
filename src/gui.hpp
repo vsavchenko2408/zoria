@@ -264,7 +264,9 @@ private:
     Framebuffer* primary_ = nullptr;
     uint32_t* cap_full_ = nullptr;
     uint32_t* shadow_ = nullptr;       // фізичний кадр у звичайній пам'яті: з нього копіюємо на екран і в запис відео
-    void copy_shadow(const Rect& p, uint32_t* out, int64_t pitch, int64_t ow, int64_t oh, int64_t ox, int64_t oy);     // буфер знімка у фізичних пікселях (запис відео)   // справжній екран (screen_ буває тимчасовим буфером знімка)
+    void copy_shadow(const Rect& p, uint32_t* out, int64_t pitch, int64_t ow, int64_t oh, int64_t ox, int64_t oy);
+    void scale_shadow(Rect p, uint32_t* out, int64_t pitch, int64_t ow, int64_t oh);   // дзеркало на монітор іншого розміру (процесором)
+    int64_t ext_last_w_ = 0, ext_last_h_ = 0;     // буфер знімка у фізичних пікселях (запис відео)   // справжній екран (screen_ буває тимчасовим буфером знімка)
     Rect prev_{0, 0, 0, 0};            // що змінилось у попередньому кадрі (для подвійного буфера)
     Rect phys_cover(const Rect& r) const;
     void present_to(uint32_t* out, int64_t pitch, int64_t ow, int64_t oh, int64_t ox, int64_t oy, const Rect& r);

@@ -6,7 +6,8 @@
 namespace sdhci {
 
 void start();          // знайти контролер і стежити, чи вставили картку (фоновий потік)
-void resume();         // після сну
+void resume();
+bool eject();          // безпечно вийняти картку: записати все й відмонтувати         // після сну
 
 // Сповіщення: картку вставили (mount — "sd0p1" або "", detail — розмір чи причина) або витягли.
 using Event = void (*)(bool added, const char* mount, const char* detail);

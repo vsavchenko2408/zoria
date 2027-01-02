@@ -295,6 +295,17 @@ void card_inserted() {
     if (g_event) g_event(true, g_mount, detail);
 }
 
+} // namespace
+bool eject() {
+    if (!g_dev || g_dev->gone) return false;
+    vfs::sync_prefix("sd0");
+    vfs::unmount_prefix("sd0");
+    g_dev->gone = true;                          // до наступної картки — ні читання, ні запису
+    g_mount[0] = 0;
+    return true;
+}
+
+namespace {
 void card_removed() {
     vfs::unmount_prefix("sd0");
     if (g_dev) g_dev->gone = true;               // файлові системи можуть ще тримати вказівник

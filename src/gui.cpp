@@ -922,13 +922,14 @@ void Desktop::draw_clock() {
         if (b.charging) pct[n++] = '+';
     }
     pct[n] = '\0';
-    const int64_t bw = have ? 42 + n * 16 + 8 : 0;
+    const int64_t bw = have ? 42 + n * 16 + 20 : 0;          // +20: проміжок і риска перед годинником
     const int64_t widest = bw > bat_w_ ? bw : bat_w_;
     wallpaper_.gradient_rect(x - 4 - widest, 0, widest, kTopBarH, {255, 160, 60}, {200, 70, 40});
     if (have) {
         const int64_t bx = x - 4 - bw;
         draw_battery_icon(wallpaper_, bx + 4, 8, b.percent, b.charging);
-        wallpaper_.draw_text(bx + 46, 8, pct, {255, 255, 255}, 2);
+        wallpaper_.draw_text(bx + 46, 8, pct, {255, 228, 180}, 2);   // відсотки — теплішим кольором, ніж час
+        wallpaper_.fill_rect(x - 14, 7, 2, kTopBarH - 14, {150, 45, 25});   // риска-роздільник
     }
     invalidate({x - 4 - widest, 0, widest, kTopBarH});
     if (bw != bat_w_) {                          // ширина змінилась (9% -> 10%) — посунути решту трею
@@ -1531,6 +1532,65 @@ void Desktop::copy_shadow(const Rect& p, uint32_t* out, int64_t pitch, int64_t o
     for (int64_t y = y0; y < y1; ++y) copy_pixels(out + (y + oy) * pitch + x0 + ox, shadow_ + y * sw + x0, uint64_t(x1 - x0));
 }
 
+// Дзеркало з масштабуванням (білінійно, цілочисельно): панель -> монітор, зі збереженням пропорцій, посередині.
+void Desktop::scale_shadow(Rect p, uint32_t* out, int64_t pitch, int64_t ow, int64_t oh) {
+    const int64_t sw = int64_t(screen_->width()), sh = int64_t(screen_->height());
+    if (ow <= 0 || oh <= 0 || ow > 4096) return;
+    const uint64_t kx = (uint64_t(ow) << 16) / uint64_t(sw), ky = (uint64_t(oh) << 16) / uint64_t(sh);
+    const int64_t k = int64_t(kx < ky ? kx : ky);
+    const int64_t fw = (sw * k) >> 16, fh = (sh * k) >> 16, ox = (ow - fw) / 2, oy = (oh - fh) / 2;
+    if (fw <= 0 || fh <= 0) return;
+    if (ow != ext_last_w_ || oh != ext_last_h_) {             // новий режим: чорні поля й увесь кадр
+        for (int64_t y = 0; y < oh; ++y) { uint32_t* row = out + y * pitch; for (int64_t x = 0; x < ow; ++x) row[x] = 0; }
+        ext_last_w_ = ow; ext_last_h_ = oh;
+        p = {0, 0, sw, sh};
+    }
+    // Шматок монітора, на який впливає змінений прямокутник (з запасом у піксель на фільтр).
+    int64_t x0 = ox + ((p.x * k) >> 16) - 2, y0 = oy + ((p.y * k) >> 16) - 2;
+    int64_t x1 = ox + (((p.x + p.w) * k + 65535) >> 16) + 2, y1 = oy + (((p.y + p.h) * k + 65535) >> 16) + 2;
+    if (x0 < ox) x0 = ox;
+    if (y0 < oy) y0 = oy;
+    if (x1 > ox + fw) x1 = ox + fw;
+    if (y1 > oy + fh) y1 = oy + fh;
+    if (x1 <= x0 || y1 <= y0) return;
+    static int32_t ix[4096];
+    static uint8_t fx[4096];
+    static uint32_t line[4096];
+    // Центр пікселя монітора -> координата в панелі (16.16): ((d + 0.5) * sw / fw) - 0.5
+    auto src16 = [](int64_t d, int64_t s, int64_t f) { return ((2 * d + 1) * (s << 16)) / (2 * f) - 32768; };
+    for (int64_t x = x0; x < x1; ++x) {
+        int64_t v = src16(x - ox, sw, fw);
+        if (v < 0) v = 0;
+        int64_t i = v >> 16;
+        if (i >= sw - 1) { i = sw - 1; v = i << 16; }
+        ix[x - x0] = int32_t(i);
+        fx[x - x0] = uint8_t((v >> 8) & 0xFF);
+    }
+    auto lerp = [](uint32_t a, uint32_t b, uint32_t w) -> uint32_t {   // w 0..256
+        const uint32_t rb = ((a & 0xFF00FF) * (256 - w) + (b & 0xFF00FF) * w) >> 8;
+        const uint32_t g = ((a & 0x00FF00) * (256 - w) + (b & 0x00FF00) * w) >> 8;
+        return (rb & 0xFF00FF) | (g & 0x00FF00);
+    };
+    for (int64_t y = y0; y < y1; ++y) {
+        int64_t v = src16(y - oy, sh, fh);
+        if (v < 0) v = 0;
+        int64_t j = v >> 16;
+        if (j >= sh - 1) { j = sh - 1; v = j << 16; }
+        const uint32_t wy = uint32_t((v >> 8) & 0xFF);
+        const uint32_t* r0 = shadow_ + j * sw;
+        const uint32_t* r1 = shadow_ + (j + 1 < sh ? j + 1 : j) * sw;
+        for (int64_t x = 0; x < x1 - x0; ++x) {
+            const int32_t i = ix[x];
+            const int32_t i1 = i + 1 < sw ? i + 1 : i;
+            const uint32_t w = fx[x];
+            const uint32_t top = w ? lerp(r0[i], r0[i1], w) : r0[i];
+            const uint32_t bot = w ? lerp(r1[i], r1[i1], w) : r1[i];
+            line[x] = (wy ? lerp(top, bot, wy) : top) | 0xFF000000u;
+        }
+        copy_pixels(out + y * pitch + x0, line, uint64_t(x1 - x0));
+    }
+}
+
 void Desktop::present(const Rect& r) {
     const int64_t pitch = int64_t(screen_->pitch_pixels()), sw = int64_t(screen_->width()), sh = int64_t(screen_->height());
     if (screen_ != primary_ || !shadow_) {                    // знімок екрана у тимчасовий буфер
@@ -1554,8 +1614,12 @@ void Desktop::present(const Rect& r) {
     copy_shadow(p, target, pitch, sw, sh, 0, 0);
     // 3. Дзеркало на зовнішній монітор.
     void* ep; int64_t ew, eh, epitch, ox, oy;
-    if (gpu::ext_fb(ep, ew, eh, epitch, ox, oy) && !gpu::blt_mirror({p.x, p.y, p.w, p.h}, true))
-        copy_shadow(p, static_cast<uint32_t*>(ep), epitch / 4, ew, eh, ox, oy);
+    if (gpu::ext_fb(ep, ew, eh, epitch, ox, oy)) {
+        if (ew != sw || eh != sh) {                           // інший розмір — розтягнути (3D-рушієм або процесором)
+            if (!gpu::blt_mirror({p.x, p.y, p.w, p.h}, true)) scale_shadow(p, static_cast<uint32_t*>(ep), epitch / 4, ew, eh);
+            else ext_last_w_ = ew, ext_last_h_ = eh;
+        } else if (!gpu::blt_mirror({p.x, p.y, p.w, p.h}, true)) copy_shadow(p, static_cast<uint32_t*>(ep), epitch / 4, ew, eh, ox, oy);
+    } else ext_last_w_ = ext_last_h_ = 0;
     prev_ = r;
     if (dbl) gpu::flip();
 }

@@ -231,6 +231,11 @@ static void draw_side(void) {
         if (dev) { gfx_fill_rect(&cv, 12, y + 7, 12, 8, C_FILE); gfx_fill_rect(&cv, 24, y + 9, 3, 4, C_FILE); }
         else { gfx_fill_rect(&cv, 12, y + 6, 5, 2, C_DIR); gfx_fill_rect(&cv, 12, y + 8, 13, 8, C_DIR); }
         gfx_text(&cv, 32, y + 7, places[i].label, C_TEXT, 1);
+        if (dev) {                                   /* кнопка "вийняти": трикутник над рискою */
+            const int ex = LX - 22, ey = y + 6;
+            for (int k = 0; k < 5; ++k) gfx_fill_rect(&cv, ex + 4 - k, ey + k, 1 + 2 * k, 1, C_TEXT);
+            gfx_fill_rect(&cv, ex, ey + 7, 9, 2, C_TEXT);
+        }
     }
     gfx_show(&cv, 0, BAR, LX, H - BAR - STATUS);
 }
@@ -1018,6 +1023,19 @@ static void click(int x, int y) {
     if (x < LX && y >= BAR && y < H - STATUS) {                  /* бічна панель */
         int i = place_at(y);
         if (i < 0 || !places[i].path[0]) return;
+        const int dev = places[i].path[1] == 'u' || (places[i].path[1] == 's' && places[i].path[2] == 'd');
+        if (dev && x >= LX - 28) {                   /* безпечно вийняти */
+            size_t l = strlen(places[i].path);
+            char label[40];
+            snprintf(label, sizeof label, "%s", places[i].label);
+            const int ok = eject_media(places[i].path + 1) == 0;
+            if (ok && !strncmp(cwd, places[i].path, l) && (cwd[l] == 0 || cwd[l] == '/')) { strcpy(cwd, "/home"); load_dir(); }
+            build_places();
+            if (ok) snprintf(status, sizeof status, "%s ejected - you can remove it now", label);
+            else snprintf(status, sizeof status, "Could not eject %s", label);
+            redraw();
+            return;
+        }
         if (mode != MODE_LIST) { free_view(); mode = MODE_LIST; }
         if (!dir_exists(places[i].path)) { snprintf(status, sizeof status, "%s is not available", places[i].label); draw_status(); return; }
         strcpy(cwd, places[i].path);
