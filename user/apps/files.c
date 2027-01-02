@@ -1033,6 +1033,13 @@ static void click(int x, int y) {
     if (r >= count) return;
     long now = uptime_ms();
     if (r == selected && r == last_click_row && now - last_click < 500) { open_selected(); last_click = 0; return; }
+    /* Другий клік по вже виділеному імені після паузи — перейменувати (як у Windows і Linux). */
+    if (r == selected && r == last_click_row && now - last_click >= 500 && now - last_click < 3000 &&
+        x >= LX + 40 && x < W - SCROLL_W - 90 && strcmp(entries[r].name, "..") != 0) {
+        last_click = 0;
+        start_rename();
+        return;
+    }
     selected = r;
     last_click = now;
     last_click_row = r;

@@ -1145,6 +1145,10 @@ void execute(const char* line) {
     const char* args;
     if (equals(line, "help"))         cmd_help();
     else if (equals(line, "clear"))   console.clear();
+    else if (equals(line, "exit") || equals(line, "logout")) {       // як у Linux: закрити цей термінал
+        if (State* st = cur(); st && st->window) { apps::close_terminal(st->window); for (;;) sched::sleep_ms(1000); }
+        console.print("exit: this shell has no window to close\n");
+    }
     else if (equals(line, "info"))    sysinfo::print();
     else if (equals(line, "pci")) {
         const unsigned n = pci::print_all_devices(); // спершу список, потім підсумок
@@ -1231,7 +1235,7 @@ void history_step(bool older) {
 // ---- Автодоповнення (Tab) -------------------------------------------------------
 constexpr const char* kCommands[] = {
     "help", "clear", "info", "sum", "sysmon", "mem", "ls", "cd", "cat", "pwd", "disks", "ps", "kill",
-    "time", "uptime", "fetch", "echo", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "wifi", "net", "ping", "dns", "http", "sound", "volume", "beep", "suspend", "lid",
+    "time", "uptime", "fetch", "echo", "exit", "reboot", "pci", "poweroff", "battery", "cpu", "brightness", "usb", "wifi", "net", "ping", "dns", "http", "sound", "volume", "beep", "suspend", "lid",
     "mkdir", "touch", "rm", "cp", "df", "format", "install", "gpu",
 };
 

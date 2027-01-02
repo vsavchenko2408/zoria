@@ -23,6 +23,7 @@ private:
 };
 
 void open_terminal();
+void close_terminal(void* window);        // exit у терміналі
 Console* first_terminal_console();        // консоль першого відкритого терміналу (або nullptr)
 void sleep_now();                         // заснути (у своєму потоці)
 bool lid_sleep();                         // чи засинати, коли закривають кришку

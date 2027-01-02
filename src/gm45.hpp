@@ -70,7 +70,8 @@ bool blt_copy_front_to_back(Rect r);   // фізичні пікселі
 bool blt_mirror(Rect r, bool from_back);
 
 // Зовнішній монітор.
-struct ExtInfo { bool connected, on; char name[14]; int w, h, hz; };
+struct ExtInfo { bool connected, on; char name[14]; int w, h, hz; int port; };
+const char* port_name(int port);       // "VGA", "HDMI"
 ExtInfo external();
 bool ext_fb(void*& pixels, int64_t& w, int64_t& h, int64_t& pitch, int64_t& ox, int64_t& oy);
 void detect_now();                     // перевірити роз'єм зараз (кнопка Detect)

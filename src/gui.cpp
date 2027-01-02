@@ -127,6 +127,7 @@ void Window::mark_dirty(Rect r) {
 void Desktop::init(Framebuffer* screen, const char* title) {
     screen_ = screen;
     primary_ = screen;
+    shadow_ = static_cast<uint32_t*>(heap::alloc(screen->width() * screen->height() * 4));   // тіньовий кадр (ОЗП)
     back_ = make_buffer(screen->width(), screen->height());
     wallpaper_ = make_buffer(screen->width(), screen->height());
     title_ = title;
@@ -139,6 +140,7 @@ void Desktop::init(Framebuffer* screen, const char* title) {
     draw_tray_network();
     draw_tray_lang();
     draw_tray_sound();
+    tray_ready_ = true;
     mx_ = int64_t(screen->width()) / 2;
     my_ = int64_t(screen->height()) / 2;
     flush_all();
@@ -905,23 +907,33 @@ void Desktop::draw_clock() {
     wallpaper_.draw_text(x, 8, text, {255, 255, 255}, 2);
     invalidate({x - 4, 0, 8 * 2 * 8 + 8, kTopBarH});
 
-    // Батарея — ліворуч від годинника (якщо ACPI її знайшов).
-    const int64_t bx = x - 150;
-    wallpaper_.gradient_rect(bx, 0, 140, kTopBarH, {255, 160, 60}, {200, 70, 40});
+    // Батарея — впритул ліворуч від годинника (якщо ACPI її знайшов); ширина — за текстом,
+    // тож значки мережі, мови й звуку стоять одразу за нею, без порожнечі.
     acpi::Battery b;
-    if (acpi::battery(b)) {
-        char pct[6];
-        int n = 0;
+    char pct[6];
+    int n = 0;
+    const bool have = acpi::battery(b);
+    if (have) {
         if (b.percent >= 100) pct[n++] = '1';
         if (b.percent >= 10) pct[n++] = char('0' + b.percent / 10 % 10);
         pct[n++] = char('0' + b.percent % 10);
         pct[n++] = '%';
         if (b.charging) pct[n++] = '+';
-        pct[n] = '\0';
+    }
+    pct[n] = '\0';
+    const int64_t bw = have ? 42 + n * 16 + 8 : 0;
+    const int64_t widest = bw > bat_w_ ? bw : bat_w_;
+    wallpaper_.gradient_rect(x - 4 - widest, 0, widest, kTopBarH, {255, 160, 60}, {200, 70, 40});
+    if (have) {
+        const int64_t bx = x - 4 - bw;
         draw_battery_icon(wallpaper_, bx + 4, 8, b.percent, b.charging);
         wallpaper_.draw_text(bx + 46, 8, pct, {255, 255, 255}, 2);
     }
-    invalidate({bx, 0, 140, kTopBarH});
+    invalidate({x - 4 - widest, 0, widest, kTopBarH});
+    if (bw != bat_w_) {                          // ширина змінилась (9% -> 10%) — посунути решту трею
+        bat_w_ = bw;
+        if (tray_ready_) { draw_tray_network(); draw_tray_lang(); draw_tray_sound(); draw_taskbar(); }
+    }
 }
 
 // ---- Меню "Zoria" -----------------------------------------------------------------
@@ -1178,7 +1190,7 @@ void Desktop::hide_toast() {
 // ---- Панель програм і трей --------------------------------------------------------------
 int64_t Desktop::tray_left() const {
     const int64_t clock_x = int64_t(wallpaper_.width()) - 8 * 2 * 8 - 16;
-    return clock_x - 150 - kNetIconW - 6;
+    return clock_x - 4 - bat_w_ - kNetIconW - 2;
 }
 
 void Desktop::draw_tray_network() {
@@ -1487,31 +1499,53 @@ void Desktop::present_to(uint32_t* out, int64_t pitch, int64_t ow, int64_t oh, i
     }
 }
 
+// Скопіювати фізичний прямокутник p з тіньового кадру (ОЗП) у кадр out зі зсувом (ox, oy), з обрізанням.
+void Desktop::copy_shadow(const Rect& p, uint32_t* out, int64_t pitch, int64_t ow, int64_t oh, int64_t ox, int64_t oy) {
+    const int64_t sw = int64_t(screen_->width());
+    int64_t x0 = p.x, y0 = p.y, x1 = p.x + p.w, y1 = p.y + p.h;
+    if (x0 + ox < 0) x0 = -ox;
+    if (y0 + oy < 0) y0 = -oy;
+    if (x1 + ox > ow) x1 = ow - ox;
+    if (y1 + oy > oh) y1 = oh - oy;
+    if (x1 <= x0 || y1 <= y0) return;
+    for (int64_t y = y0; y < y1; ++y) copy_pixels(out + (y + oy) * pitch + x0 + ox, shadow_ + y * sw + x0, uint64_t(x1 - x0));
+}
+
 void Desktop::present(const Rect& r) {
     const int64_t pitch = int64_t(screen_->pitch_pixels()), sw = int64_t(screen_->width()), sh = int64_t(screen_->height());
-    if (screen_ != primary_ || !gpu::active()) {             // знімок екрана у тимчасовий буфер, або без GM45
+    if (screen_ != primary_ || !shadow_) {                    // знімок екрана у тимчасовий буфер
         present_to(screen_->row(0), pitch, sw, sh, 0, 0, r);
         return;
     }
-    // Відеокарта: малюємо в невидимий кадр (або у видимий, якщо без подвійного буфера).
+    // 1. Масштабуємо в тіньовий кадр у звичайній пам'яті (його ж бере запис відео).
+    present_to(shadow_, sw, sw, sh, 0, 0, r);
+    const Rect p = phys_cover(r);
+    if (!gpu::active()) { copy_shadow(p, screen_->row(0), pitch, sw, sh, 0, 0); return; }
+    // 2. Відеокарта: у невидимий кадр (або видимий, якщо без подвійного буфера) — лише копіювання.
     gpu::wait_flip(false);                                    // попередній кадр ще не показано — дочекатися
     auto* target = static_cast<uint32_t*>(gpu::back_pixels());
     const bool dbl = gpu::double_buffered();
     if (dbl && prev_.w > 0) {
-        // У невидимому кадрі бракує змін попереднього кадру: блітером із видимого, інакше — процесором.
+        // У невидимому кадрі бракує змін попереднього кадру: блітером із видимого, інакше — з тіньового.
         const Rect pp = phys_cover(prev_);
-        if (!gpu::blt_copy_front_to_back({pp.x, pp.y, pp.w, pp.h})) present_to(target, pitch, sw, sh, 0, 0, prev_);
+        if (!gpu::blt_copy_front_to_back({pp.x, pp.y, pp.w, pp.h})) copy_shadow(pp, target, pitch, sw, sh, 0, 0);
     }
-    present_to(target, pitch, sw, sh, 0, 0, r);
-    // Дзеркало на зовнішній монітор.
+    copy_shadow(p, target, pitch, sw, sh, 0, 0);
+    // 3. Дзеркало на зовнішній монітор.
     void* ep; int64_t ew, eh, epitch, ox, oy;
-    if (gpu::ext_fb(ep, ew, eh, epitch, ox, oy)) {
-        const Rect p = phys_cover(r);
-        if (!gpu::blt_mirror({p.x, p.y, p.w, p.h}, true))
-            present_to(static_cast<uint32_t*>(ep), epitch / 4, ew, eh, ox, oy, r);
-    }
+    if (gpu::ext_fb(ep, ew, eh, epitch, ox, oy) && !gpu::blt_mirror({p.x, p.y, p.w, p.h}, true))
+        copy_shadow(p, static_cast<uint32_t*>(ep), epitch / 4, ew, eh, ox, oy);
     prev_ = r;
     if (dbl) gpu::flip();
+}
+
+bool Desktop::grab_shadow(const Rect& p, uint32_t* out) {
+    if (!shadow_) return false;
+    IrqGuard guard;
+    const int64_t sw = int64_t(screen_->width()), sh = int64_t(screen_->height());
+    if (p.x < 0 || p.y < 0 || p.x + p.w > sw || p.y + p.h > sh) return false;
+    for (int64_t y = 0; y < p.h; ++y) copy_pixels(out + y * p.w, shadow_ + (p.y + y) * sw + p.x, uint64_t(p.w));
+    return true;
 }
 
 void Desktop::redraw_all() {
@@ -1588,7 +1622,7 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
             return;
         }
         const int64_t cx = lw() - 8 * 2 * 8 - 16;
-        const bool on_icon = my_ < kTopBarH && (mx_ >= cx - 150 || (mx_ >= snd_left() && mx_ < snd_left() + kSndW));   // клік по тому ж значку обробимо нижче
+        const bool on_icon = my_ < kTopBarH && (mx_ >= cx - 4 - bat_w_ || (mx_ >= snd_left() && mx_ < snd_left() + kSndW));   // клік по тому ж значку обробимо нижче
         if (!on_icon) { close_panel(); if (my_ >= kTopBarH) return; }
     }
     if (pressed && toast_.shown && toast_rect().contains(mx_, my_)) {   // клік по сповіщенню
@@ -1617,7 +1651,7 @@ void Desktop::on_mouse(int dx, int dy, uint8_t buttons, int wheel) {
         }
         const int64_t clock_x = lw() - 8 * 2 * 8 - 16;
         if (mx_ >= clock_x - 4) { open_panel(2); return; }              // годинник
-        if (mx_ >= clock_x - 150 && mx_ < clock_x - 10) { open_panel(1); return; }   // батарея
+        if (bat_w_ && mx_ >= clock_x - 4 - bat_w_ && mx_ < clock_x - 4) { open_panel(1); return; }   // батарея
         const int64_t ll = lang_left();
         if (mx_ >= ll && mx_ < ll + kLangW) { keyboard::toggle_layout(); draw_tray_lang(); return; }   // EN/UK
         const int64_t sl = snd_left();

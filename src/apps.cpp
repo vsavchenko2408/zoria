@@ -115,6 +115,12 @@ bool TerminalWindow::on_close() {
     return true;
 }
 
+void close_terminal(void* window) {       // команда exit: закрити вікно, як хрестиком
+    IrqGuard guard;
+    for (auto* t : g_terminals)
+        if (t == window && !t->closing) { t->closing = true; gui::desktop.defer(close_pending_terminals); }
+}
+
 void sleep_now() { request_sleep(); }
 bool lid_sleep() { return g_lid_sleep; }
 void set_lid_sleep(bool on) { g_lid_sleep = on; save_autostart(); }
@@ -918,6 +924,113 @@ void show_permission() {
 }
 void permission_hook() { gui::desktop.defer(show_permission); }
 
+// ---- System info: вікно ядра з відомостями про комп'ютер (як fetch у терміналі) -------------
+class InfoWindow : public gui::Window {
+public:
+    static constexpr int64_t kW = 640, kH = 470;
+    InfoWindow(int64_t x, int64_t y) : Window("System info", x, y, kW, kH, true) {}
+    void refresh() {
+        Framebuffer& c = content();
+        const Color bg{30, 28, 44}, label{255, 150, 70}, text{225, 225, 235}, dim{140, 140, 170};
+        c.fill(bg);
+        c.fill_rect(0, 0, kW, 4, {255, 140, 60});
+        Text v; v << "Zoria OS v" << ZORIA_VERSION;
+        c.draw_text(20, 18, v.c_str(), {255, 255, 255}, 2);
+        c.draw_text(20, 42, "Own operating system, not Linux/Unix. x86_64.", dim, 1);
+        int64_t y = 68;
+        auto row = [&](const char* l, const char* val) {
+            c.draw_text(20, y, l, label, 1);
+            c.draw_text(150, y, val, text, 1);
+            y += 20;
+        };
+        {
+            const uint64_t s = timer::ticks() / timer::kHz;
+            Text t; t << s / 3600 << " h " << (s / 60) % 60 << " min";
+            row("Running for", t.c_str());
+        }
+        char cpu[49]; sysinfo::cpu_name(cpu);
+        row("Processor", cpu);
+        {
+            Text t; t << uint64_t(smp::count());
+            const uint32_t mhz = cpufreq::current_mhz();
+            if (mhz) t << " cores, " << uint64_t(mhz) << " MHz now"; else t << " cores";
+            row("Cores", t.c_str());
+        }
+        {
+            Text t; t << pmm::used_pages() * pmm::kPageSize / (1024 * 1024) << " MB used of "
+                      << pmm::total_pages() * pmm::kPageSize / (1024 * 1024) << " MB";
+            row("Memory", t.c_str());
+        }
+        {
+            uint64_t w, h; sysinfo::screen_size(w, h);
+            Text t; t << w << " x " << h << ", interface " << uint64_t(gui::desktop.scale()) << "%";
+            row("Screen", t.c_str());
+        }
+        if (gpu::active()) {
+            row("Graphics", "Intel GM45");
+            Text a; a << "write-combining " << gpu::status_line(0); row("", a.c_str());
+            Text b; b << "vsync " << gpu::status_line(1) << ", 2D " << gpu::status_line(2); row("", b.c_str());
+            Text d; d << "3D " << gpu::status_line(3); row("", d.c_str());
+            const gpu::ExtInfo e = gpu::external();
+            if (e.on) { Text m; m << (e.name[0] ? e.name : "monitor") << " " << uint64_t(e.w) << "x" << uint64_t(e.h) << " (" << gpu::port_name(e.port) << ")"; row("Monitor", m.c_str()); }
+        } else row("Graphics", "standard framebuffer");
+        {
+            acpi::Battery bat;
+            if (acpi::battery(bat) && bat.present) {
+                Text t; t << uint64_t(bat.percent) << "%" << (bat.charging ? " (charging)" : bat.discharging ? " (on battery)" : "");
+                row("Battery", t.c_str());
+            }
+        }
+        {
+            const net::Config nc = net::config();
+            Text t;
+            if (nc.configured) {
+                char ip[16]; net::format_ip(nc.ip, ip);
+                t << (wifi::connected() ? wifi::connected_ssid() : nc.driver) << "  " << ip;
+            } else t << (wifi::present() ? "Wi-Fi, not connected" : "not connected");
+            row("Network", t.c_str());
+        }
+        y += 6;
+        c.draw_text(20, y, "Disks", label, 1);
+        y += 20;
+        for (int i = 0; i < vfs::mount_count() && y < kH - 56; ++i) {
+            const char* m = vfs::mount_name(i);
+            uint64_t total = 0, freeb = 0;
+            Text t; t << "/" << m;
+            if (vfs::mount_fs(i)->space(total, freeb) && total)
+                t << "  " << (total - freeb) / (1024 * 1024) << " MB used of " << total / (1024 * 1024) << " MB";
+            char root[28] = "/"; for (int j = 0; m[j] && j < 26; ++j) { root[j + 1] = m[j]; root[j + 2] = 0; }
+            if (!vfs::writable(root)) t << "  (read-only)";
+            c.draw_text(36, y, t.c_str(), text, 1);
+            y += 18;
+        }
+        c.fill_rect(kW - 136, kH - 48, 116, 32, {70, 64, 96});
+        c.draw_text(kW - 136 + 26, kH - 36, "Refresh", {255, 255, 255}, 1);
+        mark_dirty({0, 0, kW, kH});
+    }
+    bool take_dirty(gui::Rect& r) override {
+        if (!dirty_) return false;
+        dirty_ = false;
+        r = dirty_rect_;
+        return true;
+    }
+    void on_content_mouse(MouseKind kind, int64_t x, int64_t y, uint8_t) override {
+        if (kind == MouseDown && x >= kW - 136 && x < kW - 20 && y >= kH - 48 && y < kH - 16) refresh();
+    }
+};
+InfoWindow* g_infowin = nullptr;
+void show_info() {
+    if (!g_infowin) {
+        const gui::Rect a = gui::desktop.screen_rect();
+        g_infowin = new InfoWindow(a.x + (a.w - InfoWindow::kW) / 2, a.y + (a.h - InfoWindow::kH) / 3);
+        g_infowin->visible = false;
+        gui::desktop.add(g_infowin);
+        if (g_infowin->visible) gui::desktop.toggle(g_infowin);
+    }
+    g_infowin->refresh();
+    gui::desktop.show(g_infowin);
+}
+
 // ---- Пункти меню "Zoria" ----
 void menu_terminal() { open_terminal(); }
 void menu_paint()    { shell::launch("paint"); }
@@ -927,7 +1040,7 @@ void menu_web()      { shell::launch("web"); }
 void menu_code()     { shell::launch("edit"); }
 void menu_notes()    { shell::launch("notes"); }
 void menu_images()   { shell::spawn_detached("/initrd/bin/view", "view /home/Pictures", "/home"); }
-void menu_sysinfo()  { shell::launch("sysinfo"); }
+void menu_sysinfo()  { show_info(); }
 
 // ---- Сон ----
 volatile bool g_sleeping = false;

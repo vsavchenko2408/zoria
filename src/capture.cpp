@@ -16,7 +16,7 @@ namespace capture {
 namespace {
 
 // ---- Налаштування -------------------------------------------------------------------------
-struct Settings { bool mic = false; int timer = 0; bool pointer = true; int fps = 10; bool half = false; };
+struct Settings { bool mic = false; int timer = 0; bool pointer = true; int fps = 30; int size = 0; };   // size: 0 — повний, 1 — 3/4, 2 — половина
 Settings g_set;
 
 using gui::Rect;
@@ -122,7 +122,7 @@ void start_rec(Rect r) {
     auto put = [&](const char* s) { while (*s && n < 198) args[n++] = *s++; };
     auto num = [&](int64_t v) { char d[16]; int k = 0; do { d[k++] = char('0' + v % 10); v /= 10; } while (v); while (k) args[n++] = d[--k]; };
     put("screenrec "); num(p.x); put(" "); num(p.y); put(" "); num(p.w); put(" "); num(p.h); put(" ");
-    num(g_set.fps); put(g_set.mic ? " 1" : " 0"); put(g_set.pointer ? " 1" : " 0"); put(g_set.half ? " 1 " : " 0 ");
+    num(g_set.fps); put(g_set.mic ? " 1" : " 0"); put(g_set.pointer ? " 1" : " 0"); put(g_set.size == 2 ? " 2 " : g_set.size == 1 ? " 1 " : " 0 ");
     put(g_rec_path);
     args[n] = 0;
     g_rec_rect = r;
@@ -171,7 +171,7 @@ void start(Act a);
 // ---- Панель (як Cmd+Shift+5) ---------------------------------------------------------------
 class CaptureBar : public gui::Window {
 public:
-    static constexpr int64_t kW = 620, kH = 128;
+    static constexpr int64_t kW = 660, kH = 128;
     CaptureBar() : Window("Screenshot", 0, 0, kW, kH, true) { draw(); }
     bool wants_keys() const override { return true; }
     bool desktop_keys() const override { return true; }
@@ -195,8 +195,22 @@ public:
         const char* tl = g_set.timer == 0 ? "Timer: none" : g_set.timer == 5 ? "Timer: 5 s" : "Timer: 10 s";
         toggle(x, 62, 112, tl, g_set.timer != 0, [] { g_set.timer = g_set.timer == 0 ? 5 : g_set.timer == 5 ? 10 : 0; changed(); }); x += 118;
         toggle(x, 62, 120, g_set.pointer ? "Pointer: show" : "Pointer: hide", g_set.pointer, [] { g_set.pointer = !g_set.pointer; changed(); }); x += 126;
-        toggle(x, 62, 104, g_set.fps == 15 ? "15 frames/s" : "10 frames/s", g_set.fps == 15, [] { g_set.fps = g_set.fps == 15 ? 10 : 15; changed(); }); x += 110;
-        toggle(x, 62, 138, g_set.half ? "Video: half size" : "Video: full size", g_set.half, [] { g_set.half = !g_set.half; changed(); });
+        {
+            const char* fl = g_set.fps == 60 ? "60 frames/s" : g_set.fps == 30 ? "30 frames/s" : g_set.fps == 15 ? "15 frames/s" : "10 frames/s";
+            toggle(x, 62, 104, fl, g_set.fps >= 30, [] { g_set.fps = g_set.fps == 10 ? 15 : g_set.fps == 15 ? 30 : g_set.fps == 30 ? 60 : 10; changed(); }); x += 110;
+        }
+        {
+            // Розмір відео — у справжніх пікселях екрана (для запису всього екрана).
+            const gui::Rect ph = gui::desktop.physical(gui::desktop.screen_rect_full());
+            const int64_t k = g_set.size == 2 ? 50 : g_set.size == 1 ? 75 : 100;
+            static char sl[32];
+            int n = 0;
+            auto put2 = [&](const char* t) { while (*t && n < 30) sl[n++] = *t++; };
+            auto num2 = [&](int64_t v) { char d[12]; int j = 0; do { d[j++] = char('0' + v % 10); v /= 10; } while (v && j < 12); while (j) sl[n++] = d[--j]; };
+            put2("Size: "); num2((ph.w * k / 100) & ~15); put2("x"); num2((ph.h * k / 100) & ~15);
+            sl[n] = 0;
+            toggle(x, 62, 148, sl, g_set.size != 0, [] { g_set.size = (g_set.size + 1) % 3; changed(); });
+        }
         c.draw_text(12, 104, "Pictures and Videos in /home.  Keys: PrtSc, Win+Shift+3 / 4 / 5", {150, 146, 180}, 1);
         mark_dirty({0, 0, kW, kH});
     }
@@ -281,8 +295,8 @@ void settings_text(char* out, int cap) {
     t[n++] = g_set.mic ? '1' : '0'; t[n++] = ',';
     t[n++] = char('0' + g_set.timer / 5); t[n++] = ',';
     t[n++] = g_set.pointer ? '1' : '0'; t[n++] = ',';
-    t[n++] = g_set.fps == 15 ? '1' : '0'; t[n++] = ',';
-    t[n++] = g_set.half ? '1' : '0'; t[n++] = '\n'; t[n] = 0;
+    t[n++] = g_set.fps == 60 ? '3' : g_set.fps == 30 ? '2' : g_set.fps == 15 ? '1' : '0'; t[n++] = ',';
+    t[n++] = char('0' + g_set.size); t[n++] = '\n'; t[n] = 0;
     copy_str(out, t, cap);
 }
 
@@ -290,7 +304,8 @@ void load_settings(const char* s) {               // "m,t,p,f,h" після "cap
     int v[5] = {0, 0, 1, 0, 0}, k = 0;
     for (; *s && *s != '\n' && k < 5; ++s) { if (*s == ',') { ++k; continue; } if (*s >= '0' && *s <= '9') v[k] = *s - '0'; }
     g_set.mic = v[0]; g_set.timer = v[1] == 1 ? 5 : v[1] == 2 ? 10 : 0; g_set.pointer = v[2];
-    g_set.fps = v[3] ? 15 : 10; g_set.half = v[4];
+    g_set.fps = v[3] == 3 ? 60 : v[3] == 2 ? 30 : v[3] == 1 ? 15 : 10;
+    g_set.size = v[4] <= 2 ? v[4] : 0;
 }
 
 int64_t grab(uint32_t* user_out, int64_t x, int64_t y, int64_t w, int64_t h, bool pointer) {
@@ -298,9 +313,14 @@ int64_t grab(uint32_t* user_out, int64_t x, int64_t y, int64_t w, int64_t h, boo
     g_rec_last = now_ms();
     if (g_rec_stop) return 1;
     if (x != g_rec_phys.x || y != g_rec_phys.y || w != g_rec_phys.w || h != g_rec_phys.h || !g_stage) return -2;
-    if (!gui::desktop.capture_physical(g_rec_rect, pointer, g_stage)) return -1;
-    const Rect full = gui::desktop.physical(g_rec_rect);      // знімок має ширину full.w; відео — w (кратна 16)
-    for (int64_t row = 0; row < h; ++row) memcpy(user_out + row * w, g_stage + row * full.w, size_t(w * 4));
+    if (pointer) {                                            // швидко: готовий фізичний кадр (курсор уже в ньому)
+        if (!gui::desktop.grab_shadow(g_rec_phys, g_stage)) return -1;
+        memcpy(user_out, g_stage, size_t(w * h * 4));
+    } else {                                                  // без курсора — перескласти кадр (повільніше)
+        if (!gui::desktop.capture_physical(g_rec_rect, pointer, g_stage)) return -1;
+        const Rect full = gui::desktop.physical(g_rec_rect);  // знімок має ширину full.w; відео — w (кратна 16)
+        for (int64_t row = 0; row < h; ++row) memcpy(user_out + row * w, g_stage + row * full.w, size_t(w * 4));
+    }
     return 0;
 }
 

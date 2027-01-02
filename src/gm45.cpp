@@ -1011,6 +1011,8 @@ bool blt_mirror(Rect r, bool from_back) {
     return blt_copy(src, S.pitch, sx, sy, S.ext_surf, S.ext_pitch, dx, dy, w, h);
 }
 
+const char* port_name(int port) { return port == 0 ? "VGA" : port == 1 ? "HDMI" : port == 2 ? "HDMI 2" : "?"; }
+
 ExtInfo external() {
     ExtInfo e{};
     e.connected = S.ext_connected; e.on = S.ext_on;
@@ -1058,8 +1060,10 @@ const char* status_line(int which) {
         else put("not available");
     } else if (which == 1) {
         put(S.dbl ? (S.opt.vsync ? "on (no tearing)" : "off") : "not available");
-    } else {
+    } else if (which == 2) {
         put(S.blt ? (S.opt.blitter ? "on" : "off") : S.blt_why);
+    } else {
+        put("not started");
     }
     buf[k] = 0;
     return buf;
