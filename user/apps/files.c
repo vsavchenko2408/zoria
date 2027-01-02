@@ -1078,10 +1078,16 @@ int main(int argc, char** argv) {
     load_dir();
     redraw();
     struct zevent ev;
-    int first_idle = 1;
+    /* Страховка від білого вікна: у перші секунди після старту вікно ще може змінити розмір
+       (масштаб, другий монітор) — перемальовуємо за часом, а не лише коли миша не рухається. */
+    const long started = uptime_ms();
+    int safety = 0;
     for (;;) {
-        if (!win_event(&ev, 1500)) {                          /* тиша — перевірити, чи не вставили/вийняли носій */
-            if (first_idle) { first_idle = 0; redraw(); }     /* страховка: вікно могло змінити розмір саме під час старту */
+        const long age = uptime_ms() - started;
+        if (safety < 3 && age >= 400L * (safety + 1) * (safety + 1)) { ++safety; redraw(); }
+        const int wait = safety < 3 ? 200 : 1500;
+        if (!win_event(&ev, wait)) {                          /* тиша — перевірити, чи не вставили/вийняли носій */
+            if (safety < 3) continue;
             char before[sizeof clip];
             strcpy(before, clip);
             load_clip();
@@ -1101,6 +1107,7 @@ int main(int argc, char** argv) {
         if (ev.type == EV_RESIZE) {
             if (gfx_resize(&cv, ev.x, ev.y) == 0) ensure_visible();
             redraw();
+            gfx_show(&cv, 0, 0, W, H);                        /* усе полотно одразу: жодної білої смуги */
             continue;
         }
         if (ev.type == EV_WHEEL) {                 /* колесо: >0 — вгору */
