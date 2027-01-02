@@ -75,6 +75,15 @@ const char* port_name(int port);       // "VGA", "HDMI"
 ExtInfo external();
 bool ext_fb(void*& pixels, int64_t& w, int64_t& h, int64_t& pitch, int64_t& ox, int64_t& oy);
 void detect_now();                     // перевірити роз'єм зараз (кнопка Detect)
+struct Mode { int w, h, hz; };
+int ext_modes(Mode* out, int max);     // режими підключеного монітора (з EDID)
+void set_ext_mode(int w, int h);       // 0, 0 — найкращий
+void ext_wanted(int& w, int& h);
+int panel_modes(Mode* out, int max);   // роздільності вбудованого екрана
+Mode panel_mode();
+Mode panel_target();                   // те, що зараз вмикається (або поточне)
+void set_panel_mode(int w, int h);     // у фоні: екран на мить згасне
+bool busy();                           // іде перемикання режиму
 void start_hotplug_thread();
 
 // Налаштування (Settings -> Display), зберігаються в конфігурації робочого столу.

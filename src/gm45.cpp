@@ -486,7 +486,12 @@ struct State {
     int64_t ext_ox = 0, ext_oy = 0;
     uint32_t saved_fw1 = 0, saved_fw3 = 0, saved_self = 0;
     Options opt;
+    // 3D-рушій
+    bool r3d = false;
+    const char* r3d_why = "not started";
 } S;
+
+bool gpu3d_scale_to_ext();                 // нижче, у частині про 3D
 
 uint32_t* aperture(uint32_t off) { return pmm::phys_to_virt<uint32_t>(gm45::g.gmadr_phys + off); }
 
@@ -540,13 +545,12 @@ uint32_t bench_fill(uint32_t* px, uint64_t words) {
 }
 
 // ---- Блітер -------------------------------------------------------------------------------
-bool ring_idle(uint64_t timeout_ms) {
-    const uint64_t end = now_ms() + timeout_ms;
-    while ((rd(RING_HEAD) & HEAD_ADDR) != (rd(RING_TAIL) & 0x1FFFF8)) {
-        if (now_ms() > end) return false;
-        asm volatile("pause");
+bool ring_idle(uint64_t timeout_ms) {          // без таймера: працює й з вимкненими перериваннями
+    for (uint64_t i = 0; i < timeout_ms * 250; ++i) {
+        if ((rd(RING_HEAD) & HEAD_ADDR) == (rd(RING_TAIL) & 0x1FFFF8)) return true;
+        for (int k = 0; k < 4; ++k) asm volatile("outb %%al, $0x80" : : "a"(0));
     }
-    return true;
+    return (rd(RING_HEAD) & HEAD_ADDR) == (rd(RING_TAIL) & 0x1FFFF8);
 }
 
 void ring_stop() {
@@ -587,7 +591,9 @@ bool ring_submit(const uint32_t* cmd, uint32_t n) {
     if (S.tail == kRingSize) S.tail = 0;
     if (!ring_idle(100)) {
         S.blt = false;
+        S.r3d = false;
         S.blt_why = "GPU stopped responding, turned off";
+        S.r3d_why = "GPU stopped responding, turned off";
         ring_stop();
         return false;
     }
@@ -639,43 +645,65 @@ void blt_init() {
     S.blt_why = "on";
 }
 
-// ---- Зовнішній монітор: EDID через GMBUS -------------------------------------------------
-bool gmbus_wait(uint32_t bit, uint64_t ms) {
-    const uint64_t end = now_ms() + ms;
-    for (;;) {
-        const uint32_t st = rd(GMBUS2);
-        if (st & GMBUS_SATOER) return false;                  // немає відповіді (NAK)
-        if (st & bit) return true;
-        if (now_ms() > end) return false;
-        asm volatile("pause");
-    }
+// ---- Очікування без таймера ----------------------------------------------------------------
+// Частину кроків виконуємо з вимкненими перериваннями (IrqGuard) — там timer::ticks() стоїть.
+// Тож чекаємо, рахуючи затримки на порту 0x80 (~1 мкс кожна).
+void tiny_us(int us) { for (int i = 0; i < us * 2; ++i) asm volatile("outb %%al, $0x80" : : "a"(0)); }   // із запасом: outb 0,5–1 мкс
+template <typename F> bool spin_until(F done, uint32_t us) {
+    for (uint32_t i = 0; i < us; i += 4) { if (done()) return true; tiny_us(4); }
+    return done();
+}
+bool wait_reg(uint32_t reg, uint32_t mask, bool set, uint32_t ms) {
+    return spin_until([&] { return ((rd(reg) & mask) != 0) == set; }, ms * 1000);
+}
+
+// ---- Зовнішні роз'єми: VGA і два HDMI (g4x: порти B і C) ------------------------------------
+constexpr uint32_t SDVO_ENABLE = 1u << 31, SDVO_DETECTED = 1u << 2, SDVO_ENCODING_HDMI = 2u << 10;
+constexpr uint32_t SDVO_VSYNC_HIGH = 1u << 4, SDVO_HSYNC_HIGH = 1u << 3;
+constexpr uint32_t DPLL_SDVO_HIGH_SPEED = 1u << 30;
+struct Port { const char* name; uint32_t reg; uint32_t pin; bool hdmi; bool present; uint32_t max_khz; };
+Port g_ports[3] = {
+    {"VGA", ADPA, 2, false, true, 350000},
+    {"HDMI", 0x61140, 5, true, false, 165000},      // GMBUS_PIN_DPB
+    {"HDMI 2", 0x61160, 4, true, false, 165000},    // GMBUS_PIN_DPC
+};
+
+// ---- EDID через GMBUS (I2C до монітора) ---------------------------------------------------
+bool gmbus_wait(uint32_t bit, uint32_t ms) {
+    bool nak = false;
+    const bool ok = spin_until([&] { const uint32_t st = rd(GMBUS2); if (st & GMBUS_SATOER) { nak = true; return true; } return (st & bit) != 0; }, ms * 1000);
+    return ok && !nak;
 }
 void gmbus_reset() {
-    const uint64_t end = now_ms() + 10;
-    while ((rd(GMBUS2) & GMBUS_ACTIVE) && now_ms() < end) asm volatile("pause");
+    wait_reg(GMBUS2, GMBUS_ACTIVE, false, 10);
     wr(GMBUS1, GMBUS_SW_CLR_INT);
     wr(GMBUS1, 0);
     wr(GMBUS0, 0);
 }
 
-bool read_edid(uint8_t out[128]) {
+bool read_edid_block(uint32_t pin, int block, uint8_t out[128]) {
     wr(GMBUS4, 0);
-    wr(GMBUS0, GMBUS_PIN_VGADDC);                             // 100 кГц, лінії DDC роз'єму VGA
-    wr(GMBUS1, GMBUS_SW_RDY | GMBUS_CYCLE_INDEX | GMBUS_CYCLE_WAIT | (128u << 16) | (0u << 8) | (0x50u << 1) | 1u);
+    wr(GMBUS0, pin);                                          // 100 кГц, лінії DDC потрібного роз'єму
+    wr(GMBUS1, GMBUS_SW_RDY | GMBUS_CYCLE_INDEX | GMBUS_CYCLE_WAIT | (128u << 16) | (uint32_t(block * 128) << 8) | (0x50u << 1) | 1u);
     for (int i = 0; i < 128;) {
         if (!gmbus_wait(GMBUS_HW_RDY, 50)) { gmbus_reset(); return false; }
         uint32_t v = rd(GMBUS3);
         for (int k = 0; k < 4 && i < 128; ++k, ++i) { out[i] = uint8_t(v); v >>= 8; }
     }
     wr(GMBUS1, GMBUS_SW_RDY | GMBUS_CYCLE_STOP);
-    const uint64_t end = now_ms() + 10;
-    while ((rd(GMBUS2) & GMBUS_ACTIVE) && now_ms() < end) asm volatile("pause");
+    wait_reg(GMBUS2, GMBUS_ACTIVE, false, 10);
     wr(GMBUS0, 0);
-    static const uint8_t hdr[8] = {0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0};
-    for (int i = 0; i < 8; ++i) if (out[i] != hdr[i]) return false;
     uint8_t sum = 0;
     for (int i = 0; i < 128; ++i) sum = uint8_t(sum + out[i]);
     return sum == 0;
+}
+
+bool read_edid(uint32_t pin, uint8_t out[256]) {
+    if (!read_edid_block(pin, 0, out)) return false;
+    static const uint8_t hdr[8] = {0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0};
+    for (int i = 0; i < 8; ++i) if (out[i] != hdr[i]) return false;
+    if (out[126] == 0 || !read_edid_block(pin, 1, out + 128)) for (int i = 128; i < 256; ++i) out[i] = 0;
+    return true;
 }
 
 struct Timing {
@@ -699,12 +727,34 @@ bool parse_dtd(const uint8_t* d, Timing& t) {
     return true;
 }
 
-// Вибір режиму: рідний (перший опис), якщо вміщує 1280x800 і не завеликий;
-// інакше — найменший з описів, що вміщує робочий стіл; інакше — рідний.
-bool pick_mode(const uint8_t* e, Timing& out, char name[14]) {
-    Timing list[4];
+// Поширені режими VESA DMT / CEA (60 Гц) — для "стандартних" і "встановлених" записів EDID,
+// де є лише розмір. Таймінги з таблиць VESA DMT 1.13 і CEA-861.
+const Timing kDmt[] = {
+    {25175, 640, 656, 752, 800, 480, 490, 492, 525, false, false},
+    {40000, 800, 840, 968, 1056, 600, 601, 605, 628, true, true},
+    {65000, 1024, 1048, 1184, 1344, 768, 771, 777, 806, false, false},
+    {74250, 1280, 1390, 1430, 1650, 720, 725, 730, 750, true, true},
+    {83500, 1280, 1352, 1480, 1680, 800, 803, 809, 831, false, true},
+    {108000, 1280, 1328, 1440, 1688, 1024, 1025, 1028, 1066, true, true},
+    {85500, 1366, 1436, 1579, 1792, 768, 771, 774, 798, true, true},
+    {106500, 1440, 1520, 1672, 1904, 900, 903, 909, 934, false, true},
+    {108000, 1600, 1624, 1704, 1800, 900, 901, 904, 1000, true, true},
+    {146250, 1680, 1784, 1960, 2240, 1050, 1053, 1059, 1089, false, true},
+    {148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, true, true},
+};
+
+struct ExtMode { Timing t; bool preferred; };
+constexpr int kMaxModes = 16;
+
+// Усі режими з EDID, придатні для роз'єму: описи DTD (блок 0 і CEA), стандартні та встановлені.
+int collect_modes(const uint8_t* e, const Port& port, ExtMode* out, char name[14]) {
     int n = 0;
     name[0] = 0;
+    auto add = [&](const Timing& t, bool pref) {
+        if (t.clock_khz > port.max_khz || t.hact > 2048 || t.vact > 1536) return;
+        for (int i = 0; i < n; ++i) if (out[i].t.hact == t.hact && out[i].t.vact == t.vact) return;   // уже є
+        if (n < kMaxModes) out[n++] = {t, pref};
+    };
     for (int k = 0; k < 4; ++k) {
         const uint8_t* d = e + 54 + k * 18;
         if (d[0] == 0 && d[1] == 0) {
@@ -716,16 +766,23 @@ bool pick_mode(const uint8_t* e, Timing& out, char name[14]) {
             continue;
         }
         Timing t;
-        if (parse_dtd(d, t) && t.hact <= 2048 && t.vact <= 1536 && t.clock_khz <= 350000) list[n++] = t;
+        if (parse_dtd(d, t)) add(t, k == 0);
     }
-    if (!n) return false;
-    if (list[0].hact >= int(S.w) && list[0].vact >= int(S.h)) { out = list[0]; return true; }
-    int best = -1;
-    for (int i = 1; i < n; ++i)
-        if (list[i].hact >= int(S.w) && list[i].vact >= int(S.h) &&
-            (best < 0 || list[i].hact * list[i].vact < list[best].hact * list[best].vact)) best = i;
-    out = list[best >= 0 ? best : 0];
-    return true;
+    const uint8_t* c = e + 128;                               // розширення CEA (телевізори)
+    if (c[0] == 0x02 && c[2] >= 4 && c[2] < 128)
+        for (int off = c[2]; off + 18 <= 127; off += 18) { Timing t; if (parse_dtd(c + off, t)) add(t, false); else break; }
+    for (int k = 0; k < 8; ++k) {                             // стандартні: ширина і пропорція
+        const uint8_t b0 = e[38 + k * 2], b1 = e[39 + k * 2];
+        if (b0 == 1 && b1 == 1) continue;
+        const int w = (b0 + 31) * 8, ar = b1 >> 6, hz = (b1 & 63) + 60;
+        const int h = ar == 0 ? w * 10 / 16 : ar == 1 ? w * 3 / 4 : ar == 2 ? w * 4 / 5 : w * 9 / 16;
+        if (hz != 60) continue;
+        for (const Timing& t : kDmt) if (t.hact == w && t.vact == h) add(t, false);
+    }
+    if (e[35] & 0x20) add(kDmt[0], false);                    // встановлені: 640x480, 800x600, 1024x768
+    if (e[35] & 0x01) add(kDmt[1], false);
+    if (e[36] & 0x08) add(kDmt[2], false);
+    return n;
 }
 
 // ---- PLL (формула й межі g4x для VGA/HDMI з intel_dpll.c) ----------------------------------
@@ -753,23 +810,34 @@ bool find_pll(int target, Pll& best) {
     return found;
 }
 
-void tiny_us(int us) { for (int i = 0; i < us * 4; ++i) asm volatile("outb %%al, $0x80" : : "a"(0)); }
+// ---- Стан зовнішнього монітора ---------------------------------------------------------------
+struct Ext {
+    bool connected[3] = {false, false, false};
+    uint8_t edid[3][256];
+    ExtMode modes[3][kMaxModes];
+    int nmodes[3] = {0, 0, 0};
+    char names[3][14];
+    int port = -1;                 // на якому роз'ємі зараз показуємо
+    int want_w = 0, want_h = 0;    // режим, який вибрав користувач (0 — найкращий)
+} X;
 
 void ext_off_locked() {
     if (!S.ext_on) return;
     const int pipe = 1 - S.pipe, plane = 1 - S.plane;
-    wr(ADPA, rd(ADPA) & ~ADPA_DAC_ENABLE);
+    const Port& p = g_ports[X.port >= 0 ? X.port : 0];
+    wr(p.reg, rd(p.reg) & ~(p.hdmi ? SDVO_ENABLE : ADPA_DAC_ENABLE));
     wr(gm45::DSPCNTR(plane), rd(gm45::DSPCNTR(plane)) & ~gm45::PLANE_ENABLE);
     wr(gm45::DSPSURF(plane), 0);
     wr(gm45::PIPECONF(pipe), rd(gm45::PIPECONF(pipe)) & ~gm45::PIPE_ENABLE);
-    gm45::wait_bits(gm45::PIPECONF(pipe), gm45::PIPE_STATE_ON, false, 100);
+    wait_reg(gm45::PIPECONF(pipe), gm45::PIPE_STATE_ON, false, 100);
     wr(gm45::DPLL(pipe), rd(gm45::DPLL(pipe)) & ~(1u << 31));
     wr(DSPFW1, S.saved_fw1); wr(DSPFW3, S.saved_fw3); wr(FW_BLC_SELF, S.saved_self);
     S.ext_on = false;
 }
 
-// Увімкнути VGA на другому конвеєрі (послідовність як у i9xx_crtc_enable).
-bool ext_on_locked(const Timing& t) {
+// Увімкнути роз'єм на другому конвеєрі (послідовність як у i9xx_crtc_enable: таймінги, порт
+// без увімкнення (HDMI), PLL, конвеєр, площина, увімкнення порту).
+bool ext_on_locked(const Timing& t, const Port& port) {
     const int pipe = 1 - S.pipe, plane = 1 - S.plane;
     if (rd(gm45::PIPECONF(pipe)) & gm45::PIPE_ENABLE) return false;   // конвеєр уже чимось зайнятий
     Pll pll;
@@ -787,7 +855,6 @@ bool ext_on_locked(const Timing& t) {
     S.ext_hz = int((uint64_t(t.clock_khz) * 1000 + uint64_t(t.htotal) * t.vtotal / 2) / (uint64_t(t.htotal) * t.vtotal));
     S.ext_ox = (int64_t(t.hact) - int64_t(S.w)) / 2;
     S.ext_oy = (int64_t(t.vact) - int64_t(S.h)) / 2;
-    // Чорне тло, потім поточний кадр посередині.
     if (S.blt) blt_fill_rect(S.ext_surf, pitch, 0, 0, t.hact, t.vact, 0);
     else for (uint64_t i = 0; i < bytes / 4; ++i) S.ext_px[i] = 0;
 
@@ -800,11 +867,8 @@ bool ext_on_locked(const Timing& t) {
         wm = (wm + 63) / 64 + 2;
         if (wm > 127) wm = 127;
         const uint32_t shift = plane ? 8 : 0;                 // DSPFW_PLANEB / PLANEA
-        uint32_t fw1 = rd(DSPFW1);
-        fw1 = (fw1 & ~(0x7Fu << shift)) | (uint32_t(wm) << shift);
-        wr(DSPFW1, fw1);
+        wr(DSPFW1, (rd(DSPFW1) & ~(0x7Fu << shift)) | (uint32_t(wm) << shift));
     }
-    // Таймінги конвеєра (значення N-1).
     wr(gm45::HTOTAL(pipe), uint32_t(t.htotal - 1) << 16 | uint32_t(t.hact - 1));
     wr(HBLANK(pipe), uint32_t(t.htotal - 1) << 16 | uint32_t(t.hact - 1));
     wr(HSYNC(pipe), uint32_t(t.hsync_end - 1) << 16 | uint32_t(t.hsync_start - 1));
@@ -813,12 +877,21 @@ bool ext_on_locked(const Timing& t) {
     wr(VSYNC(pipe), uint32_t(t.vsync_end - 1) << 16 | uint32_t(t.vsync_start - 1));
     wr(gm45::PIPESRC(pipe), uint32_t(t.hact - 1) << 16 | uint32_t(t.vact - 1));
     wr(BCLRPAT(pipe), 0);
-    // PLL: FP0/FP1, потім DPLL (спершу з VGA-режимом, потім без), MD, тричі "на щастя" — як i9xx_enable_pll.
+    // HDMI: порт налаштовується ще до PLL (intel_hdmi_prepare), вмикається в кінці.
+    // Режим DVI (без звуку й інфокадрів) — телевізори й монітори його розуміють.
+    if (port.hdmi) {
+        uint32_t v = SDVO_ENCODING_HDMI | uint32_t(pipe) << 30;
+        if (t.hpos) v |= SDVO_HSYNC_HIGH;
+        if (t.vpos) v |= SDVO_VSYNC_HIGH;
+        wr(port.reg, v);
+        (void)rd(port.reg);
+    }
     const uint32_t fp = uint32_t(pll.n) << 16 | uint32_t(pll.m1) << 8 | uint32_t(pll.m2);
     uint32_t dpll = (1u << 31) | (1u << 28) | (1u << 26);     // VCO, VGA mode off, DAC/serial
     dpll |= (1u << (pll.p1 - 1)) << 16;                       // P1 (бітова маска) для FPA0
     dpll |= (1u << (pll.p1 - 1));                             // і для FPA1
     if (pll.p2 == 5) dpll |= 1u << 24;
+    if (port.hdmi) dpll |= DPLL_SDVO_HIGH_SPEED;
     dpll |= 6u << 9;                                          // фаза імпульсу завантаження (gen4)
     wr(gm45::FP0(pipe), fp);
     wr(gm45::FP1(pipe), fp);
@@ -827,32 +900,34 @@ bool ext_on_locked(const Timing& t) {
     (void)rd(gm45::DPLL(pipe)); tiny_us(150);
     wr(gm45::DPLL_MD(pipe), 0);
     for (int i = 0; i < 3; ++i) { wr(gm45::DPLL(pipe), dpll); (void)rd(gm45::DPLL(pipe)); tiny_us(150); }
-    // Конвеєр.
     wr(gm45::PIPECONF(pipe), gm45::PIPE_ENABLE);
-    if (!gm45::wait_bits(gm45::PIPECONF(pipe), gm45::PIPE_STATE_ON, true, 100)) {
+    if (!wait_reg(gm45::PIPECONF(pipe), gm45::PIPE_STATE_ON, true, 100)) {
         wr(gm45::PIPECONF(pipe), 0);
         wr(gm45::DPLL(pipe), dpll & ~(1u << 31));
+        if (port.hdmi) wr(port.reg, 0);
         wr(DSPFW1, S.saved_fw1); wr(DSPFW3, S.saved_fw3); wr(FW_BLC_SELF, S.saved_self);
         return false;
     }
-    // Площина: той самий формат пікселів, що й у панелі, підключена до цього конвеєра.
     const uint32_t fmt = rd(gm45::DSPCNTR(S.plane)) & (0xFu << 26);
     wr(gm45::DSPSTRIDE(plane), uint32_t(pitch));
     wr(gm45::DSPLINOFF(plane), 0);
     wr(gm45::DSPTILEOFF(plane), 0);
     wr(gm45::DSPCNTR(plane), gm45::PLANE_ENABLE | fmt | uint32_t(pipe) << gm45::PLANE_PIPE_SHIFT);
     wr(gm45::DSPSURF(plane), S.ext_surf);
-    // Порт VGA.
-    uint32_t adpa = ADPA_DAC_ENABLE | (pipe ? ADPA_PIPE_B : 0);
-    if (t.hpos) adpa |= ADPA_HSYNC_HIGH;
-    if (t.vpos) adpa |= ADPA_VSYNC_HIGH;
-    wr(ADPA, adpa);
+    if (port.hdmi) { wr(port.reg, rd(port.reg) | SDVO_ENABLE); (void)rd(port.reg); }
+    else {
+        uint32_t adpa = ADPA_DAC_ENABLE | (pipe ? ADPA_PIPE_B : 0);
+        if (t.hpos) adpa |= ADPA_HSYNC_HIGH;
+        if (t.vpos) adpa |= ADPA_VSYNC_HIGH;
+        wr(ADPA, adpa);
+    }
     S.ext_on = true;
     return true;
 }
 
 void mirror_full() {   // увесь поточний кадр — на монітор
     if (!S.ext_on) return;
+    if (S.r3d && S.opt.blitter && gpu3d_scale_to_ext()) return;   // 3D-рушій: розтягнути на весь монітор
     const int64_t sx = S.ext_ox < 0 ? -S.ext_ox : 0, sy = S.ext_oy < 0 ? -S.ext_oy : 0;
     const int64_t dx = S.ext_ox > 0 ? S.ext_ox : 0, dy = S.ext_oy > 0 ? S.ext_oy : 0;
     int64_t w = int64_t(S.w) - sx, h = int64_t(S.h) - sy;
@@ -862,56 +937,448 @@ void mirror_full() {   // увесь поточний кадр — на моні
     gui::desktop.redraw_all();                                // без блітера — перемалювати (піде й на монітор)
 }
 
-void apply_external(bool connected, const uint8_t* edid) {
-    S.ext_connected = connected;
-    Timing t{};
-    char name[14] = "";
-    const bool have = connected && pick_mode(edid, t, name);
-    if (have) for (int i = 0; i < 14; ++i) S.ext_name[i] = name[i];
-    bool turned_on = false, turned_off = false;
+// Вибрати режим: те, що вибрав користувач; інакше рідний монітора, якщо вміщує робочий стіл;
+// інакше найменший, що вміщує; інакше рідний.
+int choose_mode(int port) {
+    const int n = X.nmodes[port];
+    if (!n) return -1;
+    for (int i = 0; i < n; ++i) if (X.modes[port][i].t.hact == X.want_w && X.modes[port][i].t.vact == X.want_h) return i;
+    int pref = 0;
+    for (int i = 0; i < n; ++i) if (X.modes[port][i].preferred) { pref = i; break; }
+    return pref;
+}
+
+void notify_mode(const char* title) {
+    static char msg[64];
+    int k = 0;
+    auto put = [&](const char* s) { while (*s && k < 62) msg[k++] = *s++; };
+    auto num = [&](int v) { char d[8]; int j = 0; do { d[j++] = char('0' + v % 10); v /= 10; } while (v && j < 8); while (j) msg[k++] = d[--j]; };
+    put(S.ext_name[0] ? S.ext_name : "Monitor"); put(" ("); put(g_ports[X.port].name); put(") ");
+    num(S.ext_w); put("x"); num(S.ext_h); put(" "); num(S.ext_hz); put(" Hz");
+    msg[k] = 0;
+    gui::desktop.notify(title, msg);
+}
+
+// Привести зовнішній вихід у відповідність: який роз'єм, який режим, чи ввімкнено.
+void apply_external() {
+    int port = -1;
+    if (X.port >= 0 && X.connected[X.port]) port = X.port;    // поточний лишається, поки підключений
+    else { static const int order[3] = {1, 2, 0}; for (int p : order) if (X.connected[p] && X.nmodes[p]) { port = p; break; } }   // HDMI першим
+    const int mi = port >= 0 ? choose_mode(port) : -1;
+    const bool want = port >= 0 && mi >= 0 && S.opt.mirror;
+    const Timing t = mi >= 0 ? X.modes[port][mi].t : Timing{};
+    bool on = false, off = false, failed = false;
     {
         IrqGuard guard;
-        const bool want = have && S.opt.mirror;
-        const bool same = S.ext_on && t.hact == S.ext_w && t.vact == S.ext_h;
-        if (S.ext_on && (!want || !same)) { ext_off_locked(); turned_off = true; }
-        if (want && !S.ext_on) { turned_on = ext_on_locked(t); if (turned_on) mirror_full(); }
+        const bool same = S.ext_on && port == X.port && t.hact == S.ext_w && t.vact == S.ext_h;
+        if (S.ext_on && (!want || !same)) { ext_off_locked(); off = true; }
+        if (want && !S.ext_on) {
+            X.port = port;
+            for (int i = 0; i < 14; ++i) S.ext_name[i] = X.names[port][i];
+            on = ext_on_locked(t, g_ports[port]);
+            failed = !on;
+            if (on) mirror_full();
+        }
+        if (!want && !S.ext_on) X.port = port;
+        S.ext_connected = port >= 0;
     }
-    if (turned_on) {
-        static char msg[48];
-        int k = 0;
-        auto put = [&](const char* s) { while (*s && k < 46) msg[k++] = *s++; };
-        auto num = [&](int v) { char d[8]; int j = 0; do { d[j++] = char('0' + v % 10); v /= 10; } while (v && j < 8); while (j) msg[k++] = d[--j]; };
-        put(S.ext_name[0] ? S.ext_name : "Monitor"); put(" "); num(S.ext_w); put("x"); num(S.ext_h);
-        msg[k] = 0;
-        gui::desktop.notify("External monitor", msg);
-    } else if (turned_off && !connected) gui::desktop.notify("External monitor", "Disconnected.");
-    else if (have && S.opt.mirror && !S.ext_on && !turned_off)
-        gui::desktop.notify("External monitor", "Found, but this mode could not be set.");
+    if (on) notify_mode("External monitor");
+    else if (off && port < 0) gui::desktop.notify("External monitor", "Disconnected.");
+    else if (failed) gui::desktop.notify("External monitor", "Found, but this mode could not be set.");
 }
 
 volatile bool g_detect_request = false;
 
 void hotplug_thread(void*) {
-    uint8_t e[128];
-    bool last = false;
+    uint8_t e[256];
     uint64_t next = 0;
     for (;;) {
         if (g_detect_request || now_ms() >= next) {
             const bool force = g_detect_request;
             g_detect_request = false;
             next = now_ms() + 3000;
-            bool ok = read_edid(e);
-            if (!ok) { timer::sleep_ms(20); ok = read_edid(e); }   // перша спроба інколи без відповіді (як у i915)
-            if (ok != last || force || (ok && S.opt.mirror != S.ext_on)) apply_external(ok, e);
-            last = ok;
+            bool changed = force;
+            for (int p = 0; p < 3; ++p) {
+                if (!g_ports[p].present) continue;
+                bool ok = read_edid(g_ports[p].pin, e);
+                if (!ok && X.connected[p]) { timer::sleep_ms(20); ok = read_edid(g_ports[p].pin, e); }   // друга спроба
+                bool same = ok == X.connected[p];
+                if (same && ok) for (int i = 0; i < 256; ++i) if (e[i] != X.edid[p][i]) { same = false; break; }
+                if (same) continue;
+                changed = true;
+                X.connected[p] = ok;
+                if (ok) {
+                    for (int i = 0; i < 256; ++i) X.edid[p][i] = e[i];
+                    X.nmodes[p] = collect_modes(e, g_ports[p], X.modes[p], X.names[p]);
+                } else X.nmodes[p] = 0;
+            }
+            if (changed || S.opt.mirror != S.ext_on) apply_external();
         }
         sched::sleep_ms(100);
     }
 }
 
+// ---- Роздільність вбудованого екрана (через масштабувальник панелі, PFIT) ---------------------
+struct PanelMode { int w, h; };
+const PanelMode kPanelModes[] = {{0, 0}, {1152, 720}, {1024, 640}, {1024, 768}, {960, 600}, {800, 600}, {800, 500}};
+volatile int g_panel_req_w = 0, g_panel_req_h = 0;
+volatile bool g_panel_busy = false;
+int g_panel_w = 0, g_panel_h = 0;            // поточний розмір кадру на панелі
+
+// Змінити розмір кадру на вбудованому екрані: конвеєр треба зупинити (PRM), потім
+// PFIT_CONTROL (965+: PFIT_PIPE, AUTO — та сама пропорція, PILLAR — 4:3 з полями) і PIPESRC.
+bool panel_switch(int w, int h) {
+    const gm45::State st = gm45::read_state();
+    if (st.plane < 0 || st.pipe < 0) return false;
+    const int pipe = st.pipe, plane = st.plane;
+    const int nw = int(st.native_w), nh = int(st.native_h);
+    if (w <= 0 || h <= 0) { w = nw; h = nh; }
+    if (w > nw || h > nh) return false;
+    uint32_t pfit = 0;
+    if (w != nw || h != nh) {
+        pfit = (1u << 31) | uint32_t(pipe) << 29;              // PFIT_ENABLE | PFIT_PIPE
+        if (uint64_t(w) * nh < uint64_t(h) * nw) pfit |= 2u << 26;   // вужчий за панель — поля по боках (PILLAR)
+        else if (uint64_t(w) * nh > uint64_t(h) * nw) pfit |= 3u << 26;   // ширший — поля згори й знизу
+    }
+    wait_flip(false);
+    const uint32_t surf = rd(gm45::DSPSURF(plane));
+    wr(gm45::DSPCNTR(plane), st.dspcntr & ~gm45::PLANE_ENABLE);
+    wr(gm45::DSPSURF(plane), surf);
+    timer::sleep_ms(40);
+    wr(gm45::PIPECONF(pipe), st.pipeconf & ~gm45::PIPE_ENABLE);
+    if (!gm45::wait_bits(gm45::PIPECONF(pipe), gm45::PIPE_STATE_ON, false, 200)) {
+        wr(gm45::PIPECONF(pipe), st.pipeconf);
+        wr(gm45::DSPCNTR(plane), st.dspcntr);
+        wr(gm45::DSPSURF(plane), surf);
+        return false;
+    }
+    wr(gm45::PFIT_PGM_RATIOS, 0);
+    wr(gm45::PFIT_CONTROL, pfit);
+    wr(gm45::PIPESRC(pipe), uint32_t(w - 1) << 16 | uint32_t(h - 1));
+    wr(BCLRPAT(pipe), 0);
+    wr(gm45::PIPECONF(pipe), st.pipeconf | gm45::PIPE_ENABLE);
+    gm45::wait_bits(gm45::PIPECONF(pipe), gm45::PIPE_STATE_ON, true, 200);
+    wr(gm45::DSPCNTR(plane), st.dspcntr | gm45::PLANE_ENABLE);
+    wr(gm45::DSPSURF(plane), surf);
+    timer::sleep_ms(40);
+    g_panel_w = w; g_panel_h = h;
+    return true;
+}
+
+void panel_thread(void*) {
+    const int w = g_panel_req_w, h = g_panel_req_h;
+    bool ok;
+    {
+        // Поки перемикаємо, робочий стіл малює лише в тіньовий кадр (gpu::busy()).
+        ok = panel_switch(w, h);
+    }
+    if (ok) {
+        S.w = uint64_t(g_panel_w); S.h = uint64_t(g_panel_h);
+        gui::desktop.resize_screen(uint64_t(g_panel_w), uint64_t(g_panel_h));
+        if (S.ext_on) {                                       // дзеркало — перецентрувати
+            IrqGuard guard;
+            S.ext_ox = (int64_t(S.ext_w) - int64_t(S.w)) / 2;
+            S.ext_oy = (int64_t(S.ext_h) - int64_t(S.h)) / 2;
+            if (S.blt) blt_fill_rect(S.ext_surf, S.ext_pitch, 0, 0, S.ext_w, S.ext_h, 0);
+            mirror_full();                                    // пакети 3D — під новий розмір
+        }
+    }
+    g_panel_busy = false;
+    if (!ok) gui::desktop.notify("Screen", "Could not change the resolution.");
+}
+
+// =========================================================================================
+// 3D-рушій GM45 (gen4: фіксований конвеєр VF -> VS -> SF -> WM + виконавчі ядра EU).
+// Перший крок — як "rendercopy" з IGT GPU Tools (lib/rendercopy_gen4.c, MIT, vendor/igt):
+// прямокутник із текстурою, з масштабуванням і білінійною фільтрацією на GPU.
+// Програми для ядер EU (SF — підготовка площин, PS — вибірка текстури) — готові двійкові з IGT.
+// Команди йдуть у пакет (batch) у відеопам'яті, його запускає MI_BATCH_BUFFER_START з кільця.
+// =========================================================================================
+} // namespace
+} // namespace gpu
+#include "igt/gen4_render.h"
+#include "igt/surfaceformat.h"
+namespace gpu {
+namespace {
+
+const uint32_t kSfKernel[][4] = {            // IGT gen4_sf_kernel_nomask
+    { 0x00400031, 0x20c01fbd, 0x0069002c, 0x01110001 },
+    { 0x00600001, 0x206003be, 0x00690060, 0x00000000 },
+    { 0x00600040, 0x20e077bd, 0x00690080, 0x006940a0 },
+    { 0x00600041, 0x202077be, 0x008d00e0, 0x000000c0 },
+    { 0x00600040, 0x20e077bd, 0x006900a0, 0x00694060 },
+    { 0x00600041, 0x204077be, 0x008d00e0, 0x000000c8 },
+    { 0x00600031, 0x20001fbc, 0x008d0000, 0x8640c800 },
+};
+const uint32_t kPsKernel[][4] = {            // IGT gen4_ps_kernel_nomask_affine
+    { 0x00800040, 0x23c06d29, 0x00480028, 0x10101010 },
+    { 0x00800040, 0x23806d29, 0x0048002a, 0x11001100 },
+    { 0x00802040, 0x2100753d, 0x008d03c0, 0x00004020 },
+    { 0x00802040, 0x2140753d, 0x008d0380, 0x00004024 },
+    { 0x00802059, 0x200077bc, 0x00000060, 0x008d0100 },
+    { 0x00802048, 0x204077be, 0x00000064, 0x008d0140 },
+    { 0x00802059, 0x200077bc, 0x00000070, 0x008d0100 },
+    { 0x00802048, 0x208077be, 0x00000074, 0x008d0140 },
+    { 0x00600201, 0x20200022, 0x008d0000, 0x00000000 },
+    { 0x00000201, 0x20280062, 0x00000000, 0x00000000 },
+    { 0x01800031, 0x21801d09, 0x008d0000, 0x02580001 },
+    { 0x00600001, 0x204003be, 0x008d0180, 0x00000000 },
+    { 0x00601001, 0x20c003be, 0x008d01a0, 0x00000000 },
+    { 0x00600001, 0x206003be, 0x008d01c0, 0x00000000 },
+    { 0x00601001, 0x20e003be, 0x008d01e0, 0x00000000 },
+    { 0x00600001, 0x208003be, 0x008d0200, 0x00000000 },
+    { 0x00601001, 0x210003be, 0x008d0220, 0x00000000 },
+    { 0x00600001, 0x20a003be, 0x008d0240, 0x00000000 },
+    { 0x00601001, 0x212003be, 0x008d0260, 0x00000000 },
+    { 0x00600201, 0x202003be, 0x008d0020, 0x00000000 },
+    { 0x00800031, 0x20001d28, 0x008d0000, 0x85a04800 },
+};
+
+// Розкладка ділянки 3D (64 КБ; зсуви від її початку = "базова адреса стану"):
+constexpr uint32_t R_BATCH = 0x0000;          // пакети команд: 4 по 1 КБ (джерело: кадр 0, кадр 1, тест)
+constexpr uint32_t R_VS = 0x1000, R_SF = 0x1040, R_WM = 0x1080, R_CC = 0x10C0, R_CCVP = 0x1100, R_SAMPLER = 0x1140;
+constexpr uint32_t R_SURF = 0x1200;           // стани поверхонь: по 32 байти
+constexpr uint32_t R_BIND = 0x1400;           // таблиці прив'язок: по 32 байти
+constexpr uint32_t R_SFK = 0x2000, R_PSK = 0x2400;   // програми ядер (вирівнювання 64)
+constexpr uint32_t R_VB = 0x3000;             // вершини
+constexpr uint32_t R_TEST = 0x4000;           // тестові поверхні: 8x8 (256 Б) і 16x16 (1 КБ)
+constexpr uint32_t kVertexSize = 8;           // x, y: R16G16_SSCALED; u, v: R16G16_UNORM (ціле замість float)
+
+struct R3 {
+    uint32_t off = 0;                          // у апертурі
+    volatile uint32_t* p = nullptr;
+    int nsurf = 0;
+} R;
+
+void r3_put(uint32_t at, const void* src, uint32_t bytes) {
+    const uint32_t* w = static_cast<const uint32_t*>(src);
+    for (uint32_t i = 0; i < bytes / 4; ++i) R.p[at / 4 + i] = w[i];
+}
+template <typename T> void r3_clear_put(uint32_t at, const T& v) { r3_put(at, &v, sizeof(T)); }
+
+// Поверхня 32 біт/піксель (B8G8R8A8), лінійна; повертає зсув її стану.
+uint32_t r3_surface(int slot, uint32_t gtt, uint32_t w, uint32_t h, uint32_t pitch_bytes) {
+    gen4_surface_state ss;
+    __builtin_memset(&ss, 0, sizeof ss);
+    ss.ss0.surface_type = SURFACE_2D;
+    ss.ss0.surface_format = SURFACEFORMAT_B8G8R8A8_UNORM;
+    ss.ss0.data_return_format = SURFACERETURNFORMAT_FLOAT32;
+    ss.ss0.color_blend = 1;
+    ss.ss1.base_addr = gtt;
+    ss.ss2.height = h - 1;
+    ss.ss2.width = w - 1;
+    ss.ss3.pitch = pitch_bytes - 1;
+    const uint32_t at = R_SURF + uint32_t(slot) * 32;
+    r3_clear_put(at, ss);
+    return at;
+}
+
+// Пакет для копії src -> dst (таблиця прив'язок: [0] — ціль, [1] — текстура).
+void r3_build_batch(int which, uint32_t surf_dst, uint32_t surf_src, uint32_t dst_w, uint32_t dst_h) {
+    const uint32_t bind = R_BIND + uint32_t(which) * 32;
+    R.p[bind / 4] = surf_dst;
+    R.p[bind / 4 + 1] = surf_src;
+    uint32_t b[96];
+    int n = 0;
+    auto out = [&](uint32_t v) { b[n++] = v; };
+    const uint32_t base = R.off;                             // загальна база й база поверхонь = ділянка 3D
+    constexpr uint32_t MI_INHIBIT_RENDER_CACHE_FLUSH = 1u << 2, BASE_ADDRESS_MODIFY = 1;
+    out(MI_FLUSH | MI_INHIBIT_RENDER_CACHE_FLUSH);
+    out(G4X_PIPELINE_SELECT | PIPELINE_SELECT_3D);
+    out(GEN4_STATE_BASE_ADDRESS | (6 - 2));
+    out(base | BASE_ADDRESS_MODIFY);                          // general
+    out(base | BASE_ADDRESS_MODIFY);                          // surface
+    out(0);                                                   // media
+    out(BASE_ADDRESS_MODIFY);                                 // межа general: вимкнена
+    out(0);
+    out(GEN4_STATE_SIP | (2 - 2)); out(0);
+    out(GEN4_3DSTATE_DEPTH_BUFFER | (6 - 2));                 // без буфера глибини (g4x: 6 dword)
+    out(SURFACE_NULL << GEN4_3DSTATE_DEPTH_BUFFER_TYPE_SHIFT | GEN4_DEPTHFORMAT_D32_FLOAT << GEN4_3DSTATE_DEPTH_BUFFER_FORMAT_SHIFT);
+    out(0); out(0); out(0); out(0);
+    out(GEN4_3DSTATE_DRAWING_RECTANGLE | (4 - 2)); out(0); out((dst_h - 1) << 16 | (dst_w - 1)); out(0);
+    out(GEN4_3DSTATE_BINDING_TABLE_POINTERS | (6 - 2)); out(0); out(0); out(0); out(0); out(bind);
+    out(GEN4_3DSTATE_VERTEX_ELEMENTS | (2 * 2 + 1 - 2));
+    out(0u << GEN4_VE0_VERTEX_BUFFER_INDEX_SHIFT | GEN4_VE0_VALID | SURFACEFORMAT_R16G16_SSCALED << VE0_FORMAT_SHIFT | 0 << VE0_OFFSET_SHIFT);
+    out(uint32_t(GEN4_VFCOMPONENT_STORE_SRC) << VE1_VFCOMPONENT_0_SHIFT | uint32_t(GEN4_VFCOMPONENT_STORE_SRC) << VE1_VFCOMPONENT_1_SHIFT |
+        uint32_t(GEN4_VFCOMPONENT_STORE_1_FLT) << VE1_VFCOMPONENT_2_SHIFT | uint32_t(GEN4_VFCOMPONENT_STORE_1_FLT) << VE1_VFCOMPONENT_3_SHIFT |
+        4u << VE1_DESTINATION_ELEMENT_OFFSET_SHIFT);
+    out(0u << GEN4_VE0_VERTEX_BUFFER_INDEX_SHIFT | GEN4_VE0_VALID | SURFACEFORMAT_R16G16_UNORM << VE0_FORMAT_SHIFT | 4 << VE0_OFFSET_SHIFT);
+    out(uint32_t(GEN4_VFCOMPONENT_STORE_SRC) << VE1_VFCOMPONENT_0_SHIFT | uint32_t(GEN4_VFCOMPONENT_STORE_SRC) << VE1_VFCOMPONENT_1_SHIFT |
+        uint32_t(GEN4_VFCOMPONENT_STORE_0) << VE1_VFCOMPONENT_2_SHIFT | uint32_t(GEN4_VFCOMPONENT_STORE_0) << VE1_VFCOMPONENT_3_SHIFT |
+        8u << VE1_DESTINATION_ELEMENT_OFFSET_SHIFT);
+    out(GEN4_3DSTATE_PIPELINED_POINTERS | (7 - 2));
+    out(R_VS); out(GEN4_GS_DISABLE); out(GEN4_CLIP_DISABLE); out(R_SF); out(R_WM); out(R_CC);
+    {   // URB: 32 записи VS по 1, 64 записи SF по 2 (g4x: усього 384)
+        const uint32_t vs_end = 32 * 1, gs_end = vs_end, cl_end = gs_end, sf_end = cl_end + 64 * 2, cs_end = sf_end;
+        out(GEN4_URB_FENCE | UF0_CS_REALLOC | UF0_SF_REALLOC | UF0_CLIP_REALLOC | UF0_GS_REALLOC | UF0_VS_REALLOC | (3 - 2));
+        out(cl_end << UF1_CLIP_FENCE_SHIFT | gs_end << UF1_GS_FENCE_SHIFT | vs_end << UF1_VS_FENCE_SHIFT);
+        out(cs_end << UF2_CS_FENCE_SHIFT | sf_end << UF2_SF_FENCE_SHIFT);
+        out(GEN4_CS_URB_STATE | (2 - 2)); out(0);
+    }
+    out(GEN4_3DSTATE_VERTEX_BUFFERS | (5 - 2));
+    out(GEN4_VB0_VERTEXDATA | 0u << GEN4_VB0_BUFFER_INDEX_SHIFT | kVertexSize << VB0_BUFFER_PITCH_SHIFT);
+    out(base + R_VB);
+    out(2);                                                   // остання вершина (макс. індекс)
+    out(0);
+    out(GEN4_3DPRIMITIVE | GEN4_3DPRIMITIVE_VERTEX_SEQUENTIAL | _3DPRIM_RECTLIST << GEN4_3DPRIMITIVE_TOPOLOGY_SHIFT | (6 - 2));
+    out(3); out(0); out(1); out(0); out(0);
+    out(MI_FLUSH);
+    out(0x0Au << 23);                                         // MI_BATCH_BUFFER_END
+    if (n & 1) out(MI_NOOP);
+    r3_put(R_BATCH + uint32_t(which) * 1024, b, uint32_t(n) * 4);
+}
+
+void r3_states() {
+    gen4_vs_state vs; __builtin_memset(&vs, 0, sizeof vs);
+    vs.vs4.nr_urb_entries = 32;                               // VS вимкнено: вершини йдуть як є
+    vs.vs4.urb_entry_allocation_size = 0;
+    vs.vs6.vs_enable = 0;
+    vs.vs6.vert_cache_disable = 1;
+    r3_clear_put(R_VS, vs);
+
+    gen4_sf_state sf; __builtin_memset(&sf, 0, sizeof sf);
+    sf.sf0.grf_reg_count = (16 + 15) / 16 - 1;
+    sf.sf0.kernel_start_pointer = R_SFK >> 6;
+    sf.sf3.urb_entry_read_length = 1;
+    sf.sf3.urb_entry_read_offset = 1;
+    sf.sf3.dispatch_grf_start_reg = 3;
+    sf.sf4.max_threads = 24 - 1;
+    sf.sf4.urb_entry_allocation_size = 2 - 1;
+    sf.sf4.nr_urb_entries = 64;
+    sf.sf6.cull_mode = GEN4_CULLMODE_NONE;
+    sf.sf6.dest_org_vbias = 0x8;
+    sf.sf6.dest_org_hbias = 0x8;
+    r3_clear_put(R_SF, sf);
+
+    gen4_wm_state wm; __builtin_memset(&wm, 0, sizeof wm);
+    wm.wm0.kernel_start_pointer = R_PSK >> 6;
+    wm.wm0.grf_reg_count = (32 + 15) / 16 - 1;
+    wm.wm1.binding_table_entry_count = 2;
+    wm.wm3.urb_entry_read_offset = 0;
+    wm.wm3.urb_entry_read_length = 2;
+    wm.wm3.dispatch_grf_start_reg = 3;
+    wm.wm4.sampler_state_pointer = R_SAMPLER >> 5;
+    wm.wm4.sampler_count = 1;
+    wm.wm5.max_threads = 50;                                  // g4x
+    wm.wm5.thread_dispatch_enable = 1;
+    wm.wm5.enable_16_pix = 1;
+    wm.wm5.early_depth_test = 1;
+    r3_put(R_WM, &wm, 32);                                    // gen4: перші 8 dword (ilk-поля не потрібні)
+
+    const uint32_t vp[2] = {__builtin_bit_cast(uint32_t, -1.e35f), __builtin_bit_cast(uint32_t, 1.e35f)};
+    r3_put(R_CCVP, vp, 8);
+    gen4_color_calc_state cc; __builtin_memset(&cc, 0, sizeof cc);
+    cc.cc4.cc_viewport_state_offset = R_CCVP >> 5;
+    r3_clear_put(R_CC, cc);
+
+    gen4_sampler_state sm; __builtin_memset(&sm, 0, sizeof sm);
+    sm.ss0.lod_preclamp = GEN4_LOD_PRECLAMP_OGL;
+    sm.ss0.border_color_mode = GEN4_BORDER_COLOR_MODE_LEGACY;
+    sm.ss0.min_filter = GEN4_MAPFILTER_LINEAR;               // білінійна фільтрація — плавне масштабування
+    sm.ss0.mag_filter = GEN4_MAPFILTER_LINEAR;
+    sm.ss1.r_wrap_mode = GEN4_TEXCOORDMODE_CLAMP;
+    sm.ss1.s_wrap_mode = GEN4_TEXCOORDMODE_CLAMP;
+    sm.ss1.t_wrap_mode = GEN4_TEXCOORDMODE_CLAMP;
+    r3_clear_put(R_SAMPLER, sm);
+
+    r3_put(R_SFK, kSfKernel, sizeof kSfKernel);
+    r3_put(R_PSK, kPsKernel, sizeof kPsKernel);
+}
+
+// Прямокутник (dx, dy, dw x dh) у цілі, текстура — частина джерела [u0..u1] x [v0..v1] у 1/65535.
+bool r3_draw(int which, int64_t dx, int64_t dy, int64_t dw, int64_t dh, uint32_t u0, uint32_t v0, uint32_t u1, uint32_t v1) {
+    if (dw <= 0 || dh <= 0) return true;
+    auto vtx = [&](int i, int64_t x, int64_t y, uint32_t u, uint32_t v) {
+        R.p[(R_VB + uint32_t(i) * kVertexSize) / 4] = uint32_t(uint16_t(int16_t(x))) | uint32_t(uint16_t(int16_t(y))) << 16;
+        R.p[(R_VB + uint32_t(i) * kVertexSize) / 4 + 1] = (u & 0xFFFF) | (v & 0xFFFF) << 16;
+    };
+    vtx(0, dx + dw, dy + dh, u1, v1);                         // RECTLIST: правий нижній, лівий нижній, лівий верхній
+    vtx(1, dx, dy + dh, u0, v1);
+    vtx(2, dx, dy, u0, v0);
+    constexpr uint32_t MI_EXE_FLUSH = 1u << 1, MI_INVALIDATE_ISP = 1u << 5;
+    const uint32_t c[6] = {MI_FLUSH | MI_EXE_FLUSH | MI_INVALIDATE_ISP, MI_FLUSH,
+                           (0x31u << 23) | (2u << 6), R.off + R_BATCH + uint32_t(which) * 1024,   // MI_BATCH_BUFFER_START | GTT
+                           MI_FLUSH, MI_NOOP};
+    return ring_submit(c, 6);
+}
+
+// Самоперевірка: 8x8 (ліва половина червона, права синя) -> 16x16; далекі від межі пікселі мають бути точні.
+bool r3_selftest() {
+    volatile uint32_t* t = R.p + R_TEST / 4;
+    for (int y = 0; y < 8; ++y) for (int x = 0; x < 8; ++x) t[y * 8 + x] = x < 4 ? 0xFFFF0000u : 0xFF0000FFu;
+    volatile uint32_t* d = R.p + (R_TEST + 256) / 4;
+    for (int i = 0; i < 256; ++i) d[i] = 0x12345678u;
+    asm volatile("sfence" : : : "memory");
+    const uint32_t s_src = r3_surface(8, R.off + R_TEST, 8, 8, 32);
+    const uint32_t s_dst = r3_surface(9, R.off + R_TEST + 256, 16, 16, 64);
+    r3_build_batch(3, s_dst, s_src, 16, 16);
+    if (!r3_draw(3, 0, 0, 16, 16, 0, 0, 65535, 65535)) { S.r3d_why = "GPU stopped responding"; return false; }
+    const uint32_t l = d[8 * 16 + 2] & 0x00FFFFFFu, r = d[8 * 16 + 13] & 0x00FFFFFFu;
+    if (l != 0x00FF0000u || r != 0x000000FFu) { S.r3d_why = d[0] == 0x12345678u ? "test: nothing was drawn" : "test: wrong colours"; return false; }
+    return true;
+}
+
+} // namespace
+
+void gpu3d_init_impl();
+namespace {
+void gpu3d_init() { gpu3d_init_impl(); }
+
+// Дзеркало з масштабуванням: кадр панелі -> монітор, з пропорціями, посередині (білінійно).
+// Повертає false — тоді копіюємо без масштабу.
+bool gpu3d_scale_rect(int src_buf, int64_t px, int64_t py, int64_t pw, int64_t ph) {
+    if (!S.r3d || !S.ext_on) return false;
+    if (S.ext_w == int(S.w) && S.ext_h == int(S.h)) return false;   // той самий розмір — вистачить блітера
+    // Масштаб із пропорціями: k = min(ext_w / w, ext_h / h), у 1/65536.
+    const uint64_t kx = (uint64_t(S.ext_w) << 16) / S.w, ky = (uint64_t(S.ext_h) << 16) / S.h;
+    const uint64_t k = kx < ky ? kx : ky;
+    const int64_t fw = int64_t((S.w * k) >> 16), fh = int64_t((S.h * k) >> 16);
+    const int64_t ox = (S.ext_w - fw) / 2, oy = (S.ext_h - fh) / 2;
+    // Ціль — відповідний шматок монітора (з запасом у піксель), текстура — за координатами цілі.
+    int64_t x0 = ox + ((px * int64_t(k)) >> 16) - 1, y0 = oy + ((py * int64_t(k)) >> 16) - 1;
+    int64_t x1 = ox + (((px + pw) * int64_t(k) + 65535) >> 16) + 1, y1 = oy + (((py + ph) * int64_t(k) + 65535) >> 16) + 1;
+    if (x0 < ox) x0 = ox;
+    if (y0 < oy) y0 = oy;
+    if (x1 > ox + fw) x1 = ox + fw;
+    if (y1 > oy + fh) y1 = oy + fh;
+    if (x1 <= x0 || y1 <= y0) return true;
+    auto U = [&](int64_t x) { return uint32_t((x - ox) * 65535 / fw); };
+    auto V = [&](int64_t y) { return uint32_t((y - oy) * 65535 / fh); };
+    return r3_draw(src_buf, x0, y0, x1 - x0, y1 - y0, U(x0), V(y0), U(x1), V(y1));
+}
+
+bool gpu3d_scale_to_ext() {
+    if (!S.r3d || !S.ext_on) return false;
+    if (S.ext_w == int(S.w) && S.ext_h == int(S.h)) return false;
+    // Цілі пакетів залежать від кадру монітора — перебудувати (розмір міг змінитись).
+    const uint32_t s_ext = r3_surface(2, S.ext_surf, uint32_t(S.ext_w), uint32_t(S.ext_h), uint32_t(S.ext_pitch));
+    for (int b = 0; b < 2; ++b) {
+        const uint32_t s_src = r3_surface(b, S.surf[b], uint32_t(S.w), uint32_t(S.h), uint32_t(S.pitch));
+        r3_build_batch(b, s_ext, s_src, uint32_t(S.ext_w), uint32_t(S.ext_h));
+    }
+    if (S.blt) blt_fill_rect(S.ext_surf, S.ext_pitch, 0, 0, S.ext_w, S.ext_h, 0);
+    return gpu3d_scale_rect(S.front, 0, 0, int64_t(S.w), int64_t(S.h));
+}
+
 } // namespace
 
 // ---- Публічне ---------------------------------------------------------------------------
+void gpu3d_init_impl() {
+    if (!S.blt) { S.r3d_why = "needs the 2D engine (command ring)"; return; }
+    R.off = alloc_vram(64 * 1024, 4096);
+    if (R.off == 0xFFFFFFFFu) { S.r3d_why = "no video memory"; return; }
+    R.p = aperture(R.off);
+    for (uint32_t i = 0; i < 64 * 1024 / 4; ++i) R.p[i] = 0;
+    r3_states();
+    asm volatile("sfence" : : : "memory");
+    if (!r3_selftest()) {
+        if (!S.blt) { ring_start(); S.blt = blt_selftest(); if (S.blt) S.blt_why = "on"; }   // кільце зупинилось — підняти знову для 2D
+        return;
+    }
+    S.r3d = true;
+    S.r3d_why = "on";
+}
+
 void init(const gm45::Mode& panel) {
     if (!gm45::init_device()) return;
     const gm45::State st = gm45::read_state();
@@ -948,6 +1415,11 @@ void init(const gm45::Mode& panel) {
     S.front = 0;
     // 3. Блітер.
     blt_init();
+    // 4. Які роз'єми HDMI розведено на платі (біт "detected", як перевіряє i915 для g4x).
+    for (int p = 1; p < 3; ++p) g_ports[p].present = (rd(g_ports[p].reg) & SDVO_DETECTED) != 0;
+    g_panel_w = int(S.w); g_panel_h = int(S.h);
+    // 5. 3D-рушій (самоперевірка; без неї — вимкнено).
+    gpu3d_init();
     S.ready = true;
 }
 
@@ -980,10 +1452,9 @@ bool flip_pending() {
 }
 
 void wait_flip(bool can_sleep) {
-    while (flip_pending()) {
-        if (can_sleep) sched::yield();
-        else asm volatile("pause");
-    }
+    if (can_sleep) { while (flip_pending()) sched::yield(); return; }
+    // З вимкненими перериваннями час стоїть — рахуємо самі: кадр 60 Гц ~17 мс, чекаємо до 50 мс.
+    if (!spin_until([] { return !flip_pending(); }, 50000)) { S.dbl = false; S.pending = false; S.front = S.target; }
 }
 
 void show_primary() {
@@ -999,6 +1470,8 @@ bool blt_copy_front_to_back(Rect r) {
 
 bool blt_mirror(Rect r, bool from_back) {
     if (!S.ext_on) return true;
+    const int srcb = from_back && double_buffered() ? 1 - S.front : S.front;
+    if (S.r3d && S.opt.blitter && gpu3d_scale_rect(srcb, r.x, r.y, r.w, r.h)) return true;   // з масштабом на GPU
     if (!blt_ok()) return false;
     // Обрізати до монітора з урахуванням зсуву.
     int64_t sx = r.x, sy = r.y, w = r.w, h = r.h, dx = r.x + S.ext_ox, dy = r.y + S.ext_oy;
@@ -1011,10 +1484,48 @@ bool blt_mirror(Rect r, bool from_back) {
     return blt_copy(src, S.pitch, sx, sy, S.ext_surf, S.ext_pitch, dx, dy, w, h);
 }
 
-const char* port_name(int port) { return port == 0 ? "VGA" : port == 1 ? "HDMI" : port == 2 ? "HDMI 2" : "?"; }
+const char* port_name(int port) { return port >= 0 && port < 3 ? g_ports[port].name : "?"; }
+bool busy() { return g_panel_busy; }
+
+int ext_modes(Mode* out, int max) {
+    const int p = X.port;
+    if (p < 0) return 0;
+    int n = 0;
+    for (int i = 0; i < X.nmodes[p] && n < max; ++i) {
+        const Timing& t = X.modes[p][i].t;
+        out[n++] = {t.hact, t.vact, int((uint64_t(t.clock_khz) * 1000 + uint64_t(t.htotal) * t.vtotal / 2) / (uint64_t(t.htotal) * t.vtotal))};
+    }
+    return n;
+}
+void set_ext_mode(int w, int h) { X.want_w = w; X.want_h = h; detect_now(); }
+void ext_wanted(int& w, int& h) { w = X.want_w; h = X.want_h; }
+
+int panel_modes(Mode* out, int max) {
+    if (!S.ready) return 0;
+    const gm45::State st = gm45::read_state();
+    int n = 0;
+    for (const PanelMode& m : kPanelModes) {
+        if (n >= max) break;
+        const int w = m.w ? m.w : int(st.native_w), h = m.h ? m.h : int(st.native_h);
+        if (w > int(st.native_w) || h > int(st.native_h)) continue;
+        out[n++] = {w, h, 60};
+    }
+    return n;
+}
+Mode panel_mode() { return {g_panel_w ? g_panel_w : int(S.w), g_panel_h ? g_panel_h : int(S.h), 60}; }
+Mode panel_target() { return g_panel_busy ? Mode{g_panel_req_w, g_panel_req_h, 60} : panel_mode(); }
+void set_panel_mode(int w, int h) {
+    if (!S.ready || g_panel_busy) return;
+    const Mode cur = panel_mode();
+    if (w == cur.w && h == cur.h) return;
+    g_panel_req_w = w; g_panel_req_h = h;
+    g_panel_busy = true;
+    sched::spawn("display", panel_thread, nullptr, false);
+}
 
 ExtInfo external() {
     ExtInfo e{};
+    e.port = X.port;
     e.connected = S.ext_connected; e.on = S.ext_on;
     for (int i = 0; i < 14; ++i) e.name[i] = S.ext_name[i];
     e.w = S.ext_w; e.h = S.ext_h; e.hz = S.ext_hz;
@@ -1063,7 +1574,7 @@ const char* status_line(int which) {
     } else if (which == 2) {
         put(S.blt ? (S.opt.blitter ? "on" : "off") : S.blt_why);
     } else {
-        put("not started");
+        put(S.r3d ? "on" : S.r3d_why);
     }
     buf[k] = 0;
     return buf;

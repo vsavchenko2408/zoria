@@ -490,7 +490,7 @@ namespace {
 class SettingsWindow : public gui::Window {
 public:
     static constexpr int64_t kW = 660, kH = 480, kSideW = 192;
-    enum Page { PDisplay, PPower, PSound, PNetwork, PKeyboard, PStartup, PAbout, kPages };
+    enum Page { PDisplay, PScreens, PPower, PSound, PNetwork, PKeyboard, PStartup, PAbout, kPages };
     SettingsWindow(int64_t x, int64_t y) : Window("Settings", x, y, kW, kH, true) { set_resizable(560, 380); refresh(); }
     void on_resized() override { refresh(); }
 
@@ -580,6 +580,12 @@ template <int W> void gpu_toggle() {
     desktop_save();
     settings_changed();
 }
+gpu::Mode g_pm[8]; int g_pm_n = 0;
+gpu::Mode g_em[8]; int g_em_n = 0;
+template <int I> void panel_btn() { if (I < g_pm_n) { gpu::set_panel_mode(g_pm[I].w, g_pm[I].h); desktop_save(); } }
+template <int I> void ext_btn() { if (I < g_em_n) { gpu::set_ext_mode(g_em[I].w, g_em[I].h); desktop_save(); settings_changed(); } }
+constexpr gui::Desktop::Action kPanelBtn[8] = {panel_btn<0>, panel_btn<1>, panel_btn<2>, panel_btn<3>, panel_btn<4>, panel_btn<5>, panel_btn<6>, panel_btn<7>};
+constexpr gui::Desktop::Action kExtBtn[8] = {ext_btn<0>, ext_btn<1>, ext_btn<2>, ext_btn<3>, ext_btn<4>, ext_btn<5>, ext_btn<6>, ext_btn<7>};
 void gpu_detect() { gpu::detect_now(); gui::desktop.notify("External monitor", "Checking the VGA port..."); }
 template <int S> void set_scale() {
     g_scale = S;
@@ -594,13 +600,13 @@ template <int I> void auto_toggle() {
 }
 template <int P> void settings_page() { g_settings->open_page(P); gui::desktop.show(g_settings); }
 
-constexpr const char* kPageNames[SettingsWindow::kPages] = {"Display", "Power", "Sound", "Network", "Keyboard", "Startup", "About"};
+constexpr const char* kPageNames[SettingsWindow::kPages] = {"Display", "Screens", "Power", "Sound", "Network", "Keyboard", "Startup", "About"};
 constexpr gui::Desktop::Icon kPageIcons[SettingsWindow::kPages] = {
-    gui::Desktop::Icon::Display, gui::Desktop::Icon::Power, gui::Desktop::Icon::Sound, gui::Desktop::Icon::Network,
+    gui::Desktop::Icon::Display, gui::Desktop::Icon::Display, gui::Desktop::Icon::Power, gui::Desktop::Icon::Sound, gui::Desktop::Icon::Network,
     gui::Desktop::Icon::Keyboard, gui::Desktop::Icon::Startup, gui::Desktop::Icon::Info};
 using PageAction = void (*)();
 constexpr PageAction kPageOpen[SettingsWindow::kPages] = {
-    settings_page<0>, settings_page<1>, settings_page<2>, settings_page<3>, settings_page<4>, settings_page<5>, settings_page<6>};
+    settings_page<0>, settings_page<1>, settings_page<2>, settings_page<3>, settings_page<4>, settings_page<5>, settings_page<6>, settings_page<7>};
 
 void SettingsWindow::button(int64_t x, int64_t y, int64_t w, int64_t h, const char* label, bool active, gui::Desktop::Action a) {
     Framebuffer& c = content();
@@ -657,26 +663,50 @@ void SettingsWindow::refresh() {
         heading(182, "Dim screen");
         button(B, 174, 72, 32, power::dim_enabled() ? "On" : "Off", power::dim_enabled(), dim_toggle);
         c.draw_text(B + 84, 184, "after 1 minute idle, on battery", dim, 1);
-        if (gpu::active()) {
-            const gpu::Options go = gpu::options();
-            heading(232, "Video memory");
-            c.draw_text(B, 236, gpu::status_line(0), text, 1);
-            heading(266, "No tearing");
-            button(B, 258, 72, 32, go.vsync ? "On" : "Off", go.vsync, gpu_toggle<0>);
-            c.draw_text(B + 84, 268, gpu::status_line(1), dim, 1);
-            heading(306, "2D engine");
-            button(B, 298, 72, 32, go.blitter ? "On" : "Off", go.blitter, gpu_toggle<1>);
-            c.draw_text(B + 84, 308, gpu::status_line(2), dim, 1);
-            heading(346, "VGA monitor");
-            button(B, 338, 72, 32, go.mirror ? "On" : "Off", go.mirror, gpu_toggle<2>);
-            button(B + 80, 338, 88, 32, "Detect", false, gpu_detect);
-            const gpu::ExtInfo e = gpu::external();
-            Text t;
-            if (e.on) t << (e.name[0] ? e.name : "monitor") << " " << uint64_t(e.w) << "x" << uint64_t(e.h) << " " << uint64_t(e.hz) << " Hz, mirror";
-            else if (e.connected) t << "connected" << (go.mirror ? ", mode not set" : ", off");
-            else t << "nothing connected";
-            c.draw_text(B, 378, t.c_str(), dim, 1);
+        break;
+    }
+    case PScreens: {
+        if (!gpu::active()) { c.draw_text(X, 62, "Needs the Intel GM45 video driver.", dim, 1); break; }
+        const gpu::Options go = gpu::options();
+        // Вбудований екран: роздільність (масштабує сама матриця — PFIT).
+        heading(62, "Built-in");
+        g_pm_n = gpu::panel_modes(g_pm, 8);
+        const gpu::Mode cur = gpu::panel_mode();
+        for (int i = 0; i < g_pm_n; ++i) {
+            Text t; t << uint64_t(g_pm[i].w) << "x" << uint64_t(g_pm[i].h);
+            button(B + (i % 4) * 106, 54 + (i / 4) * 38, 100, 32, t.c_str(), g_pm[i].w == cur.w && g_pm[i].h == cur.h, kPanelBtn[i]);
         }
+        // Зовнішній монітор: роз'єм, режими з EDID, дзеркало.
+        int64_t y = 54 + ((g_pm_n + 3) / 4) * 38 + 12;
+        heading(y + 8, "Monitor");
+        const gpu::ExtInfo e = gpu::external();
+        button(B, y, 72, 32, go.mirror ? "On" : "Off", go.mirror, gpu_toggle<2>);
+        button(B + 80, y, 88, 32, "Detect", false, gpu_detect);
+        {
+            Text t;
+            if (e.on) t << (e.name[0] ? e.name : "monitor") << " (" << gpu::port_name(e.port) << ") " << uint64_t(e.w) << "x" << uint64_t(e.h) << " " << uint64_t(e.hz) << " Hz";
+            else if (e.connected) t << "connected (" << gpu::port_name(e.port) << ")" << (go.mirror ? ", mode not set" : ", off");
+            else t << "nothing on VGA or HDMI";
+            c.draw_text(B + 180, y + 12, t.c_str(), dim, 1);
+        }
+        y += 40;
+        g_em_n = e.connected ? gpu::ext_modes(g_em, 8) : 0;
+        for (int i = 0; i < g_em_n; ++i) {
+            Text t; t << uint64_t(g_em[i].w) << "x" << uint64_t(g_em[i].h);
+            button(B + (i % 4) * 106, y + (i / 4) * 38, 100, 32, t.c_str(), e.on && g_em[i].w == e.w && g_em[i].h == e.h, kExtBtn[i]);
+        }
+        if (g_em_n) { y += ((g_em_n + 3) / 4) * 38; c.draw_text(B, y, "Picture is scaled to fit the monitor by the 3D engine (when on).", dim, 1); y += 20; }
+        y += 8;
+        heading(y + 8, "No tearing");
+        button(B, y, 72, 32, go.vsync ? "On" : "Off", go.vsync, gpu_toggle<0>);
+        c.draw_text(B + 84, y + 12, gpu::status_line(1), dim, 1);
+        y += 40;
+        heading(y + 8, "2D / 3D");
+        button(B, y, 72, 32, go.blitter ? "On" : "Off", go.blitter, gpu_toggle<1>);
+        { Text t; t << "2D: " << gpu::status_line(2) << ", 3D: " << gpu::status_line(3); c.draw_text(B + 84, y + 12, t.c_str(), dim, 1); }
+        y += 40;
+        heading(y + 4, "Memory");
+        c.draw_text(B, y + 4, gpu::status_line(0), dim, 1);
         break;
     }
     case PPower: {
@@ -1844,6 +1874,11 @@ void desktop_save() {
     k << cap_line;
     const gpu::Options go = gpu::options();                    // gpu=vsync,блітер,дзеркало
     k << "gpu=" << uint64_t(go.vsync) << "," << uint64_t(go.blitter) << "," << uint64_t(go.mirror) << "\n";
+    if (gpu::active()) {                                       // disp=вбудований Ш,В,монітор Ш,В
+        const gpu::Mode pm = gpu::panel_target();
+        int ew, eh; gpu::ext_wanted(ew, eh);
+        k << "disp=" << uint64_t(pm.w) << "," << uint64_t(pm.h) << "," << uint64_t(ew) << "," << uint64_t(eh) << "\n";
+    }
     for (const char* p = k.c_str(); *p && n < 2040; ++p) text[n++] = *p;
     char path[64];
     desktop_path(path);
@@ -1884,6 +1919,16 @@ void desktop_load() {
             gpu::Options o;
             o.vsync = text[i + 4] != '0'; o.blitter = text[i + 6] != '0'; o.mirror = text[i + 8] != '0';
             gpu::set_options(o);
+        }
+    for (int64_t i = 0; i + 5 < n; ++i)                  // disp=1280,800,1920,1080
+        if ((i == 0 || text[i - 1] == '\n') && text[i] == 'd' && text[i + 1] == 'i' && text[i + 2] == 's' && text[i + 3] == 'p' && text[i + 4] == '=') {
+            int v[4] = {0, 0, 0, 0}, k = 0;
+            for (int64_t j = i + 5; j < n && text[j] != '\n' && k < 4; ++j) {
+                if (text[j] == ',') { ++k; continue; }
+                if (text[j] >= '0' && text[j] <= '9') v[k] = v[k] * 10 + (text[j] - '0');
+            }
+            gpu::set_ext_mode(v[2], v[3]);
+            if (v[0] && v[1]) gpu::set_panel_mode(v[0], v[1]);
         }
 }
 

@@ -1,6 +1,7 @@
 #include "lock.hpp"
 #include "gui.hpp"
 #include "gm45.hpp"
+#include "sysinfo.hpp"
 #include "heap.hpp"
 #include "timer.hpp"
 #include "rtc.hpp"
@@ -1413,6 +1414,25 @@ void Desktop::build_scale_taps() {
     make_taps(this, back_.height(), screen_->height(), taps_y_);
 }
 
+// Новий розмір екрана (інша роздільність вбудованого монітора): той самий кадр, інша ширина/висота.
+void Desktop::resize_screen(uint64_t w, uint64_t h) {
+    {
+        IrqGuard guard;
+        const uint64_t pitch_bytes = primary_->pitch_pixels() * 4;
+        *primary_ = Framebuffer(primary_->row(0), w, h, pitch_bytes);
+        heap::free(shadow_);
+        shadow_ = static_cast<uint32_t*>(heap::alloc(w * h * 4));
+        if (cap_full_) { heap::free(cap_full_); cap_full_ = nullptr; }
+        prev_ = {0, 0, 0, 0};
+        if (pmx_ >= int64_t(w)) pmx_ = int64_t(w) - 1;
+        if (pmy_ >= int64_t(h)) pmy_ = int64_t(h) - 1;
+        sysinfo::set_screen(w, h, 32);
+    }
+    const int s = scale_;
+    scale_ = 0;                   // змусити set_scale перебудувати все
+    set_scale(s);
+}
+
 void Desktop::set_scale(int percent) {
     if (percent != 75 && percent != 125) percent = 100;
     IrqGuard guard;
@@ -1521,6 +1541,7 @@ void Desktop::present(const Rect& r) {
     present_to(shadow_, sw, sw, sh, 0, 0, r);
     const Rect p = phys_cover(r);
     if (!gpu::active()) { copy_shadow(p, screen_->row(0), pitch, sw, sh, 0, 0); return; }
+    if (gpu::busy()) return;                                  // перемикання режиму: лише тіньовий кадр, потім перемалюємо все
     // 2. Відеокарта: у невидимий кадр (або видимий, якщо без подвійного буфера) — лише копіювання.
     gpu::wait_flip(false);                                    // попередній кадр ще не показано — дочекатися
     auto* target = static_cast<uint32_t*>(gpu::back_pixels());
